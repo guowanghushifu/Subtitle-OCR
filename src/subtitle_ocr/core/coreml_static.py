@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import ctypes
+import gc
 import math
-import queue
 import sys
 import tempfile
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -37,12 +36,13 @@ DET_BATCH_BY_BUCKET: dict[tuple[int, int], int] = {
 REC_IMG_HEIGHT = 48
 REC_WIDTH_BUCKETS: tuple[int, ...] = (192, 320, 480, 640, 1024)
 REC_BATCH_BY_BUCKET: dict[int, int] = {
-    192: 32,
-    320: 32,
-    480: 32,
-    640: 16,
-    1024: 16,
+    192: 16,
+    320: 16,
+    480: 16,
+    640: 8,
+    1024: 4,
 }
+MAX_CACHED_REC_SESSIONS = 2
 COREML_BATCH_SIZE = 8
 COREML_GPU_WORKERS = 2
 SPACE_RECOVER_PROB_THRESH = 0.02
@@ -534,6 +534,7 @@ class StaticCoreMLRunner:
         self._det_session_locks: dict[tuple[int, int, int], threading.Lock] = {}
         self._rec_sessions: dict[tuple[int, int], ort.InferenceSession] = {}
         self._rec_session_locks: dict[tuple[int, int], threading.Lock] = {}
+        self._rec_session_order: list[int] = []
 
         self._warmup()
 
@@ -642,26 +643,36 @@ class StaticCoreMLRunner:
     def _get_rec_session_with_lock(
         self, bucket_w: int, worker_idx: int = 0
     ) -> tuple[ort.InferenceSession, threading.Lock]:
-        wid = int(worker_idx) % self.num_gpu_workers
+        _ = worker_idx
+        wid = 0
         key = (bucket_w, wid)
-        sess = self._rec_sessions.get(key)
-        lock = self._rec_session_locks.get(key)
-        if sess is not None and lock is not None:
-            return sess, lock
         with self._rec_lock:
             sess = self._rec_sessions.get(key)
             lock = self._rec_session_locks.get(key)
-            if sess is None or lock is None:
-                bs = self.rec_batch_size_for_bucket(bucket_w)
-                sess = self._build_session(
-                    self.rec_path,
-                    self._rec_shape_template,
-                    (bs, 3, REC_IMG_HEIGHT, bucket_w),
-                    f"v2_{self.model_variant}_rec_b{bs}_{REC_IMG_HEIGHT}x{bucket_w}",
-                )
-                lock = threading.Lock()
-                self._rec_sessions[key] = sess
-                self._rec_session_locks[key] = lock
+            if sess is not None and lock is not None:
+                if bucket_w in self._rec_session_order:
+                    self._rec_session_order.remove(bucket_w)
+                self._rec_session_order.append(bucket_w)
+                return sess, lock
+
+            while len(self._rec_sessions) >= MAX_CACHED_REC_SESSIONS and self._rec_session_order:
+                evict_bw = self._rec_session_order.pop(0)
+                evict_key = (evict_bw, wid)
+                self._rec_sessions.pop(evict_key, None)
+                self._rec_session_locks.pop(evict_key, None)
+                gc.collect()
+
+            bs = self.rec_batch_size_for_bucket(bucket_w)
+            sess = self._build_session(
+                self.rec_path,
+                self._rec_shape_template,
+                (bs, 3, REC_IMG_HEIGHT, bucket_w),
+                f"v2_{self.model_variant}_rec_b{bs}_{REC_IMG_HEIGHT}x{bucket_w}",
+            )
+            lock = threading.Lock()
+            self._rec_sessions[key] = sess
+            self._rec_session_locks[key] = lock
+            self._rec_session_order.append(bucket_w)
             return sess, lock
 
     def _get_rec_session(self, bucket_w: int, worker_idx: int = 0) -> ort.InferenceSession:
@@ -679,9 +690,8 @@ class StaticCoreMLRunner:
         rec_w = REC_WIDTH_BUCKETS[0]
         rec_bs = self.rec_batch_size_for_bucket(rec_w)
         rec_dummy = np.zeros((rec_bs, 3, REC_IMG_HEIGHT, rec_w), dtype=np.float32)
-        for wid in range(self.num_gpu_workers):
-            rec_sess = self._get_rec_session(rec_w, worker_idx=wid)
-            rec_sess.run(None, {self._rec_input_name: rec_dummy})
+        rec_sess = self._get_rec_session(rec_w, worker_idx=0)
+        rec_sess.run(None, {self._rec_input_name: rec_dummy})
 
     def prepare_det_item(self, image_bgr: np.ndarray) -> PreparedDetItem | None:
         """Prepare a single BGR ROI frame for batched detection inference."""
@@ -757,57 +767,30 @@ class StaticCoreMLRunner:
             rec_chw, actual_rw = preprocess_rec_chw(norm_crop, bucket_w, REC_IMG_HEIGHT)
             by_bucket.setdefault(bucket_w, []).append((idx, rec_chw, actual_rw))
 
-        jobs: list[tuple[int, int, list[tuple[int, np.ndarray, int]]]] = []
-        for bucket_w, items in by_bucket.items():
+        for bucket_w in sorted(by_bucket.keys()):
+            items = by_bucket[bucket_w]
             bs = self.rec_batch_size_for_bucket(bucket_w)
-            for start in range(0, len(items), bs):
-                jobs.append((bucket_w, bs, items[start : start + bs]))
-
-        def _execute_job(
-            bucket_w: int,
-            bs: int,
-            chunk: list[tuple[int, np.ndarray, int]],
-            worker_idx: int,
-        ) -> None:
             rec_sess, sess_lock = self._get_rec_session_with_lock(
-                bucket_w, worker_idx=worker_idx
+                bucket_w, worker_idx=0
             )
-            batch_tensor = np.zeros((bs, 3, REC_IMG_HEIGHT, bucket_w), dtype=np.float32)
-            for local_i, (_, rec_chw, _) in enumerate(chunk):
-                batch_tensor[local_i] = rec_chw
-            with sess_lock:
-                full_probs = rec_sess.run(None, {self._rec_input_name: batch_tensor})[0]
-            probs_arr = np.asarray(full_probs, dtype=np.float32)
-            max_t = int(probs_arr.shape[1])
-            for local_i, (orig_idx, _, actual_rw) in enumerate(chunk):
-                vt = max(1, min(max_t, int(math.ceil(max_t * (actual_rw / float(bucket_w))))))
-                item_probs = np.ascontiguousarray(probs_arr[local_i, :vt], dtype=np.float32)
-                outputs[orig_idx] = RecProbOutput(
-                    probs=item_probs,
-                    valid_steps=vt,
-                    resized_w=actual_rw,
-                    bucket_w=bucket_w,
-                )
-
-        if len(jobs) <= 1 or self.num_gpu_workers <= 1:
-            for bucket_w, bs, chunk in jobs:
-                _execute_job(bucket_w, bs, chunk, worker_idx=0)
-        else:
-            worker_queue: queue.Queue[int] = queue.Queue()
-            for wid in range(self.num_gpu_workers):
-                worker_queue.put(wid)
-
-            def _worker_task(job: tuple[int, int, list[tuple[int, np.ndarray, int]]]) -> None:
-                wid = worker_queue.get()
-                try:
-                    _execute_job(job[0], job[1], job[2], worker_idx=wid)
-                finally:
-                    worker_queue.put(wid)
-
-            with ThreadPoolExecutor(max_workers=self.num_gpu_workers) as pool:
-                futures = [pool.submit(_worker_task, job) for job in jobs]
-                for fut in futures:
-                    fut.result()
+            for start in range(0, len(items), bs):
+                chunk = items[start : start + bs]
+                batch_tensor = np.zeros((bs, 3, REC_IMG_HEIGHT, bucket_w), dtype=np.float32)
+                for local_i, (_, rec_chw, _) in enumerate(chunk):
+                    batch_tensor[local_i] = rec_chw
+                with sess_lock:
+                    full_probs = rec_sess.run(None, {self._rec_input_name: batch_tensor})[0]
+                probs_arr = np.asarray(full_probs, dtype=np.float32)
+                max_t = int(probs_arr.shape[1])
+                for local_i, (orig_idx, _, actual_rw) in enumerate(chunk):
+                    vt = max(1, min(max_t, int(math.ceil(max_t * (actual_rw / float(bucket_w))))))
+                    item_probs = np.ascontiguousarray(probs_arr[local_i, :vt], dtype=np.float32)
+                    outputs[orig_idx] = RecProbOutput(
+                        probs=item_probs,
+                        valid_steps=vt,
+                        resized_w=actual_rw,
+                        bucket_w=bucket_w,
+                    )
 
         return [
             out if out is not None else _empty_rec_prob_output(vocab_size)

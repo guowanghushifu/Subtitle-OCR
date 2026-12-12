@@ -925,6 +925,22 @@ def extract_single_frame(
     return None
 
 
+def _merge_keep_ranges(
+    keep_ranges: list[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    ordered = sorted((float(s), float(e)) for s, e in keep_ranges if float(e) >= float(s))
+    if not ordered:
+        return []
+    merged: list[tuple[float, float]] = [ordered[0]]
+    for s, e in ordered[1:]:
+        prev_s, prev_e = merged[-1]
+        if s <= prev_e:
+            merged[-1] = (prev_s, max(prev_e, e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
 def _extract_window_frames_once(
     video_path: Path,
     target_fps: float,
@@ -935,7 +951,16 @@ def _extract_window_frames_once(
     cancel_event: threading.Event | None = None,
     use_hwaccel: bool = False,
     hdr_lut: np.ndarray | None = None,
+    keep_ranges: list[tuple[float, float]] | None = None,
 ) -> tuple[list[tuple[float, np.ndarray]], int]:
+    merged_ranges: list[tuple[float, float]] | None = None
+    if keep_ranges is not None:
+        if not keep_ranges:
+            return [], 0
+        merged_ranges = _merge_keep_ranges(keep_ranges)
+        if not merged_ranges:
+            return [], 0
+
     x, y, w, h = crop_rect
     cmd = [
         str(ffmpeg_path),
@@ -972,6 +997,7 @@ def _extract_window_frames_once(
 
     frames: list[tuple[float, np.ndarray]] = []
     idx = 0
+    range_idx = 0
     rc = 0
     try:
         assert proc.stdout is not None
@@ -983,6 +1009,11 @@ def _extract_window_frames_once(
                 break
             ts = safe_start + (idx / target_fps)
             idx += 1
+            if merged_ranges is not None:
+                while range_idx < len(merged_ranges) and ts > merged_ranges[range_idx][1]:
+                    range_idx += 1
+                if range_idx >= len(merged_ranges) or ts < merged_ranges[range_idx][0]:
+                    continue
             raw_view = np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 3))
             arr = (
                 apply_hdr_lut(raw_view, hdr_lut)
@@ -1008,8 +1039,17 @@ def extract_window_frames(
     cancel_event: threading.Event | None = None,
     max_fps: float = 25.0,
     hdr_lut: np.ndarray | None = None,
+    keep_ranges: list[tuple[float, float]] | None = None,
 ) -> list[tuple[float, np.ndarray]]:
     """Extract cropped frames at native (clamped 15–``max_fps``) FPS over a transition window."""
+    merged_ranges: list[tuple[float, float]] | None = None
+    if keep_ranges is not None:
+        if not keep_ranges:
+            return []
+        merged_ranges = _merge_keep_ranges(keep_ranges)
+        if not merged_ranges:
+            return []
+
     safe_start = max(0.0, float(start_sec))
     safe_end = min(meta.duration_sec, float(end_sec)) if meta.duration_sec > 0 else float(end_sec)
 
@@ -1032,6 +1072,7 @@ def extract_window_frames(
             cancel_event=cancel_event,
             use_hwaccel=True,
             hdr_lut=hdr_lut,
+            keep_ranges=merged_ranges,
         )
         if frames or rc == 0 or (cancel_event is not None and cancel_event.is_set()):
             return frames
@@ -1046,5 +1087,6 @@ def extract_window_frames(
         cancel_event=cancel_event,
         use_hwaccel=False,
         hdr_lut=hdr_lut,
+        keep_ranges=merged_ranges,
     )
     return frames

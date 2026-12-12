@@ -1,7 +1,8 @@
-"""Two-stage video subtitle OCR pipeline (async GPU scan + coalesced batched refinement)."""
+"""V2 visual-tracked 3-stage subtitle OCR pipeline (with mock-engine compatibility fallback)."""
 
 from __future__ import annotations
 
+import os
 import queue
 import threading
 from collections import deque
@@ -17,26 +18,77 @@ import numpy as np
 from ..models import NormalizedRect, OcrSettings, RoiRole, SubtitleEntry, VideoMeta
 from .box_filter import (
     BoxFeature,
+    DetBox,
     SubtitleProfile,
+    apply_watermark_zones,
+    build_det_box,
+    detect_static_watermark_zones,
+    filter_moving_scene_boxes,
+    filter_post_rec_watermarks,
     fit_subtitle_profile,
+    fit_visual_subtitle_profile,
+    group_items_into_lines,
+    join_same_line_segments,
     profile_matched_min_confidence,
 )
-from .coreml_static import DetStageOutput, PreparedDetItem
-from .ffmpeg import extract_window_frames, probe_video, stream_roi_frames
+from .coreml_static import PreparedDetItem, decode_ctc_with_spaces
+from .ffmpeg import (
+    build_hdr_to_sdr_lut,
+    extract_single_frame,
+    extract_window_frames,
+    probe_video,
+    stream_roi_frames,
+    stream_roi_frames_sharded,
+)
 from .ocr_engine import OcrEngine, group_boxes_reading_order
+from .temporal_fusion import (
+    AlignedLineViews,
+    ConsensusLineBox,
+    compute_consensus_line_boxes,
+    fuse_aligned_ctc_probs,
+    synthesize_aligned_line_views,
+)
 from .text_merger import (
     CoarseSegment,
     FrameOcrSample,
     build_coarse_segments,
+    consolidate_final_entries,
     is_cross_script_line_superset,
     is_strict_line_superset,
     matches_boundary_text,
     merge_role_entries,
     text_similarity,
 )
+from .visual_tracker import (
+    VisualFrameRecord,
+    VisualSubtitleEvent,
+    build_stroke_template,
+    extract_compact_gradients,
+    refine_boundary_changepoint,
+    score_window_against_template,
+    segment_visual_events,
+)
 
 ProgressCallback = Callable[[float, str], None]
 LiveEntryCallback = Callable[[SubtitleEntry], None]
+
+_EMPTY_F32 = np.empty(0, dtype=np.float32)
+_STAGE2_WORKERS = 4
+_STAGE2_PREFETCH = 4
+_STAGE2_COALESCE_GAP_SEC = 2.5
+_STAGE2_MAX_CHUNK_SPAN_SEC = 10.0
+_STAGE2_MAX_KEPT_BYTES = 128 * 1024 * 1024
+_STAGE2_MAX_FPS = 25.0
+_AMBIGUOUS_MARGIN_THRESH = 0.15
+_STAGE3_EVENT_CHUNK = 64
+_STAGE3_REC_BATCH_CHUNK = 1024
+_STAGE3_AMB_CROP_CHUNK = 256
+
+# Legacy mock-pipeline Stage 2 constants
+_LEGACY_STAGE2_COALESCE_GAP_SEC = 3.5
+_LEGACY_STAGE2_MAX_CHUNK_BYTES = 80 * 1024 * 1024
+_LEGACY_STAGE2_POOL_BYTES_CAP = 64 * 1024 * 1024
+_LEGACY_STAGE2_PREFETCH_WORKERS = 3
 
 
 def _format_progress_tc(seconds: float) -> str:
@@ -44,17 +96,6 @@ def _format_progress_tc(seconds: float) -> str:
     h, rem = divmod(total, 3600)
     m, s = divmod(rem, 60)
     return f"{h:02d}:{m:02d}:{s:02d}"
-
-
-def _stage1_label(settings: OcrSettings) -> str:
-    total_stages = 2 if settings.enable_boundary_refine else 1
-    return f"阶段1/{total_stages}：识别字幕内容"
-
-_STAGE2_COALESCE_GAP_SEC = 3.5
-_STAGE2_MAX_CHUNK_BYTES = 80 * 1024 * 1024
-_STAGE2_POOL_BYTES_CAP = 64 * 1024 * 1024
-_STAGE2_PREFETCH_WORKERS = 3
-_STAGE2_MAX_FPS = 25.0
 
 
 def _compute_tile_diff(
@@ -83,11 +124,90 @@ def _prepare_gray(image_bgr: np.ndarray) -> np.ndarray:
     return cv2.GaussianBlur(gray, (3, 3), 0)
 
 
+class _CombinedStopEvent:
+    """Thread-safe event wrapper that activates when either internal or external event sets."""
+
+    def __init__(
+        self,
+        internal: threading.Event,
+        external: threading.Event | None,
+    ) -> None:
+        self._internal = internal
+        self._external = external
+
+    def is_set(self) -> bool:
+        return self._internal.is_set() or (
+            self._external is not None and self._external.is_set()
+        )
+
+
 @dataclass(slots=True)
-class _BoundaryTask:
+class _Stage1RawRecord:
+    frame_idx: int
+    timestamp_sec: float
+    ori_w: int
+    ori_h: int
+    boxes: list[np.ndarray]
+    visuals: list[Any]
+    prob_map_u8: np.ndarray
+    grad_x: np.ndarray | None
+    grad_y: np.ndarray | None
+
+
+@dataclass(slots=True)
+class _V2BoundaryTask:
+    task_id: int
+    mode: str  # "appear" | "disappear" | "switch"
+    left_idx: int | None
+    right_idx: int | None
+    win_start: float
+    win_end: float
+
+
+@dataclass(slots=True)
+class _V2FetchChunk:
+    start_sec: float
+    end_sec: float
+    keep_ranges: list[tuple[float, float]] = field(default_factory=list)
+    interior_targets: list[tuple[int, float]] = field(default_factory=list)
+    boundary_tasks: list[_V2BoundaryTask] = field(default_factory=list)
+
+
+def _merge_time_ranges(
+    ranges: list[tuple[float, float]],
+) -> tuple[list[tuple[float, float]], float]:
+    """Merge overlapping [start, end] time ranges and return ``(merged, total_span_sec)``."""
+    ordered = sorted((float(s), float(e)) for s, e in ranges if float(e) >= float(s))
+    if not ordered:
+        return [], 0.0
+    merged: list[tuple[float, float]] = [ordered[0]]
+    for s, e in ordered[1:]:
+        prev_s, prev_e = merged[-1]
+        if s <= prev_e:
+            merged[-1] = (prev_s, max(prev_e, e))
+        else:
+            merged.append((s, e))
+    total_span = sum(e - s for s, e in merged)
+    return merged, total_span
+
+
+@dataclass(slots=True)
+class _AmbiguousBoundary:
+    role: RoiRole
+    mode: str
+    left_idx: int | None
+    right_idx: int | None
+    timestamps: list[float]
+    line_boxes: list[ConsensusLineBox]
+    crops_per_frame: list[list[np.ndarray]]
+    old_margin: float
+
+
+@dataclass(slots=True)
+class _LegacyBoundaryTask:
     role: RoiRole
     seg_idx: int
-    edge: str  # "start" | "end"
+    edge: str
     win_start: float
     win_end: float
     ext_end: float
@@ -96,20 +216,181 @@ class _BoundaryTask:
 
 
 @dataclass(slots=True)
-class _WindowChunk:
+class _LegacyWindowChunk:
     role: RoiRole
     start_sec: float
     end_sec: float
-    tasks: list[_BoundaryTask] = field(default_factory=list)
+    tasks: list[_LegacyBoundaryTask] = field(default_factory=list)
 
 
 @dataclass(slots=True)
 class _BinarySearchState:
-    task: _BoundaryTask
+    task: _LegacyBoundaryTask
     frames: list[tuple[float, np.ndarray]]
     lo: int
     hi: int
     best_idx: int | None = None
+
+
+def _infer_default_polarity(frame_boxes: list[list[DetBox]]) -> str:
+    p05s: list[float] = []
+    p50s: list[float] = []
+    p95s: list[float] = []
+    for boxes in frame_boxes:
+        for b in boxes:
+            p05s.append(b.visual.p05)
+            p50s.append(b.visual.p50)
+            p95s.append(b.visual.p95)
+            if len(p05s) >= 64:
+                break
+        if len(p05s) >= 64:
+            break
+    if not p05s:
+        return "light"
+    mp05 = float(np.median(p05s))
+    mp50 = float(np.median(p50s))
+    mp95 = float(np.median(p95s))
+    if mp05 < 90.0 and mp50 > 155.0 and (mp50 - mp05) > 1.8 * max(0.0, mp95 - mp50):
+        return "dark"
+    return "light"
+
+
+def _join_line_boxes_and_texts(
+    line_boxes: list[ConsensusLineBox],
+    line_texts: list[str],
+    line_confs: list[float],
+) -> tuple[str, float]:
+    items: list[tuple[float, float, float, float, tuple[str, float]]] = []
+    for lb, txt, conf in zip(line_boxes, line_texts, line_confs):
+        cleaned = txt.strip()
+        if not cleaned:
+            continue
+        items.append(
+            (float(lb.x1), float(lb.y1), float(lb.x2), float(lb.y2), (cleaned, float(conf)))
+        )
+    if not items:
+        return "", 0.0
+
+    rendered_lines: list[str] = []
+    used_confs: list[float] = []
+    for line in group_items_into_lines(items):
+        row_txt = join_same_line_segments(
+            [(x[0], x[2], max(1.0, x[3] - x[1]), x[4][0]) for x in line]
+        )
+        if row_txt:
+            rendered_lines.append(row_txt)
+            used_confs.extend(x[4][1] for x in line)
+    if not rendered_lines or not used_confs:
+        return "", 0.0
+    return "\n".join(rendered_lines), float(sum(used_confs) / len(used_confs))
+
+
+def _crop_frame_for_boxes(
+    frame_bgr: np.ndarray, line_boxes: list[ConsensusLineBox]
+) -> list[np.ndarray]:
+    fh, fw = frame_bgr.shape[:2]
+    crops: list[np.ndarray] = []
+    for lb in line_boxes:
+        x1 = max(0, min(fw - 1, int(lb.x1)))
+        y1 = max(0, min(fh - 1, int(lb.y1)))
+        x2 = max(x1 + 1, min(fw, int(lb.x2)))
+        y2 = max(y1 + 1, min(fh, int(lb.y2)))
+        crops.append(np.ascontiguousarray(frame_bgr[y1:y2, x1:x2], dtype=np.uint8))
+    return crops
+
+
+def _boxes_same_row_overlap(a: ConsensusLineBox, b: ConsensusLineBox) -> bool:
+    """Return True when two boxes sit on the same visual line with significant horizontal overlap."""
+    v_ov = min(a.y2, b.y2) - max(a.y1, b.y1)
+    min_h = max(1, min(a.y2 - a.y1, b.y2 - b.y1))
+    if v_ov < 0.5 * min_h:
+        return False
+    h_ov = min(a.x2, b.x2) - max(a.x1, b.x1)
+    min_w = max(1, min(a.x2 - a.x1, b.x2 - b.x1))
+    return h_ov >= 0.3 * min_w
+
+
+def _merge_switch_line_boxes(
+    left_boxes: list[ConsensusLineBox],
+    right_boxes: list[ConsensusLineBox],
+) -> list[ConsensusLineBox]:
+    """Merge matching row boxes across an A->B switch without combining distinct vertical lines."""
+    if not left_boxes and not right_boxes:
+        return []
+    merged: list[ConsensusLineBox] = []
+    used_right: set[int] = set()
+
+    for lb in left_boxes:
+        best_r_idx = -1
+        best_ov = 0
+        for r_idx, rb in enumerate(right_boxes):
+            if r_idx in used_right:
+                continue
+            if _boxes_same_row_overlap(lb, rb):
+                ov = max(0, min(lb.x2, rb.x2) - max(lb.x1, rb.x1))
+                if ov > best_ov:
+                    best_ov = ov
+                    best_r_idx = r_idx
+        if best_r_idx >= 0:
+            rb = right_boxes[best_r_idx]
+            used_right.add(best_r_idx)
+            merged.append(
+                ConsensusLineBox(
+                    band_idx=lb.band_idx,
+                    line_order=0,
+                    x1=min(lb.x1, rb.x1),
+                    y1=min(lb.y1, rb.y1),
+                    x2=max(lb.x2, rb.x2),
+                    y2=max(lb.y2, rb.y2),
+                    polarity=lb.polarity,
+                )
+            )
+        else:
+            merged.append(lb)
+
+    for r_idx, rb in enumerate(right_boxes):
+        if r_idx not in used_right:
+            merged.append(rb)
+
+    # Deduplicate near-identical single-line boxes and sort top-to-bottom, left-to-right
+    deduped: list[ConsensusLineBox] = []
+    for cand in merged:
+        is_dup = False
+        cand_area = max(1, (cand.x2 - cand.x1) * (cand.y2 - cand.y1))
+        for existing in deduped:
+            ix1 = max(cand.x1, existing.x1)
+            iy1 = max(cand.y1, existing.y1)
+            ix2 = min(cand.x2, existing.x2)
+            iy2 = min(cand.y2, existing.y2)
+            inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+            ex_area = max(1, (existing.x2 - existing.x1) * (existing.y2 - existing.y1))
+            if inter / float(max(1, cand_area + ex_area - inter)) >= 0.85:
+                is_dup = True
+                break
+        if not is_dup:
+            deduped.append(cand)
+
+    grouped = group_items_into_lines(
+        [(float(b.x1), float(b.y1), float(b.x2), float(b.y2), b) for b in deduped]
+    )
+    ordered: list[ConsensusLineBox] = []
+    order_idx = 0
+    for line in grouped:
+        line.sort(key=lambda it: (it[0], 0.5 * (it[1] + it[3])))
+        for _, _, _, _, b in line:
+            ordered.append(
+                ConsensusLineBox(
+                    band_idx=b.band_idx,
+                    line_order=order_idx,
+                    x1=b.x1,
+                    y1=b.y1,
+                    x2=b.x2,
+                    y2=b.y2,
+                    polarity=b.polarity,
+                )
+            )
+            order_idx += 1
+    return ordered
 
 
 class SubtitleOcrPipeline:
@@ -118,18 +399,6 @@ class SubtitleOcrPipeline:
     def __init__(self, ocr_engine: OcrEngine, ffmpeg_path: Path) -> None:
         self.ocr_engine = ocr_engine
         self.ffmpeg_path = ffmpeg_path
-
-    def _recognize_batch_compat(
-        self, images_bgr: list[np.ndarray], min_confidence: float
-    ) -> list[tuple[str, float]]:
-        if not images_bgr:
-            return []
-        if hasattr(self.ocr_engine, "recognize_batch"):
-            return self.ocr_engine.recognize_batch(images_bgr, min_confidence=min_confidence)
-        return [
-            self.ocr_engine.recognize(img, min_confidence=min_confidence)
-            for img in images_bgr
-        ]
 
     def run(
         self,
@@ -161,13 +430,1490 @@ class SubtitleOcrPipeline:
             else max(1.0, meta.duration_sec)
         )
 
-        # Stage 1: Coarse scan (0% -> 75% if boundary refine enabled, else 0% -> 100%)
+        if getattr(self.ocr_engine, "supports_v2_pipeline", False):
+            return self._run_v2_pipeline(
+                video_path=video_path,
+                meta=meta,
+                pixel_rects=pixel_rects,
+                settings=settings,
+                safe_start=safe_start,
+                safe_end=safe_end,
+                span_sec=span_sec,
+                cancel_event=cancel_event,
+                on_progress=on_progress,
+                on_live_entry=on_live_entry,
+            )
+
+        return self._run_legacy_mock_pipeline(
+            video_path=video_path,
+            meta=meta,
+            pixel_rects=pixel_rects,
+            settings=settings,
+            safe_start=safe_start,
+            safe_end=safe_end,
+            span_sec=span_sec,
+            cancel_event=cancel_event,
+            on_progress=on_progress,
+            on_live_entry=on_live_entry,
+        )
+
+    # ------------------------------------------------------------------
+    # V2 Pipeline: Sharded HDR Decode -> Decoupled GPU Det -> 4D Filter
+    # -> Visual Tracking -> 1D Changepoint + Temporal Cleaning -> CTC Fusion
+    # ------------------------------------------------------------------
+
+    def _run_v2_pipeline(
+        self,
+        video_path: Path,
+        meta: VideoMeta,
+        pixel_rects: dict[RoiRole, tuple[int, int, int, int]],
+        settings: OcrSettings,
+        safe_start: float,
+        safe_end: float | None,
+        span_sec: float,
+        cancel_event: threading.Event | None,
+        on_progress: ProgressCallback | None,
+        on_live_entry: LiveEntryCallback | None,
+    ) -> list[SubtitleEntry]:
+        hdr_lut = build_hdr_to_sdr_lut(meta.color_transfer) if meta.is_hdr else None
+
+        # Stage 1 (0.0 -> 0.45): Async GPU Det + DBPostProcess + Compact Features
+        if on_progress:
+            on_progress(0.0, "阶段1/3：GPU 检测与背景过滤...")
+
+        raw_records_by_role = self._run_v2_stage1(
+            video_path=video_path,
+            meta=meta,
+            pixel_rects=pixel_rects,
+            settings=settings,
+            safe_start=safe_start,
+            safe_end=safe_end,
+            span_sec=span_sec,
+            hdr_lut=hdr_lut,
+            cancel_event=cancel_event,
+            on_progress=on_progress,
+        )
+        if raw_records_by_role is None or (cancel_event is not None and cancel_event.is_set()):
+            return []
+
+        # Stage 1.5 (0.45 -> 0.50): 4D Spatio-Temporal Filtering + Visual Segmentation
+        if on_progress:
+            on_progress(0.45, "阶段1/3：GPU 检测与背景过滤 (全局特征过滤)")
+
+        profiles_by_role: dict[RoiRole, SubtitleProfile | None] = {}
+        events_by_role: dict[RoiRole, list[VisualSubtitleEvent]] = {}
+        roles_list = list(pixel_rects.keys())
+        for r_idx, role in enumerate(roles_list):
+            if cancel_event is not None and cancel_event.is_set():
+                return []
+            raw_list = raw_records_by_role.pop(role, [])
+            raw_list.sort(key=lambda r: (r.frame_idx, r.timestamp_sec))
+
+            # Deduplicate defensively on frame_idx
+            dedup_raw: list[_Stage1RawRecord] = []
+            seen_fidx: set[int] = set()
+            for rec in raw_list:
+                if rec.frame_idx not in seen_fidx:
+                    seen_fidx.add(rec.frame_idx)
+                    dedup_raw.append(rec)
+            raw_list.clear()
+
+            timestamps = [r.timestamp_sec for r in dedup_raw]
+            det_frames: list[list[DetBox]] = []
+            for r in dedup_raw:
+                frame_boxes: list[DetBox] = []
+                for box, vis in zip(r.boxes, r.visuals):
+                    db = build_det_box(box, r.ori_w, r.ori_h, vis)
+                    if db is not None:
+                        frame_boxes.append(db)
+                det_frames.append(frame_boxes)
+
+            if settings.filter_background_text:
+                f1 = filter_moving_scene_boxes(det_frames, timestamps)
+                wm_zones = detect_static_watermark_zones(f1, timestamps)
+                f2 = apply_watermark_zones(f1, wm_zones)
+                profile = fit_visual_subtitle_profile(role, f2, timestamps)
+                profiles_by_role[role] = profile
+                if profile is not None:
+                    band_boxes_list = [profile.filter_det_boxes(fb) for fb in f2]
+                    band_pols = {
+                        b_idx: (band.polarity or profile.polarity)
+                        for b_idx, band in enumerate(profile.bands)
+                    }
+                else:
+                    band_boxes_list = [({0: fb} if fb else {}) for fb in f2]
+                    band_pols = {0: _infer_default_polarity(f2)}
+            else:
+                profiles_by_role[role] = None
+                band_boxes_list = [({0: fb} if fb else {}) for fb in det_frames]
+                band_pols = {0: _infer_default_polarity(det_frames)}
+
+            visual_records: list[VisualFrameRecord] = []
+            for r, b_map in zip(dedup_raw, band_boxes_list):
+                has_kept = any(bool(v) for v in b_map.values())
+                visual_records.append(
+                    VisualFrameRecord(
+                        frame_idx=r.frame_idx,
+                        timestamp_sec=r.timestamp_sec,
+                        det_prob_map=r.prob_map_u8,
+                        grad_x=r.grad_x if has_kept else None,
+                        grad_y=r.grad_y if has_kept else None,
+                        band_boxes=b_map,
+                    )
+                )
+            dedup_raw.clear()
+
+            events_by_role[role] = segment_visual_events(
+                role=role,
+                records=visual_records,
+                sample_fps=settings.sample_fps,
+                video_duration_sec=meta.duration_sec,
+                band_polarities=band_pols,
+            )
+            visual_records.clear()
+
+            if on_progress:
+                pct = 0.45 + 0.05 * ((r_idx + 1) / max(1, len(roles_list)))
+                on_progress(pct, "阶段1/3：GPU 检测与背景过滤")
+
+        if cancel_event is not None and cancel_event.is_set():
+            return []
+
+        # Stage 2 (0.50 -> 0.75): Coalesced Frame Pull + Changepoint Refinement + Aligned Views
+        line_views_by_role, ambiguous_boundaries = self._run_v2_stage2(
+            video_path=video_path,
+            meta=meta,
+            pixel_rects=pixel_rects,
+            events_by_role=events_by_role,
+            settings=settings,
+            safe_start=safe_start,
+            safe_end=safe_end,
+            hdr_lut=hdr_lut,
+            cancel_event=cancel_event,
+            on_progress=on_progress,
+        )
+        if cancel_event is not None and cancel_event.is_set():
+            return []
+
+        # Stage 3 (0.75 -> 1.00): Batched GPU Rec + Aligned CTC Fusion + Consolidation
+        final_entries = self._run_v2_stage3(
+            meta=meta,
+            pixel_rects=pixel_rects,
+            events_by_role=events_by_role,
+            line_views_by_role=line_views_by_role,
+            ambiguous_boundaries=ambiguous_boundaries,
+            profiles_by_role=profiles_by_role,
+            settings=settings,
+            cancel_event=cancel_event,
+            on_progress=on_progress,
+        )
+        if cancel_event is not None and cancel_event.is_set():
+            return []
+
+        if on_live_entry is not None:
+            for entry in final_entries:
+                on_live_entry(entry)
+
+        if on_progress:
+            on_progress(1.0, "识别完成")
+
+        return final_entries
+
+    def _run_v2_stage1(
+        self,
+        video_path: Path,
+        meta: VideoMeta,
+        pixel_rects: dict[RoiRole, tuple[int, int, int, int]],
+        settings: OcrSettings,
+        safe_start: float,
+        safe_end: float | None,
+        span_sec: float,
+        hdr_lut: np.ndarray | None,
+        cancel_event: threading.Event | None,
+        on_progress: ProgressCallback | None,
+    ) -> dict[RoiRole, list[_Stage1RawRecord]] | None:
+        cpu_cores = os.cpu_count() or 4
+        n_prep = min(4, max(2, cpu_cores // 3))
+        det_workers = max(1, int(getattr(self.ocr_engine, "det_gpu_workers", 1)))
+        n_post = min(6, max(2, cpu_cores // 2))
+        is_cpu_fallback = getattr(self.ocr_engine, "_static_coreml", None) is None
+
+        stop_event = threading.Event()
+        stream_cancel = _CombinedStopEvent(stop_event, cancel_event)
+        err_lock = threading.Lock()
+        errors: list[BaseException] = []
+
+        def _should_stop() -> bool:
+            return stop_event.is_set() or (
+                cancel_event is not None and cancel_event.is_set()
+            )
+
+        def _signal_stop() -> None:
+            stop_event.set()
+
+        def _record_error(exc: BaseException) -> None:
+            with err_lock:
+                errors.append(exc)
+            _signal_stop()
+
+        def _safe_put(q: queue.Queue[Any], item: Any) -> bool:
+            while not _should_stop():
+                try:
+                    q.put(item, timeout=0.05)
+                    return True
+                except queue.Full:
+                    continue
+            return False
+
+        def _safe_get(q: queue.Queue[Any]) -> tuple[bool, Any]:
+            while not _should_stop():
+                try:
+                    return True, q.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+            return False, None
+
+        def _send_sentinels(q: queue.Queue[Any], count: int) -> None:
+            for _ in range(count):
+                while not _should_stop():
+                    try:
+                        q.put(None, timeout=0.05)
+                        break
+                    except queue.Full:
+                        continue
+                else:
+                    # Stopped/cancelled: drain if full so exiting threads never hang
+                    while True:
+                        try:
+                            q.put(None, timeout=0.02)
+                            break
+                        except queue.Full:
+                            try:
+                                q.get_nowait()
+                            except queue.Empty:
+                                pass
+
+        raw_q: queue.Queue[tuple[int, float, RoiRole, np.ndarray] | None] = queue.Queue(
+            maxsize=24
+        )
+        prep_q: queue.Queue[tuple[int, float, RoiRole, PreparedDetItem] | None] = (
+            queue.Queue(maxsize=48)
+        )
+        gpu_q: queue.Queue[
+            tuple[
+                int,
+                int,
+                list[tuple[int, float, RoiRole, PreparedDetItem]],
+                np.ndarray,
+            ]
+            | None
+        ] = queue.Queue(maxsize=max(4, det_workers * 3))
+        post_q: queue.Queue[
+            tuple[list[tuple[int, float, RoiRole, PreparedDetItem]], np.ndarray | None]
+            | None
+        ] = queue.Queue(maxsize=12)
+
+        raw_records_by_role: dict[RoiRole, list[_Stage1RawRecord]] = {
+            role: [] for role in pixel_rects
+        }
+        records_lock = threading.Lock()
+        done_items = 0
+        max_ts_seen = safe_start
+        est_total = max(
+            1,
+            int(round(span_sec * max(0.2, settings.sample_fps))) * len(pixel_rects),
+        )
+
+        prep_left_lock = threading.Lock()
+        prep_left = n_prep
+        gpu_left_lock = threading.Lock()
+        gpu_left = det_workers
+
+        def _append_record(role: RoiRole, rec: _Stage1RawRecord) -> None:
+            nonlocal done_items, max_ts_seen
+            with records_lock:
+                raw_records_by_role[role].append(rec)
+                done_items += 1
+                if rec.timestamp_sec > max_ts_seen:
+                    max_ts_seen = rec.timestamp_sec
+
+        def _decode_worker() -> None:
+            try:
+                for global_idx, ts, role_frames in stream_roi_frames_sharded(
+                    video_path=video_path,
+                    roi_pixel_rects=pixel_rects,
+                    sample_fps=settings.sample_fps,
+                    ffmpeg_path=self.ffmpeg_path,
+                    start_sec=safe_start,
+                    end_sec=safe_end,
+                    duration_sec=meta.duration_sec,
+                    cancel_event=stream_cancel,  # type: ignore[arg-type]
+                    hdr_lut=hdr_lut,
+                    ordered=False,
+                ):
+                    if _should_stop():
+                        break
+                    for role, frame_bgr in role_frames.items():
+                        if not _safe_put(raw_q, (global_idx, ts, role, frame_bgr)):
+                            return
+            except BaseException as exc:
+                if not _should_stop():
+                    _record_error(exc)
+            finally:
+                _send_sentinels(raw_q, n_prep)
+
+        def _prep_worker() -> None:
+            nonlocal prep_left
+            try:
+                while True:
+                    ok, payload = _safe_get(raw_q)
+                    if not ok or payload is None:
+                        break
+                    global_idx, ts, role, frame_bgr = payload
+                    item = self.ocr_engine.prepare_det_item(frame_bgr)
+                    if item is None:
+                        _append_record(
+                            role,
+                            _Stage1RawRecord(
+                                frame_idx=global_idx,
+                                timestamp_sec=ts,
+                                ori_w=0,
+                                ori_h=0,
+                                boxes=[],
+                                visuals=[],
+                                prob_map_u8=np.zeros((32, 192), dtype=np.uint8),
+                                grad_x=None,
+                                grad_y=None,
+                            ),
+                        )
+                        continue
+                    if not _safe_put(prep_q, (global_idx, ts, role, item)):
+                        break
+            except BaseException as exc:
+                if not _should_stop():
+                    _record_error(exc)
+            finally:
+                with prep_left_lock:
+                    prep_left -= 1
+                    is_last = prep_left == 0
+                if is_last:
+                    _send_sentinels(prep_q, 1)
+
+        def _batcher_worker() -> None:
+            pending_by_bucket: dict[
+                tuple[int, int], list[tuple[int, float, RoiRole, PreparedDetItem]]
+            ] = {}
+            buffered = 0
+
+            def _flush_bucket(bkey: tuple[int, int]) -> bool:
+                nonlocal buffered
+                entries = pending_by_bucket.pop(bkey, None)
+                if not entries:
+                    return True
+                buffered -= len(entries)
+                bh, bw = bkey
+                if is_cpu_fallback:
+                    batch_tensor = _EMPTY_F32
+                else:
+                    batch_tensor = np.stack([it.tensor_chw for _, _, _, it in entries], axis=0)
+                for _, _, _, it in entries:
+                    it.tensor_chw = _EMPTY_F32
+                return _safe_put(gpu_q, (bh, bw, entries, batch_tensor))
+
+            try:
+                while True:
+                    ok, payload = _safe_get(prep_q)
+                    if not ok or payload is None:
+                        break
+                    global_idx, ts, role, item = payload
+                    bkey = (item.bucket_h, item.bucket_w)
+                    bs = max(1, int(self.ocr_engine.det_batch_size_for_bucket(*bkey)))
+                    bucket = pending_by_bucket.setdefault(bkey, [])
+                    bucket.append((global_idx, ts, role, item))
+                    buffered += 1
+                    if len(bucket) >= bs:
+                        if not _flush_bucket(bkey):
+                            return
+                    elif buffered >= max(32, bs * 2):
+                        largest = max(
+                            pending_by_bucket.keys(),
+                            key=lambda k: len(pending_by_bucket[k]),
+                        )
+                        if not _flush_bucket(largest):
+                            return
+
+                if not _should_stop():
+                    for bkey in list(pending_by_bucket.keys()):
+                        if not _flush_bucket(bkey):
+                            return
+            except BaseException as exc:
+                if not _should_stop():
+                    _record_error(exc)
+            finally:
+                _send_sentinels(gpu_q, det_workers)
+
+        def _gpu_worker(worker_idx: int) -> None:
+            nonlocal gpu_left
+            try:
+                while True:
+                    ok, payload = _safe_get(gpu_q)
+                    if not ok or payload is None:
+                        break
+                    bh, bw, entries, batch_tensor = payload
+                    pred_batch: np.ndarray | None
+                    if is_cpu_fallback:
+                        pred_batch = None
+                    else:
+                        pred_batch = self.ocr_engine.run_det_tensor(
+                            bh, bw, batch_tensor, worker_idx=worker_idx
+                        )
+                    del batch_tensor
+                    if not _safe_put(post_q, (entries, pred_batch)):
+                        break
+            except BaseException as exc:
+                if not _should_stop():
+                    _record_error(exc)
+            finally:
+                with gpu_left_lock:
+                    gpu_left -= 1
+                    is_last = gpu_left == 0
+                if is_last:
+                    _send_sentinels(post_q, n_post)
+
+        def _post_worker() -> None:
+            try:
+                while True:
+                    ok, payload = _safe_get(post_q)
+                    if not ok or payload is None:
+                        break
+                    entries, pred_batch = payload
+                    for local_i, (global_idx, ts, role, item) in enumerate(entries):
+                        if _should_stop():
+                            return
+                        ori_view = item.work_img[
+                            item.pad_top : item.pad_top + item.ori_h, : item.ori_w
+                        ]
+                        if pred_batch is not None:
+                            det_res = self.ocr_engine.postprocess_det_map(
+                                pred_batch[local_i : local_i + 1],
+                                item,
+                                prob_map_size=(32, 192),
+                            )
+                        else:
+                            det_res = self.ocr_engine.detect_frame_raw(
+                                ori_view, prob_map_size=(32, 192)
+                            )
+
+                        if det_res.boxes:
+                            gx, gy = extract_compact_gradients(ori_view)
+                        else:
+                            gx, gy = None, None
+
+                        _append_record(
+                            role,
+                            _Stage1RawRecord(
+                                frame_idx=global_idx,
+                                timestamp_sec=ts,
+                                ori_w=det_res.ori_w,
+                                ori_h=det_res.ori_h,
+                                boxes=det_res.boxes,
+                                visuals=det_res.visuals,
+                                prob_map_u8=det_res.prob_map_u8,
+                                grad_x=gx,
+                                grad_y=gy,
+                            ),
+                        )
+                    del entries, pred_batch
+            except BaseException as exc:
+                if not _should_stop():
+                    _record_error(exc)
+
+        decode_t = threading.Thread(target=_decode_worker, name="Stage1Decode", daemon=True)
+        prep_threads = [
+            threading.Thread(target=_prep_worker, name=f"Stage1Prep-{i}", daemon=True)
+            for i in range(n_prep)
+        ]
+        batcher_t = threading.Thread(target=_batcher_worker, name="Stage1Batcher", daemon=True)
+        gpu_threads = [
+            threading.Thread(
+                target=_gpu_worker, args=(wid,), name=f"Stage1DetGPU-{wid}", daemon=True
+            )
+            for wid in range(det_workers)
+        ]
+        post_threads = [
+            threading.Thread(target=_post_worker, name=f"Stage1DBPost-{i}", daemon=True)
+            for i in range(n_post)
+        ]
+
+        all_threads = [decode_t, *prep_threads, batcher_t, *gpu_threads, *post_threads]
+        for t in all_threads:
+            t.start()
+
+        last_reported_done = -1
+        try:
+            while any(t.is_alive() for t in all_threads):
+                if _should_stop():
+                    _signal_stop()
+                    break
+                with records_lock:
+                    cur_done = done_items
+                    cur_ts = max_ts_seen
+                if on_progress and cur_done > last_reported_done:
+                    last_reported_done = cur_done
+                    frac = min(0.99, cur_done / float(est_total))
+                    on_progress(
+                        0.45 * frac,
+                        f"阶段1/3：GPU 检测与背景过滤 ({_format_progress_tc(cur_ts)})",
+                    )
+                for t in post_threads:
+                    t.join(timeout=0.05)
+                    if _should_stop() or not any(th.is_alive() for th in all_threads):
+                        break
+        finally:
+            if _should_stop():
+                _signal_stop()
+            for t in all_threads:
+                t.join(timeout=5.0)
+
+        if errors:
+            raise errors[0]
+        if _should_stop():
+            return None
+        return raw_records_by_role
+
+    def _build_stage2_role_chunks(
+        self,
+        meta: VideoMeta,
+        crop_rect: tuple[int, int, int, int],
+        events: list[VisualSubtitleEvent],
+        settings: OcrSettings,
+        safe_start: float,
+        safe_end: float | None,
+    ) -> tuple[list[_V2FetchChunk], dict[int, int], dict[int, int]]:
+        if not events:
+            return [], {}, {}
+
+        step_sec = 1.0 / max(0.2, float(settings.sample_fps))
+        b_half = 0.25 + 0.25 * step_sec
+        max_end = (
+            safe_end
+            if safe_end is not None
+            else (
+                meta.duration_sec
+                if meta.duration_sec > 0.0
+                else max(ev.end_sec for ev in events) + step_sec + b_half
+            )
+        )
+        _, _, roi_w, roi_h = crop_rect
+        frame_bytes = max(1, roi_w * roi_h * 3)
+        target_fps = max(15.0, min(_STAGE2_MAX_FPS, float(meta.fps or 25.0)))
+
+        # Collect raw intervals (start, end, keep_start, keep_end, kind, payload)
+        raw_intervals: list[tuple[float, float, float, float, str, Any]] = []
+        boundary_tasks: list[_V2BoundaryTask] = []
+
+        for idx, ev in enumerate(events):
+            for t in ev.interior_timestamps:
+                ws = max(safe_start, min(t - 0.05, max_end - 0.11))
+                we = min(max_end, max(t + 0.06, ws + 0.11))
+                ks = max(safe_start, float(t) - 0.08)
+                ke = min(max_end, float(t) + 0.08)
+                if we > ws + 0.01 and ke >= ks:
+                    raw_intervals.append((ws, we, ks, ke, "int", (idx, float(t))))
+
+            if not settings.enable_boundary_refine:
+                continue
+
+            if not ev.abut_prev:
+                raw_start = (
+                    ev.prev_diff_t
+                    if ev.prev_diff_t is not None
+                    else (ev.first_seen_t - step_sec)
+                )
+                ws = max(safe_start, min(ev.start_sec - b_half, raw_start - 0.12))
+                we = min(max_end, max(ev.start_sec + b_half, ev.first_seen_t + 0.15))
+                if idx > 0 and events[idx - 1].last_seen_t + 0.08 < ev.first_seen_t:
+                    ws = max(ws, events[idx - 1].last_seen_t + 0.04)
+                if ev.abut_next and idx + 1 < len(events):
+                    upper_lim = 0.5 * (ev.last_seen_t + events[idx + 1].first_seen_t)
+                elif idx + 1 < len(events):
+                    upper_lim = events[idx + 1].first_seen_t - 0.04
+                else:
+                    upper_lim = ev.last_seen_t + 0.12
+                we = min(max_end, we, max(ev.first_seen_t + 0.04, upper_lim))
+                if we - ws > 0.05:
+                    tid = len(boundary_tasks)
+                    bt = _V2BoundaryTask(
+                        task_id=tid,
+                        mode="appear",
+                        left_idx=None,
+                        right_idx=idx,
+                        win_start=ws,
+                        win_end=we,
+                    )
+                    boundary_tasks.append(bt)
+                    ks = max(safe_start, bt.win_start - 0.04)
+                    ke = min(max_end, bt.win_end + 0.06)
+                    raw_intervals.append((ws, min(max_end, we + 0.04), ks, ke, "bnd", bt))
+
+            if ev.abut_next and idx + 1 < len(events):
+                nxt = events[idx + 1]
+                mid_t = 0.5 * (ev.last_seen_t + nxt.first_seen_t)
+                ws = max(
+                    safe_start,
+                    ev.first_seen_t - 0.02,
+                    min(mid_t - b_half, ev.last_seen_t - 0.15),
+                )
+                we = min(
+                    max_end,
+                    nxt.last_seen_t + 0.02,
+                    max(mid_t + b_half, nxt.first_seen_t + 0.15),
+                )
+                if we - ws > 0.05:
+                    tid = len(boundary_tasks)
+                    bt = _V2BoundaryTask(
+                        task_id=tid,
+                        mode="switch",
+                        left_idx=idx,
+                        right_idx=idx + 1,
+                        win_start=ws,
+                        win_end=we,
+                    )
+                    boundary_tasks.append(bt)
+                    ks = max(safe_start, bt.win_start - 0.04)
+                    ke = min(max_end, bt.win_end + 0.06)
+                    raw_intervals.append((ws, min(max_end, we + 0.04), ks, ke, "bnd", bt))
+            elif not ev.abut_next:
+                raw_end = (
+                    ev.next_diff_t
+                    if ev.next_diff_t is not None
+                    else (ev.last_seen_t + step_sec)
+                )
+                ws = max(safe_start, min(ev.end_sec - b_half, ev.last_seen_t - 0.15))
+                we = min(max_end, max(ev.end_sec + b_half, raw_end + 0.12))
+                if idx > 0 and not ev.abut_prev:
+                    lower_lim = events[idx - 1].last_seen_t + 0.04
+                else:
+                    lower_lim = ev.first_seen_t - 0.02
+                ws = max(safe_start, ws, min(ev.last_seen_t - 0.04, lower_lim))
+                if idx + 1 < len(events):
+                    we = min(
+                        max_end,
+                        we,
+                        max(ev.last_seen_t + 0.05, events[idx + 1].first_seen_t - 0.04),
+                    )
+                if we - ws > 0.05:
+                    tid = len(boundary_tasks)
+                    bt = _V2BoundaryTask(
+                        task_id=tid,
+                        mode="disappear",
+                        left_idx=idx,
+                        right_idx=None,
+                        win_start=ws,
+                        win_end=we,
+                    )
+                    boundary_tasks.append(bt)
+                    ks = max(safe_start, bt.win_start - 0.04)
+                    ke = min(max_end, bt.win_end + 0.06)
+                    raw_intervals.append((ws, min(max_end, we + 0.04), ks, ke, "bnd", bt))
+
+        if not raw_intervals:
+            return [], {}, {}
+
+        raw_intervals.sort(key=lambda item: (item[0], item[1]))
+        chunks: list[_V2FetchChunk] = []
+        last_interior_chunk: dict[int, int] = {}
+        bt_ref_count: dict[int, int] = {}
+
+        cur_chunk: _V2FetchChunk | None = None
+        for ws, we, ks, ke, kind, payload in raw_intervals:
+            item_start = min(ws, ks)
+            item_end = min(max_end, max(we, ke + 0.02))
+            if cur_chunk is None:
+                init_ranges, _ = _merge_time_ranges([(ks, ke)])
+                cur_chunk = _V2FetchChunk(
+                    start_sec=item_start,
+                    end_sec=item_end,
+                    keep_ranges=init_ranges,
+                )
+            else:
+                new_start = min(cur_chunk.start_sec, item_start)
+                new_end = max(cur_chunk.end_sec, item_end)
+                cand_ranges, kept_span_sec = _merge_time_ranges(
+                    [*cur_chunk.keep_ranges, (ks, ke)]
+                )
+                est_kept_bytes = kept_span_sec * target_fps * float(frame_bytes)
+                if (
+                    ws - cur_chunk.end_sec <= _STAGE2_COALESCE_GAP_SEC
+                    and (new_end - new_start) <= _STAGE2_MAX_CHUNK_SPAN_SEC
+                    and est_kept_bytes <= float(_STAGE2_MAX_KEPT_BYTES)
+                ):
+                    cur_chunk.start_sec = new_start
+                    cur_chunk.end_sec = new_end
+                    cur_chunk.keep_ranges = cand_ranges
+                else:
+                    chunks.append(cur_chunk)
+                    init_ranges, _ = _merge_time_ranges([(ks, ke)])
+                    cur_chunk = _V2FetchChunk(
+                        start_sec=item_start,
+                        end_sec=item_end,
+                        keep_ranges=init_ranges,
+                    )
+
+            c_idx = len(chunks)
+            if kind == "int":
+                ev_idx, t = payload
+                cur_chunk.interior_targets.append((ev_idx, t))
+                last_interior_chunk[ev_idx] = c_idx
+            else:
+                bt: _V2BoundaryTask = payload
+                cur_chunk.boundary_tasks.append(bt)
+                if bt.left_idx is not None:
+                    bt_ref_count[bt.left_idx] = bt_ref_count.get(bt.left_idx, 0) + 1
+                if bt.right_idx is not None:
+                    bt_ref_count[bt.right_idx] = bt_ref_count.get(bt.right_idx, 0) + 1
+
+        if cur_chunk is not None:
+            chunks.append(cur_chunk)
+
+        return chunks, last_interior_chunk, bt_ref_count
+
+    def _run_v2_stage2(
+        self,
+        video_path: Path,
+        meta: VideoMeta,
+        pixel_rects: dict[RoiRole, tuple[int, int, int, int]],
+        events_by_role: dict[RoiRole, list[VisualSubtitleEvent]],
+        settings: OcrSettings,
+        safe_start: float,
+        safe_end: float | None,
+        hdr_lut: np.ndarray | None,
+        cancel_event: threading.Event | None,
+        on_progress: ProgressCallback | None,
+    ) -> tuple[dict[RoiRole, dict[int, list[AlignedLineViews]]], list[_AmbiguousBoundary]]:
+        line_views_by_role: dict[RoiRole, dict[int, list[AlignedLineViews]]] = {
+            role: {} for role in pixel_rects
+        }
+        ambiguous_boundaries: list[_AmbiguousBoundary] = []
+
+        role_chunks: list[
+            tuple[RoiRole, list[_V2FetchChunk], dict[int, int], dict[int, int]]
+        ] = []
+        total_work = 0
+        for role, events in events_by_role.items():
+            chunks, last_int_chunk, bt_ref_count = self._build_stage2_role_chunks(
+                meta=meta,
+                crop_rect=pixel_rects[role],
+                events=events,
+                settings=settings,
+                safe_start=safe_start,
+                safe_end=safe_end,
+            )
+            role_chunks.append((role, chunks, last_int_chunk, bt_ref_count))
+            total_work += len(events) + sum(len(ch.boundary_tasks) for ch in chunks)
+
+        if total_work == 0:
+            if on_progress:
+                on_progress(0.75, "阶段2/3：视觉切段与时间轴精修")
+            return line_views_by_role, ambiguous_boundaries
+
+        if on_progress:
+            on_progress(0.50, f"阶段2/3：视觉切段与时间轴精修 (0/{total_work})")
+
+        done_work = 0
+        step_sec = 1.0 / max(0.2, float(settings.sample_fps))
+        max_end = (
+            safe_end
+            if safe_end is not None
+            else (meta.duration_sec if meta.duration_sec > 0.0 else 1e9)
+        )
+
+        # Build flat fetch schedule across roles so ThreadPoolExecutor keeps 4 workers busy
+        flat_items: list[tuple[RoiRole, int, _V2FetchChunk]] = []
+        role_meta: dict[RoiRole, tuple[dict[int, int], dict[int, int]]] = {}
+        for role, chunks, last_int_chunk, bt_ref_count in role_chunks:
+            role_meta[role] = (last_int_chunk, bt_ref_count)
+            for c_idx, ch in enumerate(chunks):
+                flat_items.append((role, c_idx, ch))
+
+        # Per-role streaming state (cleared as each event finishes)
+        interior_buf: dict[tuple[RoiRole, int], list[np.ndarray]] = {}
+        templates: dict[tuple[RoiRole, int], Any] = {}
+        pending_bnds: dict[
+            RoiRole, list[tuple[_V2BoundaryTask, list[tuple[float, np.ndarray]]]]
+        ] = {role: [] for role in pixel_rects}
+        remaining_bt_refs: dict[tuple[RoiRole, int], int] = {
+            (role, ev_idx): cnt
+            for role, (_, ref_map) in role_meta.items()
+            for ev_idx, cnt in ref_map.items()
+        }
+
+        def _update_stage2_progress() -> None:
+            if on_progress:
+                pct = 0.50 + 0.25 * min(1.0, done_work / float(total_work))
+                on_progress(
+                    pct,
+                    f"阶段2/3：视觉切段与时间轴精修 ({done_work}/{total_work})",
+                )
+
+        def _try_resolve_boundaries(role: RoiRole) -> None:
+            nonlocal done_work
+            events = events_by_role[role]
+            still_pending: list[
+                tuple[_V2BoundaryTask, list[tuple[float, np.ndarray]]]
+            ] = []
+            for bt, sub_frames in pending_bnds[role]:
+                left_ready = bt.left_idx is None or (role, bt.left_idx) in templates
+                right_ready = bt.right_idx is None or (role, bt.right_idx) in templates
+                if not (left_ready and right_ready):
+                    still_pending.append((bt, sub_frames))
+                    continue
+
+                if len(sub_frames) >= 2:
+                    ts_list = [fts for fts, _ in sub_frames]
+                    s_left = (
+                        score_window_against_template(
+                            sub_frames, templates[(role, bt.left_idx)]
+                        )
+                        if bt.left_idx is not None
+                        else None
+                    )
+                    s_right = (
+                        score_window_against_template(
+                            sub_frames, templates[(role, bt.right_idx)]
+                        )
+                        if bt.right_idx is not None
+                        else None
+                    )
+                    boundary_ts, margin = refine_boundary_changepoint(
+                        ts_list, s_left, s_right, mode=bt.mode, thresh=0.52
+                    )
+                    if bt.mode == "appear" and bt.right_idx is not None:
+                        ev_r = events[bt.right_idx]
+                        if boundary_ts <= ev_r.last_seen_t + 0.04:
+                            ev_r.start_sec = max(safe_start, boundary_ts)
+                    elif bt.mode == "disappear" and bt.left_idx is not None:
+                        ev_l = events[bt.left_idx]
+                        if boundary_ts >= ev_l.first_seen_t - 0.04:
+                            ev_l.end_sec = min(max_end, boundary_ts)
+                    elif (
+                        bt.mode == "switch"
+                        and bt.left_idx is not None
+                        and bt.right_idx is not None
+                    ):
+                        ev_l = events[bt.left_idx]
+                        ev_r = events[bt.right_idx]
+                        dis_ts, margin_l = refine_boundary_changepoint(
+                            ts_list, s_left, None, mode="disappear", thresh=0.52
+                        )
+                        app_ts, margin_r = refine_boundary_changepoint(
+                            ts_list, None, s_right, mode="appear", thresh=0.52
+                        )
+                        has_blank_gap = (
+                            app_ts > dis_ts + 1e-4
+                            and s_left is not None
+                            and s_right is not None
+                            and any(
+                                dis_ts - 1e-6 <= fts < app_ts - 1e-6
+                                and max(float(s_left[fi]), float(s_right[fi])) < 0.52
+                                for fi, fts in enumerate(ts_list)
+                            )
+                        )
+                        if has_blank_gap:
+                            if dis_ts >= ev_l.first_seen_t - 0.04:
+                                ev_l.end_sec = min(max_end, dis_ts)
+                            if app_ts <= ev_r.last_seen_t + 0.04:
+                                ev_r.start_sec = max(safe_start, app_ts)
+                            margin = min(margin_l, margin_r)
+                        else:
+                            if (ev_l.first_seen_t - 0.04) <= boundary_ts <= (
+                                ev_r.last_seen_t + 0.04
+                            ):
+                                ev_l.end_sec = boundary_ts
+                                ev_r.start_sec = boundary_ts
+
+                    if margin < _AMBIGUOUS_MARGIN_THRESH:
+                        l_boxes = (
+                            [
+                                alv.line_box
+                                for alv in line_views_by_role[role].get(bt.left_idx, [])
+                            ]
+                            if bt.left_idx is not None
+                            else []
+                        )
+                        r_boxes = (
+                            [
+                                alv.line_box
+                                for alv in line_views_by_role[role].get(bt.right_idx, [])
+                            ]
+                            if bt.right_idx is not None
+                            else []
+                        )
+                        if bt.mode == "appear":
+                            crop_boxes = r_boxes
+                        elif bt.mode == "disappear":
+                            crop_boxes = l_boxes
+                        else:
+                            crop_boxes = _merge_switch_line_boxes(l_boxes, r_boxes)
+                        if crop_boxes:
+                            crops_per_frame = [
+                                _crop_frame_for_boxes(fimg, crop_boxes)
+                                for _, fimg in sub_frames
+                            ]
+                            ambiguous_boundaries.append(
+                                _AmbiguousBoundary(
+                                    role=role,
+                                    mode=bt.mode,
+                                    left_idx=bt.left_idx,
+                                    right_idx=bt.right_idx,
+                                    timestamps=ts_list,
+                                    line_boxes=crop_boxes,
+                                    crops_per_frame=crops_per_frame,
+                                    old_margin=margin,
+                                )
+                            )
+
+                for ev_idx_ref in (bt.left_idx, bt.right_idx):
+                    if ev_idx_ref is None:
+                        continue
+                    key = (role, ev_idx_ref)
+                    rem = remaining_bt_refs.get(key, 0) - 1
+                    if rem <= 0:
+                        remaining_bt_refs.pop(key, None)
+                        templates.pop(key, None)
+                    else:
+                        remaining_bt_refs[key] = rem
+
+                done_work += 1
+                _update_stage2_progress()
+
+            pending_bnds[role] = still_pending
+
+        flat_iter = iter(flat_items)
+        in_flight: deque[
+            tuple[RoiRole, int, _V2FetchChunk, Future[list[tuple[float, np.ndarray]]]]
+        ] = deque()
+
+        with ThreadPoolExecutor(
+            max_workers=_STAGE2_WORKERS, thread_name_prefix="Stage2Fetch"
+        ) as pool:
+            def _fill() -> None:
+                while len(in_flight) < _STAGE2_PREFETCH:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return
+                    try:
+                        role, c_idx, ch = next(flat_iter)
+                    except StopIteration:
+                        return
+                    fut = pool.submit(
+                        extract_window_frames,
+                        video_path=video_path,
+                        meta=meta,
+                        crop_rect=pixel_rects[role],
+                        start_sec=ch.start_sec,
+                        end_sec=ch.end_sec,
+                        ffmpeg_path=self.ffmpeg_path,
+                        cancel_event=cancel_event,
+                        max_fps=_STAGE2_MAX_FPS,
+                        hdr_lut=hdr_lut,
+                        keep_ranges=ch.keep_ranges,
+                    )
+                    in_flight.append((role, c_idx, ch, fut))
+
+            try:
+                _fill()
+                while in_flight:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return line_views_by_role, ambiguous_boundaries
+                    role, c_idx, ch, fut = in_flight.popleft()
+                    chunk_frames = fut.result()
+                    _fill()
+                    if cancel_event is not None and cancel_event.is_set():
+                        return line_views_by_role, ambiguous_boundaries
+
+                    events = events_by_role[role]
+                    last_int_chunk, _ = role_meta[role]
+                    _, _, roi_w, roi_h = pixel_rects[role]
+                    match_tol = max(0.15, step_sec)
+
+                    # 1. Extract nearest frame for each interior timestamp owned by this chunk
+                    if chunk_frames and ch.interior_targets:
+                        frame_ts_arr = np.array([fts for fts, _ in chunk_frames], dtype=np.float64)
+                        for ev_idx, target_t in ch.interior_targets:
+                            pos = int(np.argmin(np.abs(frame_ts_arr - target_t)))
+                            if abs(float(frame_ts_arr[pos]) - target_t) <= match_tol:
+                                interior_buf.setdefault((role, ev_idx), []).append(
+                                    chunk_frames[pos][1]
+                                )
+
+                    # 2. Extract boundary task sub-windows before dropping chunk_frames
+                    for bt in ch.boundary_tasks:
+                        sub_frames = [
+                            (fts, fimg)
+                            for fts, fimg in chunk_frames
+                            if (bt.win_start - 0.025) <= fts <= (bt.win_end + 0.045)
+                        ]
+                        pending_bnds[role].append((bt, sub_frames))
+
+                    del chunk_frames
+
+                    # 3. Finalize any events whose interior frames completed in this chunk
+                    finished_ev_indices = sorted(
+                        {
+                            ev_idx
+                            for ev_idx, _ in ch.interior_targets
+                            if last_int_chunk.get(ev_idx) == c_idx
+                        }
+                    )
+                    for ev_idx in finished_ev_indices:
+                        ev = events[ev_idx]
+                        frames_for_ev = interior_buf.pop((role, ev_idx), [])
+                        if not frames_for_ev:
+                            fallback = extract_single_frame(
+                                video_path=video_path,
+                                timestamp_sec=ev.first_seen_t,
+                                ffmpeg_path=self.ffmpeg_path,
+                                crop_rect=pixel_rects[role],
+                                hdr_lut=hdr_lut,
+                            )
+                            if fallback is not None:
+                                frames_for_ev = [fallback]
+
+                        if frames_for_ev:
+                            if settings.enable_boundary_refine and remaining_bt_refs.get(
+                                (role, ev_idx), 0
+                            ) > 0:
+                                ev_boxes = [
+                                    b
+                                    for f_map in ev.band_boxes_per_frame
+                                    for blist in f_map.values()
+                                    for b in blist
+                                ]
+                                templates[(role, ev_idx)] = build_stroke_template(
+                                    frames_for_ev, ev_boxes
+                                )
+                            line_boxes = compute_consensus_line_boxes(
+                                ev.band_boxes_per_frame,
+                                roi_width=roi_w,
+                                roi_height=roi_h,
+                                band_polarities=ev.band_polarities,
+                            )
+                            line_views_by_role[role][ev_idx] = [
+                                synthesize_aligned_line_views(
+                                    frames_for_ev, lb, max_frames=11
+                                )
+                                for lb in line_boxes
+                            ]
+                        else:
+                            if settings.enable_boundary_refine and remaining_bt_refs.get(
+                                (role, ev_idx), 0
+                            ) > 0:
+                                templates[(role, ev_idx)] = None
+                            line_views_by_role[role][ev_idx] = []
+
+                        del frames_for_ev
+                        done_work += 1
+                        _update_stage2_progress()
+
+                    # 4. Resolve any pending boundary tasks whose templates are now ready
+                    if pending_bnds[role]:
+                        _try_resolve_boundaries(role)
+
+                # Defensive drain for degenerate sub-10ms clips where an event had no chunks
+                if cancel_event is None or not cancel_event.is_set():
+                    for role, pend in pending_bnds.items():
+                        if not pend:
+                            continue
+                        for bt, _ in pend:
+                            if bt.left_idx is not None:
+                                templates.setdefault((role, bt.left_idx), None)
+                            if bt.right_idx is not None:
+                                templates.setdefault((role, bt.right_idx), None)
+                        _try_resolve_boundaries(role)
+            finally:
+                for _, _, _, fut in in_flight:
+                    fut.cancel()
+
+        return line_views_by_role, ambiguous_boundaries
+
+    def _run_v2_stage3(
+        self,
+        meta: VideoMeta,
+        pixel_rects: dict[RoiRole, tuple[int, int, int, int]],
+        events_by_role: dict[RoiRole, list[VisualSubtitleEvent]],
+        line_views_by_role: dict[RoiRole, dict[int, list[AlignedLineViews]]],
+        ambiguous_boundaries: list[_AmbiguousBoundary],
+        profiles_by_role: dict[RoiRole, SubtitleProfile | None],
+        settings: OcrSettings,
+        cancel_event: threading.Event | None,
+        on_progress: ProgressCallback | None,
+    ) -> list[SubtitleEntry]:
+        if on_progress:
+            on_progress(0.75, "阶段3/3：去背景融合识别...")
+
+        event_keys: list[tuple[RoiRole, int]] = [
+            (role, ev_idx)
+            for role, events in events_by_role.items()
+            for ev_idx in range(len(events))
+        ]
+        total_event_crops = sum(
+            len(alv.views)
+            for role, ev_idx in event_keys
+            for alv in line_views_by_role.get(role, {}).get(ev_idx, ())
+        )
+        total_amb_crops = sum(
+            len(fc) for amb in ambiguous_boundaries for fc in amb.crops_per_frame
+        )
+        total_crops = total_event_crops + total_amb_crops
+        if total_crops == 0:
+            return []
+
+        character = self.ocr_engine.character_list
+        processed_crops = 0
+        decoded_lines: dict[
+            tuple[RoiRole, int], list[tuple[ConsensusLineBox, str, float]]
+        ] = {}
+
+        def _flush_event_batch(
+            chunk_crops: list[np.ndarray],
+            chunk_slices: list[tuple[RoiRole, int, int, int, AlignedLineViews]],
+        ) -> bool:
+            nonlocal processed_crops
+            if not chunk_crops:
+                return True
+            if cancel_event is not None and cancel_event.is_set():
+                return False
+            chunk_probs = self.ocr_engine.run_rec_probs_batch(chunk_crops)
+            for role, ev_idx, start_i, count, alv in chunk_slices:
+                txt, conf = fuse_aligned_ctc_probs(
+                    chunk_probs[start_i : start_i + count],
+                    alv.weights,
+                    character,
+                    has_cleaned_view=alv.has_cleaned_view,
+                )
+                decoded_lines.setdefault((role, ev_idx), []).append(
+                    (alv.line_box, txt, conf)
+                )
+            processed_crops += len(chunk_crops)
+            del chunk_probs
+            if on_progress:
+                pct = 0.75 + 0.20 * min(1.0, processed_crops / float(total_crops))
+                on_progress(
+                    pct,
+                    f"阶段3/3：去背景融合识别 ({processed_crops}/{total_crops})",
+                )
+            return True
+
+        # Stream-decode events in bounded 64-event chunks (releasing line views as popped)
+        for ev_start in range(0, len(event_keys), _STAGE3_EVENT_CHUNK):
+            if cancel_event is not None and cancel_event.is_set():
+                return []
+            batch_keys = event_keys[ev_start : ev_start + _STAGE3_EVENT_CHUNK]
+            chunk_crops: list[np.ndarray] = []
+            chunk_slices: list[tuple[RoiRole, int, int, int, AlignedLineViews]] = []
+            for role, ev_idx in batch_keys:
+                views_map = line_views_by_role.get(role)
+                ev_views = views_map.pop(ev_idx, []) if views_map is not None else []
+                for alv in ev_views:
+                    if not alv.views:
+                        continue
+                    start_i = len(chunk_crops)
+                    chunk_crops.extend(alv.views)
+                    chunk_slices.append((role, ev_idx, start_i, len(alv.views), alv))
+                    if len(chunk_crops) >= _STAGE3_REC_BATCH_CHUNK:
+                        if not _flush_event_batch(chunk_crops, chunk_slices):
+                            return []
+                        chunk_crops.clear()
+                        chunk_slices.clear()
+            if not _flush_event_batch(chunk_crops, chunk_slices):
+                return []
+            del chunk_crops, chunk_slices
+
+        line_views_by_role.clear()
+
+        event_texts: dict[tuple[RoiRole, int], tuple[str, float, list[ConsensusLineBox]]] = {}
+        for role, events in events_by_role.items():
+            for ev_idx in range(len(events)):
+                parts = decoded_lines.get((role, ev_idx), [])
+                if not parts:
+                    continue
+                lboxes = [p[0] for p in parts]
+                ltexts = [p[1] for p in parts]
+                lconfs = [p[2] for p in parts]
+                joined_txt, mean_conf = _join_line_boxes_and_texts(lboxes, ltexts, lconfs)
+                if joined_txt:
+                    event_texts[(role, ev_idx)] = (joined_txt, mean_conf, lboxes)
+
+        # Refine any visually ambiguous transitions in bounded crop batches
+        if total_amb_crops > 0 and ambiguous_boundaries:
+            amb_frame_texts: dict[tuple[int, int], str] = {}
+            amb_chunk_crops: list[np.ndarray] = []
+            amb_chunk_slices: list[tuple[int, int, int, int]] = []
+
+            def _flush_amb_batch() -> bool:
+                nonlocal processed_crops
+                if not amb_chunk_crops:
+                    return True
+                if cancel_event is not None and cancel_event.is_set():
+                    return False
+                amb_probs = self.ocr_engine.run_rec_probs_batch(amb_chunk_crops)
+                for a_idx, f_idx, start_i, count in amb_chunk_slices:
+                    amb = ambiguous_boundaries[a_idx]
+                    f_txts: list[str] = []
+                    f_confs: list[float] = []
+                    for po in amb_probs[start_i : start_i + count]:
+                        txt, conf = decode_ctc_with_spaces(
+                            po.probs[np.newaxis, ...], [po.valid_steps], character
+                        )[0]
+                        f_txts.append(txt)
+                        f_confs.append(conf)
+                    joined, _ = _join_line_boxes_and_texts(amb.line_boxes, f_txts, f_confs)
+                    amb_frame_texts[(a_idx, f_idx)] = joined
+                processed_crops += len(amb_chunk_crops)
+                del amb_probs
+                if on_progress:
+                    pct = 0.75 + 0.20 * min(1.0, processed_crops / float(total_crops))
+                    on_progress(
+                        pct,
+                        f"阶段3/3：去背景融合识别 ({processed_crops}/{total_crops})",
+                    )
+                return True
+
+            for a_idx, amb in enumerate(ambiguous_boundaries):
+                for f_idx, frame_crops in enumerate(amb.crops_per_frame):
+                    if not frame_crops:
+                        continue
+                    if (
+                        amb_chunk_crops
+                        and len(amb_chunk_crops) + len(frame_crops) > _STAGE3_AMB_CROP_CHUNK
+                    ):
+                        if not _flush_amb_batch():
+                            return []
+                        amb_chunk_crops.clear()
+                        amb_chunk_slices.clear()
+                    start_i = len(amb_chunk_crops)
+                    amb_chunk_crops.extend(frame_crops)
+                    amb_chunk_slices.append((a_idx, f_idx, start_i, len(frame_crops)))
+                amb.crops_per_frame.clear()
+
+            if not _flush_amb_batch():
+                return []
+            del amb_chunk_crops, amb_chunk_slices
+
+            for a_idx, amb in enumerate(ambiguous_boundaries):
+                n_f = len(amb.timestamps)
+                if n_f < 2:
+                    continue
+                events = events_by_role[amb.role]
+                texts = [amb_frame_texts.get((a_idx, fi), "") for fi in range(n_f)]
+
+                if amb.mode == "appear" and amb.right_idx is not None:
+                    rep_r = event_texts.get((amb.role, amb.right_idx), ("", 0.0, []))[0]
+                    if not rep_r:
+                        continue
+                    s_r = np.array(
+                        [
+                            1.0
+                            if matches_boundary_text(
+                                ft, rep_r, settings.similarity_threshold
+                            )
+                            else (
+                                text_similarity(ft, rep_r, fold_cjk_variants=True)
+                                if ft
+                                else 0.0
+                            )
+                            for ft in texts
+                        ],
+                        dtype=np.float32,
+                    )
+                    b_ts, new_margin = refine_boundary_changepoint(
+                        amb.timestamps, None, s_r, mode="appear", thresh=0.52
+                    )
+                    ev_r = events[amb.right_idx]
+                    if new_margin > amb.old_margin and b_ts <= ev_r.last_seen_t + 0.04:
+                        ev_r.start_sec = max(0.0, b_ts)
+                elif amb.mode == "disappear" and amb.left_idx is not None:
+                    rep_l = event_texts.get((amb.role, amb.left_idx), ("", 0.0, []))[0]
+                    if not rep_l:
+                        continue
+                    s_l = np.array(
+                        [
+                            1.0
+                            if matches_boundary_text(
+                                ft, rep_l, settings.similarity_threshold
+                            )
+                            else (
+                                text_similarity(ft, rep_l, fold_cjk_variants=True)
+                                if ft
+                                else 0.0
+                            )
+                            for ft in texts
+                        ],
+                        dtype=np.float32,
+                    )
+                    b_ts, new_margin = refine_boundary_changepoint(
+                        amb.timestamps, s_l, None, mode="disappear", thresh=0.52
+                    )
+                    ev_l = events[amb.left_idx]
+                    if new_margin > amb.old_margin and b_ts >= ev_l.first_seen_t - 0.04:
+                        ev_l.end_sec = (
+                            min(meta.duration_sec, b_ts)
+                            if meta.duration_sec > 0.0
+                            else b_ts
+                        )
+                elif (
+                    amb.mode == "switch"
+                    and amb.left_idx is not None
+                    and amb.right_idx is not None
+                ):
+                    rep_l = event_texts.get((amb.role, amb.left_idx), ("", 0.0, []))[0]
+                    rep_r = event_texts.get((amb.role, amb.right_idx), ("", 0.0, []))[0]
+                    if not rep_l or not rep_r:
+                        continue
+                    s_l = np.array(
+                        [
+                            text_similarity(ft, rep_l, fold_cjk_variants=True)
+                            if ft
+                            else 0.0
+                            for ft in texts
+                        ],
+                        dtype=np.float32,
+                    )
+                    s_r = np.array(
+                        [
+                            text_similarity(ft, rep_r, fold_cjk_variants=True)
+                            if ft
+                            else 0.0
+                            for ft in texts
+                        ],
+                        dtype=np.float32,
+                    )
+                    b_ts, new_margin = refine_boundary_changepoint(
+                        amb.timestamps, s_l, s_r, mode="switch", thresh=0.52
+                    )
+                    ev_l = events[amb.left_idx]
+                    ev_r = events[amb.right_idx]
+                    if new_margin > amb.old_margin and (
+                        ev_l.first_seen_t - 0.04
+                    ) <= b_ts <= (ev_r.last_seen_t + 0.04):
+                        ev_l.end_sec = b_ts
+                        ev_r.start_sec = b_ts
+
+        # Dim 4 Post-Rec Watermark Check + Confidence/Duration Filtering
+        raw_entries: list[SubtitleEntry] = []
+        for role, events in events_by_role.items():
+            _, _, roi_w, roi_h = pixel_rects[role]
+            rw = float(max(1, roi_w))
+            rh = float(max(1, roi_h))
+            prof = profiles_by_role.get(role)
+            role_min_conf = (
+                profile_matched_min_confidence(settings.min_confidence)
+                if prof is not None
+                else settings.min_confidence
+            )
+
+            active_ev_indices: list[int] = []
+            event_specs: list[tuple[tuple[float, float, float, float], str]] = []
+            for ev_idx in range(len(events)):
+                et = event_texts.get((role, ev_idx))
+                if et is None:
+                    continue
+                txt, _, lboxes = et
+                bbox = (
+                    min(b.x1 for b in lboxes) / rw,
+                    min(b.y1 for b in lboxes) / rh,
+                    max(b.x2 for b in lboxes) / rw,
+                    max(b.y2 for b in lboxes) / rh,
+                )
+                active_ev_indices.append(ev_idx)
+                event_specs.append((bbox, txt))
+
+            dropped_local = (
+                filter_post_rec_watermarks(event_specs, profile=prof)
+                if settings.filter_background_text
+                else set()
+            )
+
+            role_entries: list[SubtitleEntry] = []
+            for local_i, ev_idx in enumerate(active_ev_indices):
+                if local_i in dropped_local:
+                    continue
+                txt, conf, _ = event_texts[(role, ev_idx)]
+                if not txt or conf < role_min_conf:
+                    continue
+                ev = events[ev_idx]
+                start_t = max(0.0, float(ev.start_sec))
+                end_t = (
+                    min(meta.duration_sec, float(ev.end_sec))
+                    if meta.duration_sec > 0.0
+                    else float(ev.end_sec)
+                )
+                if end_t <= start_t:
+                    continue
+                if (end_t - start_t) + 1e-4 < settings.min_duration_sec:
+                    continue
+                if role_entries and start_t < role_entries[-1].end_sec:
+                    start_t = role_entries[-1].end_sec
+                    if end_t <= start_t:
+                        continue
+                role_entries.append(
+                    SubtitleEntry(
+                        role=role,
+                        start_sec=start_t,
+                        end_sec=end_t,
+                        text=txt,
+                        confidence=conf,
+                    )
+                )
+            raw_entries.extend(role_entries)
+
+        if on_progress:
+            on_progress(0.98, "阶段3/3：去背景融合识别 (合并收敛)")
+
+        return consolidate_final_entries(
+            raw_entries,
+            similarity_threshold=settings.similarity_threshold,
+            max_gap_sec=0.35,
+        )
+
+    # ------------------------------------------------------------------
+    # Legacy Mock-Engine Compatibility Path (for duck-typed test doubles)
+    # ------------------------------------------------------------------
+
+    def _recognize_batch_compat(
+        self, images_bgr: list[np.ndarray], min_confidence: float
+    ) -> list[tuple[str, float]]:
+        if not images_bgr:
+            return []
+        if hasattr(self.ocr_engine, "recognize_batch"):
+            return self.ocr_engine.recognize_batch(images_bgr, min_confidence=min_confidence)
+        return [
+            self.ocr_engine.recognize(img, min_confidence=min_confidence)
+            for img in images_bgr
+        ]
+
+    def _run_legacy_mock_pipeline(
+        self,
+        video_path: Path,
+        meta: VideoMeta,
+        pixel_rects: dict[RoiRole, tuple[int, int, int, int]],
+        settings: OcrSettings,
+        safe_start: float,
+        safe_end: float | None,
+        span_sec: float,
+        cancel_event: threading.Event | None,
+        on_progress: ProgressCallback | None,
+        on_live_entry: LiveEntryCallback | None,
+    ) -> list[SubtitleEntry]:
         stage1_weight = 0.75 if settings.enable_boundary_refine else 1.0
-        stage1_prefix = _stage1_label(settings)
+        total_stages = 2 if settings.enable_boundary_refine else 1
+        stage1_prefix = f"阶段1/{total_stages}：识别字幕内容"
         if on_progress:
             on_progress(0.0, f"{stage1_prefix}...")
 
-        samples_by_role: dict[RoiRole, list[FrameOcrSample]] = {role: [] for role in pixel_rects}
+        samples_by_role: dict[RoiRole, list[FrameOcrSample]] = {
+            role: [] for role in pixel_rects
+        }
         frame_boxes_by_role: dict[RoiRole, list[list[BoxFeature]]] = {
             role: [] for role in pixel_rects
         }
@@ -178,48 +1924,25 @@ class SubtitleOcrPipeline:
         live_active_start: dict[RoiRole, float] = {}
         live_active_conf: dict[RoiRole, list[float]] = {}
 
-        if (
-            getattr(self.ocr_engine, "supports_async_gpu_pipeline", False)
-            and getattr(self.ocr_engine, "_static_coreml", None) is not None
-        ):
-            completed = self._run_stage1_async_gpu(
-                video_path=video_path,
-                pixel_rects=pixel_rects,
-                settings=settings,
-                safe_start=safe_start,
-                safe_end=safe_end,
-                span_sec=span_sec,
-                stage1_weight=stage1_weight,
-                samples_by_role=samples_by_role,
-                frame_boxes_by_role=frame_boxes_by_role,
-                ocr_frame_boxes_by_role=ocr_frame_boxes_by_role,
-                live_active_text=live_active_text,
-                live_active_start=live_active_start,
-                live_active_conf=live_active_conf,
-                cancel_event=cancel_event,
-                on_progress=on_progress,
-                on_live_entry=on_live_entry,
-            )
-        else:
-            completed = self._run_stage1_sync(
-                video_path=video_path,
-                pixel_rects=pixel_rects,
-                settings=settings,
-                safe_start=safe_start,
-                safe_end=safe_end,
-                span_sec=span_sec,
-                stage1_weight=stage1_weight,
-                samples_by_role=samples_by_role,
-                frame_boxes_by_role=frame_boxes_by_role,
-                ocr_frame_boxes_by_role=ocr_frame_boxes_by_role,
-                live_active_text=live_active_text,
-                live_active_start=live_active_start,
-                live_active_conf=live_active_conf,
-                cancel_event=cancel_event,
-                on_progress=on_progress,
-                on_live_entry=on_live_entry,
-            )
-
+        completed = self._run_legacy_stage1_sync(
+            video_path=video_path,
+            pixel_rects=pixel_rects,
+            settings=settings,
+            safe_start=safe_start,
+            safe_end=safe_end,
+            span_sec=span_sec,
+            stage1_weight=stage1_weight,
+            stage1_prefix=stage1_prefix,
+            samples_by_role=samples_by_role,
+            frame_boxes_by_role=frame_boxes_by_role,
+            live_active_text=live_active_text,
+            live_active_start=live_active_start,
+            live_active_conf=live_active_conf,
+            cancel_event=cancel_event,
+            on_progress=on_progress,
+            on_live_entry=on_live_entry,
+            ocr_frame_boxes_by_role=ocr_frame_boxes_by_role,
+        )
         if not completed or (cancel_event is not None and cancel_event.is_set()):
             return []
 
@@ -229,12 +1952,14 @@ class SubtitleOcrPipeline:
                     end_t = (
                         safe_end
                         if safe_end is not None
-                        else live_active_start[role] + (1.0 / max(0.2, settings.sample_fps))
+                        else live_active_start[role]
+                        + (1.0 / max(0.2, settings.sample_fps))
                     )
                     confs = live_active_conf[role]
                     mean_conf = sum(confs) / len(confs)
                     if (
-                        (end_t - live_active_start[role]) + 1e-4 >= settings.min_duration_sec
+                        (end_t - live_active_start[role]) + 1e-4
+                        >= settings.min_duration_sec
                         and mean_conf >= settings.min_confidence
                     ):
                         on_live_entry(
@@ -250,7 +1975,9 @@ class SubtitleOcrPipeline:
         profiles_by_role: dict[RoiRole, SubtitleProfile | None] = {
             role: None for role in pixel_rects
         }
-        if settings.filter_background_text:
+        if settings.filter_background_text and hasattr(
+            self.ocr_engine, "recognize_boxes_batch"
+        ):
             for role, ocr_feat_frames in ocr_frame_boxes_by_role.items():
                 strict_feat_frames = [
                     [b for b in fb if b.confidence >= settings.min_confidence]
@@ -288,19 +2015,19 @@ class SubtitleOcrPipeline:
                             confidence=f_conf,
                         )
 
-        segments_by_role: dict[RoiRole, list[CoarseSegment]] = {}
-        for role, samples in samples_by_role.items():
-            segments_by_role[role] = build_coarse_segments(
+        segments_by_role: dict[RoiRole, list[CoarseSegment]] = {
+            role: build_coarse_segments(
                 role=role,
                 samples=samples,
                 similarity_threshold=settings.similarity_threshold,
                 sample_fps=settings.sample_fps,
                 video_duration_sec=meta.duration_sec,
             )
+            for role, samples in samples_by_role.items()
+        }
 
-        # Stage 2: Boundary refinement (75% -> 100%)
         if settings.enable_boundary_refine:
-            self._refine_all_boundaries(
+            self._refine_legacy_boundaries(
                 video_path=video_path,
                 meta=meta,
                 pixel_rects=pixel_rects,
@@ -316,7 +2043,6 @@ class SubtitleOcrPipeline:
         if cancel_event is not None and cancel_event.is_set():
             return []
 
-        # Finalize entries per role (filter short flickers AFTER Stage 2, clamp overlaps)
         entries_by_role: dict[RoiRole, list[SubtitleEntry]] = {}
         for role, segments in segments_by_role.items():
             role_min_conf = (
@@ -330,7 +2056,11 @@ class SubtitleOcrPipeline:
                 if not text or conf < role_min_conf:
                     continue
                 start_t = max(0.0, seg.start_sec)
-                end_t = min(meta.duration_sec, seg.end_sec) if meta.duration_sec > 0 else seg.end_sec
+                end_t = (
+                    min(meta.duration_sec, seg.end_sec)
+                    if meta.duration_sec > 0
+                    else seg.end_sec
+                )
                 if end_t <= start_t:
                     continue
                 if (end_t - start_t) + 1e-4 < settings.min_duration_sec:
@@ -355,45 +2085,7 @@ class SubtitleOcrPipeline:
 
         return merge_role_entries(entries_by_role)
 
-    def _emit_resolved_sample(
-        self,
-        role: RoiRole,
-        ts: float,
-        text: str,
-        conf: float,
-        feats: list[BoxFeature] | None,
-        settings: OcrSettings,
-        safe_start: float,
-        span_sec: float,
-        stage1_weight: float,
-        samples_by_role: dict[RoiRole, list[FrameOcrSample]],
-        frame_boxes_by_role: dict[RoiRole, list[list[BoxFeature]]],
-        live_active_text: dict[RoiRole, str],
-        live_active_start: dict[RoiRole, float],
-        live_active_conf: dict[RoiRole, list[float]],
-        on_live_entry: LiveEntryCallback | None,
-        ocr_frame_boxes_by_role: dict[RoiRole, list[list[BoxFeature]]] | None = None,
-        is_fresh_ocr: bool = True,
-    ) -> None:
-        resolved_feats = feats if feats is not None else []
-        samples_by_role[role].append(FrameOcrSample(timestamp_sec=ts, text=text, confidence=conf))
-        frame_boxes_by_role[role].append(resolved_feats)
-        if is_fresh_ocr and ocr_frame_boxes_by_role is not None and resolved_feats:
-            ocr_frame_boxes_by_role[role].append(resolved_feats)
-        if on_live_entry is not None:
-            self._update_live_stream(
-                role=role,
-                ts=ts,
-                text=text,
-                conf=conf,
-                settings=settings,
-                live_active_text=live_active_text,
-                live_active_start=live_active_start,
-                live_active_conf=live_active_conf,
-                on_live_entry=on_live_entry,
-            )
-
-    def _run_stage1_sync(
+    def _run_legacy_stage1_sync(
         self,
         video_path: Path,
         pixel_rects: dict[RoiRole, tuple[int, int, int, int]],
@@ -402,6 +2094,7 @@ class SubtitleOcrPipeline:
         safe_end: float | None,
         span_sec: float,
         stage1_weight: float,
+        stage1_prefix: str,
         samples_by_role: dict[RoiRole, list[FrameOcrSample]],
         frame_boxes_by_role: dict[RoiRole, list[list[BoxFeature]]],
         live_active_text: dict[RoiRole, str],
@@ -410,7 +2103,7 @@ class SubtitleOcrPipeline:
         cancel_event: threading.Event | None,
         on_progress: ProgressCallback | None,
         on_live_entry: LiveEntryCallback | None,
-        ocr_frame_boxes_by_role: dict[RoiRole, list[list[BoxFeature]]] | None = None,
+        ocr_frame_boxes_by_role: dict[RoiRole, list[list[BoxFeature]]],
     ) -> bool:
         last_gray: dict[RoiRole, np.ndarray] = {}
         last_ocr_t: dict[RoiRole, float] = {}
@@ -463,36 +2156,37 @@ class SubtitleOcrPipeline:
                 else:
                     text, conf = last_ocr_result.get(role, ("", 0.0))
                     feats = last_box_result.get(role, []) if collect_boxes else []
-                self._emit_resolved_sample(
-                    role=role,
-                    ts=ts,
-                    text=text,
-                    conf=conf,
-                    feats=feats,
-                    settings=settings,
-                    safe_start=safe_start,
-                    span_sec=span_sec,
-                    stage1_weight=stage1_weight,
-                    samples_by_role=samples_by_role,
-                    frame_boxes_by_role=frame_boxes_by_role,
-                    live_active_text=live_active_text,
-                    live_active_start=live_active_start,
-                    live_active_conf=live_active_conf,
-                    on_live_entry=on_live_entry,
-                    ocr_frame_boxes_by_role=ocr_frame_boxes_by_role,
-                    is_fresh_ocr=(img_idx is not None),
+
+                samples_by_role[role].append(
+                    FrameOcrSample(timestamp_sec=ts, text=text, confidence=conf)
                 )
+                frame_boxes_by_role[role].append(feats)
+                if img_idx is not None and feats:
+                    ocr_frame_boxes_by_role[role].append(feats)
+                if on_live_entry is not None:
+                    self._update_live_stream(
+                        role=role,
+                        ts=ts,
+                        text=text,
+                        conf=conf,
+                        settings=settings,
+                        live_active_text=live_active_text,
+                        live_active_start=live_active_start,
+                        live_active_conf=live_active_conf,
+                        on_live_entry=on_live_entry,
+                    )
                 last_ts = ts
+
             timeline.clear()
             pending_imgs.clear()
             if on_progress and span_sec > 0:
                 frac = min(1.0, max(0.0, (last_ts - safe_start) / span_sec))
                 on_progress(
                     frac * stage1_weight,
-                    f"{_stage1_label(settings)} ({_format_progress_tc(last_ts)})",
+                    f"{stage1_prefix} ({_format_progress_tc(last_ts)})",
                 )
 
-        frame_iter = stream_roi_frames(
+        for ts, role_frames in stream_roi_frames(
             video_path=video_path,
             roi_pixel_rects=pixel_rects,
             sample_fps=settings.sample_fps,
@@ -500,9 +2194,7 @@ class SubtitleOcrPipeline:
             start_sec=safe_start,
             end_sec=safe_end,
             cancel_event=cancel_event,
-        )
-
-        for ts, role_frames in frame_iter:
+        ):
             if cancel_event is not None and cancel_event.is_set():
                 return False
 
@@ -533,302 +2225,6 @@ class SubtitleOcrPipeline:
             return False
 
         _flush_pending()
-        return True
-
-    def _run_stage1_async_gpu(
-        self,
-        video_path: Path,
-        pixel_rects: dict[RoiRole, tuple[int, int, int, int]],
-        settings: OcrSettings,
-        safe_start: float,
-        safe_end: float | None,
-        span_sec: float,
-        stage1_weight: float,
-        samples_by_role: dict[RoiRole, list[FrameOcrSample]],
-        frame_boxes_by_role: dict[RoiRole, list[list[BoxFeature]]],
-        live_active_text: dict[RoiRole, str],
-        live_active_start: dict[RoiRole, float],
-        live_active_conf: dict[RoiRole, list[float]],
-        cancel_event: threading.Event | None,
-        on_progress: ProgressCallback | None,
-        on_live_entry: LiveEntryCallback | None,
-        ocr_frame_boxes_by_role: dict[RoiRole, list[list[BoxFeature]]] | None = None,
-    ) -> bool:
-        runner = self.ocr_engine._static_coreml
-        assert runner is not None
-        batch_size = max(1, runner.batch_size)
-        collect_boxes = bool(settings.filter_background_text)
-
-        stop_event = threading.Event()
-        stream_cancel = threading.Event()
-        timeline_lock = threading.Lock()
-        timeline_records: list[tuple[RoiRole, float, int | None]] = []
-        ocr_results: dict[int, tuple[str, float]] = {}
-        box_results: dict[int, list[BoxFeature]] = {}
-
-        det_queue: queue.Queue[tuple[tuple[int, int], list[tuple[int, PreparedDetItem]]] | None] = (
-            queue.Queue(maxsize=4)
-        )
-        rec_queue: queue.Queue[tuple[list[int], DetStageOutput] | None] = queue.Queue(maxsize=4)
-        errors: list[BaseException] = []
-
-        def _should_stop() -> bool:
-            return stop_event.is_set() or (cancel_event is not None and cancel_event.is_set())
-
-        def _signal_stop() -> None:
-            stop_event.set()
-            stream_cancel.set()
-
-        def _safe_put(q: queue.Queue[Any], item: Any) -> bool:
-            while not _should_stop():
-                try:
-                    q.put(item, timeout=0.05)
-                    return True
-                except queue.Full:
-                    continue
-            return False
-
-        def _send_sentinel(q: queue.Queue[Any]) -> None:
-            while True:
-                try:
-                    q.put(None, timeout=0.05)
-                    return
-                except queue.Full:
-                    try:
-                        q.get_nowait()
-                    except queue.Empty:
-                        pass
-
-        def _producer_read_and_det_prep() -> None:
-            next_job_id = 0
-            last_gray: dict[RoiRole, np.ndarray] = {}
-            last_ocr_t: dict[RoiRole, float] = {}
-            pending_by_bucket: dict[tuple[int, int], list[tuple[int, PreparedDetItem]]] = {}
-            buffered_count = 0
-
-            def _flush_bucket(bkey: tuple[int, int]) -> bool:
-                nonlocal buffered_count
-                entries = pending_by_bucket.pop(bkey, None)
-                if not entries:
-                    return True
-                buffered_count -= len(entries)
-                return _safe_put(det_queue, (bkey, entries))
-
-            try:
-                frame_iter = stream_roi_frames(
-                    video_path=video_path,
-                    roi_pixel_rects=pixel_rects,
-                    sample_fps=settings.sample_fps,
-                    ffmpeg_path=self.ffmpeg_path,
-                    start_sec=safe_start,
-                    end_sec=safe_end,
-                    cancel_event=stream_cancel,
-                )
-
-                for ts, role_frames in frame_iter:
-                    if _should_stop():
-                        _signal_stop()
-                        break
-
-                    for role, frame_bgr in role_frames.items():
-                        cur_gray = _prepare_gray(frame_bgr)
-                        prev_gray = last_gray.get(role)
-                        prev_t = last_ocr_t.get(role, -1e9)
-
-                        should_ocr = True
-                        if prev_gray is not None and (ts - prev_t) < settings.heartbeat_sec:
-                            diff = _compute_tile_diff(prev_gray, cur_gray)
-                            if diff < settings.static_diff_threshold:
-                                should_ocr = False
-
-                        if should_ocr:
-                            item = runner.prepare_det_item(frame_bgr)
-                            if item is None:
-                                with timeline_lock:
-                                    timeline_records.append((role, ts, -1))
-                                continue
-
-                            last_gray[role] = cur_gray
-                            last_ocr_t[role] = ts
-                            jid = next_job_id
-                            next_job_id += 1
-                            with timeline_lock:
-                                timeline_records.append((role, ts, jid))
-
-                            bkey = (item.bucket_h, item.bucket_w)
-                            pending_by_bucket.setdefault(bkey, []).append((jid, item))
-                            buffered_count += 1
-
-                            if len(pending_by_bucket[bkey]) >= batch_size:
-                                if not _flush_bucket(bkey):
-                                    break
-                            elif buffered_count >= batch_size * 2:
-                                largest = max(
-                                    pending_by_bucket.keys(),
-                                    key=lambda k: len(pending_by_bucket[k]),
-                                )
-                                if not _flush_bucket(largest):
-                                    break
-                        else:
-                            with timeline_lock:
-                                timeline_records.append((role, ts, None))
-
-                    if _should_stop():
-                        break
-
-                if not _should_stop():
-                    for bkey in list(pending_by_bucket.keys()):
-                        if not _flush_bucket(bkey):
-                            break
-            except BaseException as exc:
-                errors.append(exc)
-                _signal_stop()
-            finally:
-                _send_sentinel(det_queue)
-
-        def _worker_det_gpu() -> None:
-            try:
-                while not _should_stop():
-                    try:
-                        payload = det_queue.get(timeout=0.05)
-                    except queue.Empty:
-                        continue
-                    if payload is None:
-                        break
-                    (bh, bw), batch_entries = payload
-                    det_out = runner.run_det_stage(bh, bw, [item for _, item in batch_entries])
-                    job_ids = [jid for jid, _ in batch_entries]
-                    if not _safe_put(rec_queue, (job_ids, det_out)):
-                        break
-            except BaseException as exc:
-                errors.append(exc)
-                _signal_stop()
-            finally:
-                _send_sentinel(rec_queue)
-
-        thread_a = threading.Thread(
-            target=_producer_read_and_det_prep, name="Stage1FFmpegPrep", daemon=True
-        )
-        thread_b = threading.Thread(
-            target=_worker_det_gpu, name="Stage1DetGPU", daemon=True
-        )
-        thread_a.start()
-        thread_b.start()
-
-        emit_cursor = 0
-        last_ocr_result: dict[RoiRole, tuple[str, float]] = {}
-        last_box_result: dict[RoiRole, list[BoxFeature]] = {}
-
-        def _drain_ready_records() -> None:
-            nonlocal emit_cursor
-            latest_ts: float | None = None
-            while True:
-                with timeline_lock:
-                    if emit_cursor >= len(timeline_records):
-                        break
-                    role, ts, jid = timeline_records[emit_cursor]
-
-                if jid is None:
-                    text, conf = last_ocr_result.get(role, ("", 0.0))
-                    feats = last_box_result.get(role, []) if collect_boxes else []
-                elif jid == -1:
-                    text, conf = "", 0.0
-                    feats = []
-                    last_ocr_result[role] = (text, conf)
-                    last_box_result[role] = feats
-                else:
-                    if jid not in ocr_results:
-                        break
-                    text, conf = ocr_results.pop(jid)
-                    feats = box_results.pop(jid, []) if collect_boxes else []
-                    last_ocr_result[role] = (text, conf)
-                    last_box_result[role] = feats
-
-                emit_cursor += 1
-                self._emit_resolved_sample(
-                    role=role,
-                    ts=ts,
-                    text=text,
-                    conf=conf,
-                    feats=feats,
-                    settings=settings,
-                    safe_start=safe_start,
-                    span_sec=span_sec,
-                    stage1_weight=stage1_weight,
-                    samples_by_role=samples_by_role,
-                    frame_boxes_by_role=frame_boxes_by_role,
-                    live_active_text=live_active_text,
-                    live_active_start=live_active_start,
-                    live_active_conf=live_active_conf,
-                    on_live_entry=on_live_entry,
-                    ocr_frame_boxes_by_role=ocr_frame_boxes_by_role,
-                    is_fresh_ocr=(jid is not None and jid != -1),
-                )
-                latest_ts = ts
-
-            if latest_ts is not None and on_progress and span_sec > 0:
-                frac = min(1.0, max(0.0, (latest_ts - safe_start) / span_sec))
-                on_progress(
-                    frac * stage1_weight,
-                    f"{_stage1_label(settings)} ({_format_progress_tc(latest_ts)})",
-                )
-
-        try:
-            while True:
-                if _should_stop():
-                    _signal_stop()
-                    break
-                try:
-                    rec_payload = rec_queue.get(timeout=0.05)
-                except queue.Empty:
-                    continue
-                if rec_payload is None:
-                    break
-
-                job_ids, det_out = rec_payload
-                if collect_boxes:
-                    collect_min_conf = profile_matched_min_confidence(settings.min_confidence)
-                    feat_lists = runner.run_rec_stage_with_features(
-                        det_out, min_confidence=collect_min_conf
-                    )
-                    for jid, feats in zip(job_ids, feat_lists):
-                        box_results[jid] = feats
-                        if not feats:
-                            ocr_results[jid] = ("", 0.0)
-                        else:
-                            ocr_results[jid] = group_boxes_reading_order(
-                                boxes=[f.box for f in feats],
-                                texts=[f.text for f in feats],
-                                scores=[f.confidence for f in feats],
-                                min_confidence=settings.min_confidence,
-                            )
-                else:
-                    rec_outputs = runner.run_rec_stage(det_out)
-                    for jid, (boxes, txts, scores) in zip(job_ids, rec_outputs):
-                        if boxes is None or not txts or not scores:
-                            ocr_results[jid] = ("", 0.0)
-                        else:
-                            ocr_results[jid] = group_boxes_reading_order(
-                                boxes=boxes,
-                                texts=txts,
-                                scores=scores,
-                                min_confidence=settings.min_confidence,
-                            )
-                _drain_ready_records()
-        except BaseException as exc:
-            errors.append(exc)
-            _signal_stop()
-        finally:
-            thread_a.join(timeout=5.0)
-            thread_b.join(timeout=5.0)
-
-        if errors:
-            raise errors[0]
-
-        if _should_stop():
-            return False
-
-        _drain_ready_records()
         return True
 
     def _update_live_stream(
@@ -899,7 +2295,7 @@ class SubtitleOcrPipeline:
             live_active_start[role] = end_t
             live_active_conf[role] = [conf]
 
-    def _build_boundary_chunks(
+    def _build_legacy_boundary_chunks(
         self,
         meta: VideoMeta,
         pixel_rects: dict[RoiRole, tuple[int, int, int, int]],
@@ -907,13 +2303,13 @@ class SubtitleOcrPipeline:
         settings: OcrSettings,
         safe_start: float,
         safe_end: float | None,
-    ) -> tuple[list[_WindowChunk], int]:
+    ) -> tuple[list[_LegacyWindowChunk], int]:
         step_sec = 1.0 / max(0.2, settings.sample_fps)
         pad = 0.25 * step_sec
         max_end = safe_end if safe_end is not None else meta.duration_sec
         target_fps = max(15.0, min(_STAGE2_MAX_FPS, float(meta.fps or 25.0)))
 
-        tasks_by_role: dict[RoiRole, list[_BoundaryTask]] = {}
+        tasks_by_role: dict[RoiRole, list[_LegacyBoundaryTask]] = {}
         total_tasks = 0
 
         for role, segs in segments_by_role.items():
@@ -938,7 +2334,7 @@ class SubtitleOcrPipeline:
                         else ""
                     )
                     tasks_by_role.setdefault(role, []).append(
-                        _BoundaryTask(
+                        _LegacyBoundaryTask(
                             role=role,
                             seg_idx=idx,
                             edge="start",
@@ -963,7 +2359,7 @@ class SubtitleOcrPipeline:
                     )
                     if e_win_end - e_win_start > 0.04:
                         tasks_by_role.setdefault(role, []).append(
-                            _BoundaryTask(
+                            _LegacyBoundaryTask(
                                 role=role,
                                 seg_idx=idx,
                                 edge="end",
@@ -975,20 +2371,20 @@ class SubtitleOcrPipeline:
                         )
                         total_tasks += 1
 
-        chunks: list[_WindowChunk] = []
+        chunks: list[_LegacyWindowChunk] = []
         for role, rtasks in tasks_by_role.items():
             rtasks.sort(key=lambda t: (t.win_start, t.win_end))
             _, _, rw, rh = pixel_rects[role]
             frame_bytes = max(1, rw * rh * 3)
             max_chunk_sec = min(
                 8.0,
-                max(2.0, _STAGE2_MAX_CHUNK_BYTES / float(frame_bytes * target_fps)),
+                max(2.0, _LEGACY_STAGE2_MAX_CHUNK_BYTES / float(frame_bytes * target_fps)),
             )
 
-            cur_chunk: _WindowChunk | None = None
+            cur_chunk: _LegacyWindowChunk | None = None
             for task in rtasks:
                 if cur_chunk is None:
-                    cur_chunk = _WindowChunk(
+                    cur_chunk = _LegacyWindowChunk(
                         role=role,
                         start_sec=task.win_start,
                         end_sec=task.ext_end,
@@ -997,14 +2393,14 @@ class SubtitleOcrPipeline:
                     continue
                 new_end = max(cur_chunk.end_sec, task.ext_end)
                 if (
-                    task.win_start - cur_chunk.end_sec <= _STAGE2_COALESCE_GAP_SEC
+                    task.win_start - cur_chunk.end_sec <= _LEGACY_STAGE2_COALESCE_GAP_SEC
                     and (new_end - cur_chunk.start_sec) <= max_chunk_sec
                 ):
                     cur_chunk.end_sec = new_end
                     cur_chunk.tasks.append(task)
                 else:
                     chunks.append(cur_chunk)
-                    cur_chunk = _WindowChunk(
+                    cur_chunk = _LegacyWindowChunk(
                         role=role,
                         start_sec=task.win_start,
                         end_sec=task.ext_end,
@@ -1017,7 +2413,7 @@ class SubtitleOcrPipeline:
         chunks.sort(key=lambda ch: (ch.start_sec, role_order.get(ch.role, 2)))
         return chunks, total_tasks
 
-    def _refine_all_boundaries(
+    def _refine_legacy_boundaries(
         self,
         video_path: Path,
         meta: VideoMeta,
@@ -1030,7 +2426,7 @@ class SubtitleOcrPipeline:
         cancel_event: threading.Event | None,
         on_progress: ProgressCallback | None,
     ) -> None:
-        chunks, total = self._build_boundary_chunks(
+        chunks, total = self._build_legacy_boundary_chunks(
             meta=meta,
             pixel_rects=pixel_rects,
             segments_by_role=segments_by_role,
@@ -1076,7 +2472,7 @@ class SubtitleOcrPipeline:
                 on_progress(pct, f"{stage2_prefix} ({done}/{total})")
 
         def _enqueue_chunk_states(
-            chunk: _WindowChunk, chunk_frames: list[tuple[float, np.ndarray]]
+            chunk: _LegacyWindowChunk, chunk_frames: list[tuple[float, np.ndarray]]
         ) -> None:
             nonlocal done, active_bytes
             for task in chunk.tasks:
@@ -1101,9 +2497,6 @@ class SubtitleOcrPipeline:
                     )
                 )
                 active_bytes += sum(img.nbytes for _, img in sub_frames)
-
-        def _estimate_frames_bytes(state: _BinarySearchState) -> int:
-            return sum(img.nbytes for _, img in state.frames)
 
         def _recognize_stage2_states(
             states: list[_BinarySearchState], min_confidence: float
@@ -1143,13 +2536,16 @@ class SubtitleOcrPipeline:
             return out
 
         chunk_iter = iter(chunks)
-        in_flight: deque[tuple[_WindowChunk, Future[list[tuple[float, np.ndarray]]]]] = deque()
+        in_flight: deque[
+            tuple[_LegacyWindowChunk, Future[list[tuple[float, np.ndarray]]]]
+        ] = deque()
 
         with ThreadPoolExecutor(
-            max_workers=_STAGE2_PREFETCH_WORKERS, thread_name_prefix="Stage2Prefetch"
+            max_workers=_LEGACY_STAGE2_PREFETCH_WORKERS,
+            thread_name_prefix="LegacyStage2Prefetch",
         ) as pool:
             def _fill_prefetch() -> None:
-                while len(in_flight) < _STAGE2_PREFETCH_WORKERS:
+                while len(in_flight) < _LEGACY_STAGE2_PREFETCH_WORKERS:
                     if cancel_event is not None and cancel_event.is_set():
                         return
                     try:
@@ -1177,7 +2573,10 @@ class SubtitleOcrPipeline:
 
                     while in_flight and (
                         len(active_states) == 0
-                        or (len(active_states) < target_batch and active_bytes < _STAGE2_POOL_BYTES_CAP)
+                        or (
+                            len(active_states) < target_batch
+                            and active_bytes < _LEGACY_STAGE2_POOL_BYTES_CAP
+                        )
                     ):
                         ch, fut = in_flight.popleft()
                         chunk_frames = fut.result()
@@ -1189,8 +2588,9 @@ class SubtitleOcrPipeline:
                     if not active_states:
                         continue
 
-                    ocr_out = _recognize_stage2_states(active_states, settings.min_confidence)
-
+                    ocr_out = _recognize_stage2_states(
+                        active_states, settings.min_confidence
+                    )
                     still_active: list[_BinarySearchState] = []
                     for st, (txt, _) in zip(active_states, ocr_out):
                         mid = (st.lo + st.hi) // 2
@@ -1216,7 +2616,9 @@ class SubtitleOcrPipeline:
                         if st.lo <= st.hi:
                             still_active.append(st)
                         else:
-                            active_bytes = max(0, active_bytes - _estimate_frames_bytes(st))
+                            active_bytes = max(
+                                0, active_bytes - sum(img.nbytes for _, img in st.frames)
+                            )
                             _finish_task(st)
 
                     active_states = still_active

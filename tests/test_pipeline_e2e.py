@@ -1,4 +1,4 @@
-"""End-to-end 2-stage pipeline test on a generated 1280x720 bilingual video."""
+"""End-to-end 3-stage V2 pipeline tests on generated videos (CN/EN/JP, dual-ROI, filtering)."""
 
 from __future__ import annotations
 
@@ -10,8 +10,14 @@ from PIL import Image, ImageDraw, ImageFont
 
 from subtitle_ocr.core.ffmpeg import find_ffmpeg
 from subtitle_ocr.core.ocr_engine import OcrEngine
-from subtitle_ocr.core.pipeline import SubtitleOcrPipeline, _compute_tile_diff, _prepare_gray
+from subtitle_ocr.core.pipeline import (
+    SubtitleOcrPipeline,
+    _compute_tile_diff,
+    _merge_switch_line_boxes,
+    _prepare_gray,
+)
 from subtitle_ocr.core.srt import entries_to_srt, write_srt
+from subtitle_ocr.core.temporal_fusion import ConsensusLineBox
 from subtitle_ocr.core.text_merger import text_similarity
 from subtitle_ocr.models import NormalizedRect, OcrSettings, RoiRole
 
@@ -48,8 +54,9 @@ def test_full_two_stage_pipeline_bilingual_and_top_note(tmp_path: Path) -> None:
 
     assert progress_updates and progress_updates[-1][0] == 1.0
     progress_msgs = [msg for _, msg in progress_updates]
-    assert any(m.startswith("阶段1/2：识别字幕内容") for m in progress_msgs)
-    assert any(m.startswith("阶段2/2：校准字幕时间轴") for m in progress_msgs)
+    assert any(m.startswith("阶段1/3：") for m in progress_msgs)
+    assert any(m.startswith("阶段2/3：") for m in progress_msgs)
+    assert any(m.startswith("阶段3/3：") for m in progress_msgs)
 
     main_entries = [e for e in entries if e.role == RoiRole.MAIN]
     top_entries = [e for e in entries if e.role == RoiRole.TOP_NOTE]
@@ -400,9 +407,17 @@ def test_pipeline_bilingual_white_cn_yellow_en_filters_background_signs(tmp_path
     ]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
     assert proc.stdin is not None
+    yy, xx = np.mgrid[0:height, 0:width]
     for fi in range(int(total_sec * fps)):
         t = fi / float(fps)
-        img = Image.new("RGB", (width, height), color=(24, 30, 40))
+        # Bright moving background bands across the subtitle ROI
+        stripe = (((xx + fi * 11) // 36) % 2) == 0
+        arr = np.where(
+            stripe[..., None],
+            np.array([150, 160, 175], dtype=np.uint8),
+            np.array([32, 42, 56], dtype=np.uint8),
+        )
+        img = Image.fromarray(arr, mode="RGB")
         draw = ImageDraw.Draw(img)
 
         if 0.40 <= t < 3.40:
@@ -535,3 +550,281 @@ def test_pipeline_bilingual_tail_dropout_merged_and_stage2_preserves_full_end(
 
     assert len(live_entries) == 1
     assert live_entries[0].text == "不是这个词\nThat's not the line."
+
+
+def test_pipeline_moving_bg_low_contrast_variant_jitter_stays_merged(tmp_path: Path) -> None:
+    import subprocess
+
+    ff = find_ffmpeg()
+    assert ff is not None
+
+    font_path = "/System/Library/Fonts/STHeiti Medium.ttc"
+    font = (
+        ImageFont.truetype(font_path, 40)
+        if Path(font_path).exists()
+        else ImageFont.load_default()
+    )
+
+    mp4_path = tmp_path / "moving_bg_variant_merge.mp4"
+    width, height, fps, total_sec = 1280, 720, 25, 4.0
+    cmd = [
+        str(ff),
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        f"{width}x{height}",
+        "-r",
+        str(fps),
+        "-i",
+        "-",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        str(mp4_path),
+    ]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    assert proc.stdin is not None
+    yy, xx = np.mgrid[0:height, 0:width]
+    cue_text = "哪个是减盐的酱油啊"
+    for fi in range(int(round(total_sec * fps))):
+        t = fi / float(fps)
+        # High-contrast panning background behind HDR-like compressed white text (165/255)
+        stripe = (((xx + fi * 13) // 28) % 2) == 0
+        arr = np.where(
+            stripe[..., None],
+            np.array([155, 165, 175], dtype=np.uint8),
+            np.array([28, 34, 42], dtype=np.uint8),
+        )
+        img = Image.fromarray(arr, mode="RGB")
+        draw = ImageDraw.Draw(img)
+        if 0.80 <= t < 3.20:
+            bb = draw.textbbox((0, 0), cue_text, font=font, stroke_width=2)
+            tw = bb[2] - bb[0]
+            draw.text(
+                ((width - tw) // 2, 604),
+                cue_text,
+                font=font,
+                fill=(185, 185, 185),
+                stroke_width=2,
+                stroke_fill=(15, 15, 15),
+            )
+            # Brief partial bright glare wash near tail (3.00s) must not prematurely truncate or split
+            if 2.98 <= t < 3.06:
+                draw.rectangle((560, 598, 605, 650), fill=(210, 210, 210))
+        proc.stdin.write(img.tobytes())
+    proc.stdin.close()
+    assert proc.wait() == 0
+
+    engine = OcrEngine(use_gpu=True, model_variant="medium")
+    pipeline = SubtitleOcrPipeline(ocr_engine=engine, ffmpeg_path=ff)
+    entries = pipeline.run(
+        video_path=mp4_path,
+        rois={RoiRole.MAIN: NormalizedRect(0.10, 0.77, 0.80, 0.20)},
+        settings=OcrSettings(sample_fps=5.0, min_confidence=0.60, filter_background_text=True),
+    )
+
+    assert len(entries) == 1, f"Expected 1 merged cue, got: {entries}"
+    assert entries[0].text == cue_text
+    assert abs(entries[0].start_sec - 0.80) <= 0.10
+    assert abs(entries[0].end_sec - 3.20) <= 0.10
+
+
+def test_pipeline_japanese_horizontal_and_cn_jp_bilingual_e2e(tmp_path: Path) -> None:
+    import subprocess
+
+    ff = find_ffmpeg()
+    assert ff is not None
+
+    jp_font_path = next(
+        (
+            p
+            for p in (
+                "/System/Library/Fonts/Hiragino Sans GB.ttc",
+                "/System/Library/Fonts/ヒラギノ角ゴシック W6.ttc",
+                "/System/Library/Fonts/STHeiti Medium.ttc",
+            )
+            if Path(p).exists()
+        ),
+        None,
+    )
+    font = (
+        ImageFont.truetype(jp_font_path, 38)
+        if jp_font_path is not None
+        else ImageFont.load_default()
+    )
+
+    cues = [
+        (0.40, 1.60, ["コーヒーを飲みます"]),
+        (1.90, 3.10, ["こんにちは 世界"]),
+        (3.40, 4.80, ["日本語の字幕", "中文字幕测试"]),
+    ]
+
+    mp4_path = tmp_path / "japanese_and_cn_jp_e2e.mp4"
+    width, height, fps, total_sec = 1280, 720, 25, 5.2
+    cmd = [
+        str(ff),
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        f"{width}x{height}",
+        "-r",
+        str(fps),
+        "-i",
+        "-",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        str(mp4_path),
+    ]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    assert proc.stdin is not None
+    for fi in range(int(round(total_sec * fps))):
+        t = fi / float(fps)
+        img = Image.new("RGB", (width, height), color=(22, 26, 34))
+        draw = ImageDraw.Draw(img)
+        for cs, ce, lines in cues:
+            if cs <= t < ce:
+                y = 574 if len(lines) == 2 else 606
+                for ln in lines:
+                    bb = draw.textbbox((0, 0), ln, font=font, stroke_width=2)
+                    tw = bb[2] - bb[0]
+                    draw.text(
+                        ((width - tw) // 2, y),
+                        ln,
+                        font=font,
+                        fill=(255, 255, 255),
+                        stroke_width=2,
+                        stroke_fill=(0, 0, 0),
+                    )
+                    y += 52
+                break
+        proc.stdin.write(img.tobytes())
+    proc.stdin.close()
+    assert proc.wait() == 0
+
+    engine = OcrEngine(use_gpu=True, model_variant="medium")
+    pipeline = SubtitleOcrPipeline(ocr_engine=engine, ffmpeg_path=ff)
+    entries = pipeline.run(
+        video_path=mp4_path,
+        rois={RoiRole.MAIN: NormalizedRect(0.10, 0.76, 0.80, 0.21)},
+        settings=OcrSettings(sample_fps=5.0, min_confidence=0.60, filter_background_text=True),
+    )
+
+    assert len(entries) == len(cues), f"Expected 3 JP/CN+JP cues, got: {entries}"
+    assert entries[0].text == "コーヒーを飲みます"
+    assert entries[1].text == "こんにちは 世界"
+    got_bi_lines = entries[2].text.splitlines()
+    assert len(got_bi_lines) == 2, f"Expected 2 lines for CN+JP bilingual cue, got: {entries[2].text!r}"
+    assert text_similarity(got_bi_lines[0], "日本語の字幕") >= 0.85
+    assert text_similarity(got_bi_lines[1], "中文字幕测试") >= 0.85
+    for got, (exp_s, exp_e, _) in zip(entries, cues):
+        assert abs(got.start_sec - exp_s) <= 0.10, f"Start drift: {got.start_sec} vs {exp_s}"
+        assert abs(got.end_sec - exp_e) <= 0.10, f"End drift: {got.end_sec} vs {exp_e}"
+
+
+def test_merge_switch_line_boxes_keeps_separate_single_line_boxes() -> None:
+    # 2-line bilingual -> 1-line switch must NOT merge into one tall multi-line box
+    left_2 = [
+        ConsensusLineBox(band_idx=0, line_order=0, x1=200, y1=10, x2=800, y2=50, polarity="light"),
+        ConsensusLineBox(band_idx=1, line_order=1, x1=220, y1=65, x2=780, y2=100, polarity="light"),
+    ]
+    right_1 = [
+        ConsensusLineBox(band_idx=0, line_order=0, x1=240, y1=12, x2=760, y2=52, polarity="light"),
+    ]
+    merged = _merge_switch_line_boxes(left_2, right_1)
+    assert len(merged) == 2
+    assert merged[0].x1 == 200 and merged[0].x2 == 800 and merged[0].y1 == 10 and merged[0].y2 == 52
+    assert merged[1].y1 == 65 and merged[1].y2 == 100
+    assert [b.line_order for b in merged] == [0, 1]
+
+    # 1-line top -> 1-line bottom (disjoint vertical rows) must stay 2 separate single-line boxes
+    top_1 = [ConsensusLineBox(band_idx=0, line_order=0, x1=200, y1=10, x2=800, y2=48)]
+    bot_1 = [ConsensusLineBox(band_idx=0, line_order=0, x1=200, y1=70, x2=800, y2=108)]
+    disjoint = _merge_switch_line_boxes(top_1, bot_1)
+    assert len(disjoint) == 2
+    assert disjoint[0].y2 == 48 and disjoint[1].y1 == 70
+
+
+def test_v2_pipeline_cpu_fallback_e2e(tmp_path: Path) -> None:
+    import subprocess
+
+    ff = find_ffmpeg()
+    assert ff is not None
+
+    font_path = "/System/Library/Fonts/STHeiti Medium.ttc"
+    font = (
+        ImageFont.truetype(font_path, 40)
+        if Path(font_path).exists()
+        else ImageFont.load_default()
+    )
+    mp4_path = tmp_path / "cpu_v2_e2e.mp4"
+    width, height, fps, total_sec = 1280, 720, 25, 2.0
+    cmd = [
+        str(ff),
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        f"{width}x{height}",
+        "-r",
+        str(fps),
+        "-i",
+        "-",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        str(mp4_path),
+    ]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    assert proc.stdin is not None
+    txt = "你好世界"
+    for fi in range(int(round(total_sec * fps))):
+        t = fi / float(fps)
+        img = Image.new("RGB", (width, height), color=(20, 24, 30))
+        if 0.40 <= t < 1.60:
+            draw = ImageDraw.Draw(img)
+            bb = draw.textbbox((0, 0), txt, font=font, stroke_width=2)
+            tw = bb[2] - bb[0]
+            draw.text(
+                ((width - tw) // 2, 600),
+                txt,
+                font=font,
+                fill=(255, 255, 255),
+                stroke_width=2,
+                stroke_fill=(0, 0, 0),
+            )
+        proc.stdin.write(img.tobytes())
+    proc.stdin.close()
+    assert proc.wait() == 0
+
+    engine = OcrEngine(use_gpu=False, model_variant="small", cpu_threads=2)
+    assert engine._static_coreml is None
+    pipeline = SubtitleOcrPipeline(ocr_engine=engine, ffmpeg_path=ff)
+    entries = pipeline.run(
+        video_path=mp4_path,
+        rois={RoiRole.MAIN: NormalizedRect(0.10, 0.76, 0.80, 0.21)},
+        settings=OcrSettings(sample_fps=4.0, min_confidence=0.60, filter_background_text=True),
+    )
+    assert len(entries) == 1
+    assert entries[0].text == txt
+    assert abs(entries[0].start_sec - 0.40) <= 0.10
+    assert abs(entries[0].end_sec - 1.60) <= 0.10
+
+

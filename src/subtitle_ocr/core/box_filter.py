@@ -824,8 +824,9 @@ class SubtitleProfile:
             else:
                 luma_ok = abs(v.p05 - med_p05) <= max(32.0, 0.22 * (255.0 - med_p05))
 
+            min_grad_ratio = 0.55 if fg_dist <= 65.0 else 0.65
             crisp_highlight = (
-                v.grad95 >= 0.65 * med_grad95
+                v.grad95 >= min_grad_ratio * med_grad95
                 and v.contrast >= 0.72 * med_con
                 and luma_ok
             )

@@ -11,6 +11,7 @@ import numpy as np
 from subtitle_ocr.core.temporal_fusion import (
     AlignedLineViews,
     ConsensusLineBox,
+    _align_ctc_probs_to_anchor,
     compute_consensus_line_boxes,
     fuse_aligned_ctc_probs,
     synthesize_aligned_line_views,
@@ -364,3 +365,129 @@ def test_fuse_aligned_ctc_probs_clean_view_safety_guard_fallback() -> None:
         low_outputs, [0.70, 0.30], chars, has_cleaned_view=True
     )
     assert len(guarded_off_txt) < 9
+
+
+def _build_sparse_ctc_probs(
+    char_to_idx: dict[str, int],
+    vocab_size: int,
+    placements: dict[int, str],
+    pad_steps: int,
+    peak_prob: float = 0.995,
+) -> np.ndarray:
+    probs = np.zeros((pad_steps, vocab_size), dtype=np.float32)
+    probs[:, 0] = peak_prob
+    for t, ch in placements.items():
+        row = np.zeros(vocab_size, dtype=np.float32)
+        row[char_to_idx[ch]] = peak_prob
+        row[0] = max(0.0, 1.0 - peak_prob)
+        probs[t] = row
+    return probs
+
+
+def test_ctc_timestep_jitter_alignment_and_anchor_selection() -> None:
+    # (a) 2-view 50/50 split with +/-1 col jitter: "有何贵干", '贵' at col 13 vs 12
+    chars_a = ["blank", "有", "何", "贵", "干", " "]
+    c2i_a = {c: i for i, c in enumerate(chars_a)}
+    p_a0 = _build_sparse_ctc_probs(c2i_a, len(chars_a), {5: "有", 9: "何", 13: "贵", 17: "干"}, 20)
+    p_a1 = _build_sparse_ctc_probs(c2i_a, len(chars_a), {5: "有", 9: "何", 12: "贵", 17: "干"}, 20)
+    txt_a, conf_a = fuse_aligned_ctc_probs(
+        [_FakeRecProbOutput(p_a0, 20, 120, 192), _FakeRecProbOutput(p_a1, 20, 120, 192)],
+        [0.5, 0.5],
+        chars_a,
+    )
+    assert txt_a == "有何贵干"
+    assert conf_a >= 0.99
+
+    # (b) 5-view weighted fusion with +/-1 col jitter: "三天前", '三' at col 3 vs 4
+    chars_b = ["blank", "三", "天", "前", " "]
+    c2i_b = {c: i for i, c in enumerate(chars_b)}
+    views_b = [
+        _FakeRecProbOutput(
+            _build_sparse_ctc_probs(c2i_b, len(chars_b), {3: "三", 7: "天", 11: "前"}, 16),
+            16,
+            100,
+            192,
+        ),
+        _FakeRecProbOutput(
+            _build_sparse_ctc_probs(c2i_b, len(chars_b), {4: "三", 7: "天", 11: "前"}, 16),
+            16,
+            100,
+            192,
+        ),
+        _FakeRecProbOutput(
+            _build_sparse_ctc_probs(c2i_b, len(chars_b), {3: "三", 8: "天", 10: "前"}, 16),
+            16,
+            100,
+            192,
+        ),
+        _FakeRecProbOutput(
+            _build_sparse_ctc_probs(c2i_b, len(chars_b), {4: "三", 6: "天", 12: "前"}, 16),
+            16,
+            100,
+            192,
+        ),
+        _FakeRecProbOutput(
+            _build_sparse_ctc_probs(c2i_b, len(chars_b), {4: "三", 8: "天", 11: "前"}, 16),
+            16,
+            100,
+            192,
+        ),
+    ]
+    txt_b, conf_b = fuse_aligned_ctc_probs(
+        views_b, [0.30, 0.25, 0.18, 0.15, 0.12], chars_b, has_cleaned_view=True
+    )
+    assert txt_b == "三天前"
+    assert conf_b >= 0.99
+
+    # (c) English double-letter word ("Hello", blank between 'l' and 'l') with +/-1 col jitter
+    chars_c = ["blank", "H", "e", "l", "o", " "]
+    c2i_c = {c: i for i, c in enumerate(chars_c)}
+    p_c0 = _build_sparse_ctc_probs(
+        c2i_c, len(chars_c), {2: "H", 4: "e", 6: "l", 8: "l", 10: "o"}, 14
+    )
+    p_c1 = _build_sparse_ctc_probs(
+        c2i_c, len(chars_c), {3: "H", 5: "e", 7: "l", 9: "l", 11: "o"}, 14
+    )
+    p_c2 = _build_sparse_ctc_probs(
+        c2i_c, len(chars_c), {1: "H", 4: "e", 5: "l", 9: "l", 10: "o"}, 14
+    )
+    txt_c, conf_c = fuse_aligned_ctc_probs(
+        [
+            _FakeRecProbOutput(p_c0, 14, 120, 192),
+            _FakeRecProbOutput(p_c1, 14, 120, 192),
+            _FakeRecProbOutput(p_c2, 14, 120, 192),
+        ],
+        [0.40, 0.35, 0.25],
+        chars_c,
+    )
+    assert txt_c == "Hello"
+    assert conf_c >= 0.99
+
+    # (d) Noisy view with spurious extra peaks (even with highest weight) cannot become anchor
+    noisy_high_w = _build_sparse_ctc_probs(
+        c2i_b,
+        len(chars_b),
+        {2: "三", 4: "天", 6: "天", 8: "前", 10: "前", 12: "三"},
+        16,
+        peak_prob=0.60,
+    )
+    clean_anchor = _build_sparse_ctc_probs(c2i_b, len(chars_b), {3: "三", 7: "天", 11: "前"}, 16)
+    clean_jitter = _build_sparse_ctc_probs(c2i_b, len(chars_b), {2: "三", 8: "天", 10: "前"}, 16)
+    aligned_d = _align_ctc_probs_to_anchor(
+        [noisy_high_w, clean_anchor, clean_jitter],
+        16,
+        [0.34, 0.33, 0.33],
+    )
+    # Clean median view (idx=1, peaks at [3, 7, 11]) was chosen as anchor, so view 2 aligns to [3, 7, 11]
+    jitter_peaks = [t for t in range(16) if int(aligned_d[2][t].argmax()) != 0]
+    assert jitter_peaks == [3, 7, 11]
+    txt_d, _ = fuse_aligned_ctc_probs(
+        [
+            _FakeRecProbOutput(noisy_high_w, 16, 100, 192),
+            _FakeRecProbOutput(clean_anchor, 16, 100, 192),
+            _FakeRecProbOutput(clean_jitter, 16, 100, 192),
+        ],
+        [0.34, 0.33, 0.33],
+        chars_b,
+    )
+    assert txt_d == "三天前"

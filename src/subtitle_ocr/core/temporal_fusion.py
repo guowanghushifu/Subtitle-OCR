@@ -548,6 +548,72 @@ def _extract_probs_2d(prob_output: Any) -> np.ndarray:
     return probs
 
 
+def _align_ctc_probs_to_anchor(
+    probs_list: list[np.ndarray],
+    min_t: int,
+    weights: list[float],
+) -> list[np.ndarray]:
+    """Align +/-1 timestep CTC peak jitter in each view to a median-length anchor view."""
+    if len(probs_list) <= 1 or min_t < 3:
+        return [p[:min_t] for p in probs_list]
+
+    args_per_view = [p[:min_t].argmax(axis=-1) for p in probs_list]
+    peaks_per_view = [
+        [t for t in range(min_t) if int(arg[t]) != 0]
+        for arg in args_per_view
+    ]
+    med_cnt = float(np.median([len(pk) for pk in peaks_per_view]))
+    ref_idx = min(
+        range(len(probs_list)),
+        key=lambda i: (
+            abs(len(peaks_per_view[i]) - med_cnt),
+            0 if len(peaks_per_view[i]) >= med_cnt else 1,
+            -(float(weights[i]) if i < len(weights) else 0.0),
+        ),
+    )
+    ref_arg = args_per_view[ref_idx]
+    ref_peaks = peaks_per_view[ref_idx]
+
+    aligned: list[np.ndarray] = []
+    for i, p in enumerate(probs_list):
+        if i == ref_idx:
+            aligned.append(p[:min_t])
+            continue
+
+        out = p[:min_t].copy()
+        cur_arg = out.argmax(axis=-1).copy()
+        moved: set[int] = set()
+        for t in ref_peaks:
+            if int(cur_arg[t]) != 0:
+                continue
+            ref_tok = int(ref_arg[t])
+            cands = [
+                tv
+                for tv in (t - 1, t + 1)
+                if 0 <= tv < min_t
+                and tv not in moved
+                and int(ref_arg[tv]) == 0
+                and int(cur_arg[tv]) != 0
+            ]
+            if not cands:
+                continue
+            best_tv = max(
+                cands,
+                key=lambda tv: (
+                    1 if int(cur_arg[tv]) == ref_tok else 0,
+                    float(out[tv, ref_tok]),
+                ),
+            )
+            tmp = out[t].copy()
+            out[t] = out[best_tv]
+            out[best_tv] = tmp
+            cur_arg[t], cur_arg[best_tv] = cur_arg[best_tv], cur_arg[t]
+            moved.add(t)
+            moved.add(best_tv)
+        aligned.append(out)
+    return aligned
+
+
 def _weighted_decode(
     probs_list: list[np.ndarray],
     valid_steps_list: list[int],
@@ -556,9 +622,10 @@ def _weighted_decode(
 ) -> tuple[str, float]:
     min_t = min(max(1, min(int(vt), p.shape[0])) for vt, p in zip(valid_steps_list, probs_list))
     norm_weights = _normalize_weights(weights)
-    vocab_size = probs_list[0].shape[1]
+    aligned_probs = _align_ctc_probs_to_anchor(probs_list, min_t, norm_weights)
+    vocab_size = aligned_probs[0].shape[1]
     fused_2d = np.zeros((min_t, vocab_size), dtype=np.float32)
-    for w, p in zip(norm_weights, probs_list):
+    for w, p in zip(norm_weights, aligned_probs):
         fused_2d += float(w) * p[:min_t]
     fused = fused_2d[np.newaxis, ...]
     return decode_ctc_with_spaces(fused, [min_t], character)[0]

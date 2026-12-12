@@ -716,3 +716,74 @@ def test_shard_queue_maxsize_respects_4k_byte_budget(
         )
     )
     assert observed_maxsizes == [16]
+
+
+def test_extract_window_frames_keep_ranges(tmp_path: Path) -> None:
+    ff = find_ffmpeg()
+    assert ff is not None, "ffmpeg must be installed locally for ffmpeg tests"
+
+    sample_mp4 = tmp_path / "keep_ranges_test.mp4"
+    subprocess.run(
+        [
+            str(ff),
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=320x180:r=25:d=2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(sample_mp4),
+        ],
+        check=True,
+    )
+
+    meta = probe_video(sample_mp4, ff)
+    crop = (20, 20, 120, 60)
+    full_frames = extract_window_frames(
+        video_path=sample_mp4,
+        meta=meta,
+        crop_rect=crop,
+        start_sec=0.0,
+        end_sec=2.0,
+        ffmpeg_path=ff,
+    )
+    assert len(full_frames) >= 40
+
+    assert (
+        extract_window_frames(
+            video_path=sample_mp4,
+            meta=meta,
+            crop_rect=crop,
+            start_sec=0.0,
+            end_sec=2.0,
+            ffmpeg_path=ff,
+            keep_ranges=[],
+        )
+        == []
+    )
+
+    # Unsorted + overlapping ranges -> merged to [(0.60, 1.02), (1.30, 1.46)]
+    ranges = [(0.80, 1.02), (0.60, 0.88), (1.30, 1.46)]
+    kept_frames = extract_window_frames(
+        video_path=sample_mp4,
+        meta=meta,
+        crop_rect=crop,
+        start_sec=0.0,
+        end_sec=2.0,
+        ffmpeg_path=ff,
+        keep_ranges=ranges,
+    )
+    expected = [
+        (ts, frame)
+        for ts, frame in full_frames
+        if (0.60 <= ts <= 1.02) or (1.30 <= ts <= 1.46)
+    ]
+    assert len(kept_frames) == len(expected) > 0
+    for (got_ts, got_arr), (exp_ts, exp_arr) in zip(kept_frames, expected, strict=True):
+        assert got_ts == pytest.approx(exp_ts, abs=1e-9)
+        assert np.array_equal(got_arr, exp_arr)

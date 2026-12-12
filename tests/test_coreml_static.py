@@ -17,6 +17,7 @@ from subtitle_ocr.core.coreml_static import (
     COREML_GPU_WORKERS,
     DET_BATCH_BY_BUCKET,
     DET_BUCKETS,
+    MAX_CACHED_REC_SESSIONS,
     REC_BATCH_BY_BUCKET,
     REC_IMG_HEIGHT,
     REC_WIDTH_BUCKETS,
@@ -220,7 +221,7 @@ def test_v2_adaptive_buckets_dual_workers_and_cache_tags(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     assert DET_BATCH_BY_BUCKET == {(160, 960): 16, (256, 960): 16, (512, 960): 8}
-    assert REC_BATCH_BY_BUCKET == {192: 32, 320: 32, 480: 32, 640: 16, 1024: 16}
+    assert REC_BATCH_BY_BUCKET == {192: 16, 320: 16, 480: 16, 640: 8, 1024: 4}
     assert COREML_GPU_WORKERS == 2
 
     created_sessions: list[dict[str, object]] = []
@@ -275,14 +276,14 @@ def test_v2_adaptive_buckets_dual_workers_and_cache_tags(
     assert runner.det_batch_size_for_bucket(160, 960) == 16
     assert runner.det_batch_size_for_bucket(256, 960) == 16
     assert runner.det_batch_size_for_bucket(512, 960) == 8
-    assert runner.rec_batch_size_for_bucket(192) == 32
-    assert runner.rec_batch_size_for_bucket(320) == 32
-    assert runner.rec_batch_size_for_bucket(480) == 32
-    assert runner.rec_batch_size_for_bucket(640) == 16
-    assert runner.rec_batch_size_for_bucket(1024) == 16
+    assert runner.rec_batch_size_for_bucket(192) == 16
+    assert runner.rec_batch_size_for_bucket(320) == 16
+    assert runner.rec_batch_size_for_bucket(480) == 16
+    assert runner.rec_batch_size_for_bucket(640) == 8
+    assert runner.rec_batch_size_for_bucket(1024) == 4
 
-    # Warmup should build 2 independent sessions for det (160x960) and 2 for rec (48x192)
-    assert len(created_sessions) == 4
+    # Warmup should build 2 independent sessions for det (160x960) and 1 for rec (48x192)
+    assert len(created_sessions) == 3
     det_cache_dirs = {
         rec["providers"][0][1]["ModelCacheDirectory"]  # type: ignore[index]
         for rec in created_sessions
@@ -294,7 +295,7 @@ def test_v2_adaptive_buckets_dual_workers_and_cache_tags(
         if not rec["is_det"]
     }
     assert det_cache_dirs == {str(tmp_path / "v2_medium_det_b16_160x960")}
-    assert rec_cache_dirs == {str(tmp_path / "v2_medium_rec_b32_48x192")}
+    assert rec_cache_dirs == {str(tmp_path / "v2_medium_rec_b16_48x192")}
     for rec in created_sessions:
         ep_cfg = rec["providers"][0][1]  # type: ignore[index]
         assert ep_cfg["MLComputeUnits"] == "ALL"
@@ -308,12 +309,12 @@ def test_v2_adaptive_buckets_dual_workers_and_cache_tags(
     assert out1.shape == (8, 1, 512, 960)
     assert (tmp_path / "v2_medium_det_b8_512x960").is_dir()
 
-    # Dispatch 40 rec crops -> splits into 2 batches (32 + 8) for bucket 320 across 2 workers
+    # Dispatch 40 rec crops -> splits into 3 batches (16 + 16 + 8) for bucket 320 on worker 0
     crops_320 = [np.zeros((48, 240, 3), dtype=np.uint8) for _ in range(40)]
     rec_outs = runner.run_rec_probs_batch(crops_320)
     assert len(rec_outs) == 40
     assert all(isinstance(o, RecProbOutput) and o.bucket_w == 320 for o in rec_outs)
-    assert (tmp_path / "v2_medium_rec_b32_48x320").is_dir()
+    assert (tmp_path / "v2_medium_rec_b16_48x320").is_dir()
 
     # Explicit batch_size override must apply to every bucket
     override_runner = StaticCoreMLRunner(
@@ -527,3 +528,45 @@ def test_run_rec_probs_batch_parity_and_multibatch_workers() -> None:
             ch_out.probs[np.newaxis, ...], [ch_out.valid_steps], chars
         )[0]
         assert txt == expected_runs[0][0]
+
+
+def test_rec_session_lru_eviction_under_cpu_providers() -> None:
+    assert MAX_CACHED_REC_SESSIONS == 2
+    model_dir = get_bundled_model_dir("small")
+    runner = StaticCoreMLRunner(
+        det_path=model_dir / "PP-OCRv6_det_small.onnx",
+        rec_path=model_dir / "PP-OCRv6_rec_small.onnx",
+        model_variant="small",
+        force_cpu_providers=True,
+    )
+
+    assert list(runner._rec_sessions.keys()) == [(192, 0)]
+    assert runner._rec_session_order == [192]
+
+    # Passing worker_idx=1 still normalizes to wid=0
+    runner._get_rec_session_with_lock(320, worker_idx=1)
+    assert set(runner._rec_sessions.keys()) == {(192, 0), (320, 0)}
+    assert runner._rec_session_order == [192, 320]
+    assert len(runner._rec_sessions) <= MAX_CACHED_REC_SESSIONS
+
+    # Accessing 192 promotes it to MRU so 320 becomes the LRU eviction victim
+    runner._get_rec_session_with_lock(192, worker_idx=0)
+    assert runner._rec_session_order == [320, 192]
+
+    runner._get_rec_session_with_lock(480, worker_idx=0)
+    assert len(runner._rec_sessions) == MAX_CACHED_REC_SESSIONS
+    assert set(runner._rec_sessions.keys()) == {(192, 0), (480, 0)}
+    assert set(runner._rec_session_locks.keys()) == {(192, 0), (480, 0)}
+    assert runner._rec_session_order == [192, 480]
+
+    # Sequential run_rec_probs_batch across 4 distinct width buckets stays within LRU bound
+    crops = [
+        np.zeros((48, 120, 3), dtype=np.uint8),
+        np.zeros((48, 240, 3), dtype=np.uint8),
+        np.zeros((48, 400, 3), dtype=np.uint8),
+        np.zeros((48, 560, 3), dtype=np.uint8),
+    ]
+    outs = runner.run_rec_probs_batch(crops)
+    assert [o.bucket_w for o in outs] == [192, 320, 480, 640]
+    assert len(runner._rec_sessions) <= MAX_CACHED_REC_SESSIONS
+    assert runner._rec_session_order == [480, 640]

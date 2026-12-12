@@ -1,0 +1,750 @@
+"""Visual stroke tracking, continuity grouping, and 1D global optimal changepoint refinement."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Any
+
+import cv2
+import numpy as np
+
+from ..models import RoiRole
+from .box_filter import DetBox
+
+_DEFAULT_GRAD_SIZE: tuple[int, int] = (48, 384)
+_DEFAULT_TEMPLATE_SIZE: tuple[int, int] = (56, 768)
+_MIN_COMPACT_STROKE_MAG = 12.0
+_MIN_TEMPLATE_STROKE_MAG = 48.0
+_MIN_MISSING_STROKE_MAG = 16.0
+_TEMPLATE_NORM_FLOOR_RATIO = 0.15
+
+
+@dataclass(slots=True)
+class VisualFrameRecord:
+    """Compact per-frame visual descriptor for Stage 1 segmentation (zero raw frame retention)."""
+
+    frame_idx: int
+    timestamp_sec: float
+    det_prob_map: np.ndarray  # uint8[H, W], typically (32, 192)
+    grad_x: np.ndarray | None = None  # int8[48, 384], present only when frame has boxes
+    grad_y: np.ndarray | None = None  # int8[48, 384], present only when frame has boxes
+    band_boxes: dict[int, list[DetBox]] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class ContinuityResult:
+    """Visual continuity verdict and similarity metrics between two frames."""
+
+    same_cue: bool
+    stroke_grad_cos: float
+    det_iou: float
+    span_iou: float
+    per_band: dict[int, dict[str, float | bool]] = field(default_factory=dict)
+
+    def __getitem__(self, key: str) -> Any:
+        return getattr(self, key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return getattr(self, key, default)
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and hasattr(self, key)
+
+
+@dataclass(slots=True)
+class VisualSubtitleEvent:
+    """Coarse visual subtitle event produced from consecutive matching VisualFrameRecords."""
+
+    role: RoiRole
+    event_idx: int
+    start_sec: float
+    end_sec: float
+    first_seen_t: float
+    last_seen_t: float
+    prev_diff_t: float | None
+    next_diff_t: float | None
+    abut_prev: bool
+    abut_next: bool
+    frame_indices: list[int]
+    timestamps: list[float]
+    band_boxes_per_frame: list[dict[int, list[DetBox]]]
+    band_polarities: dict[int, str]
+    interior_timestamps: list[float]
+
+
+def _to_gray_float32(image_bgr: np.ndarray) -> np.ndarray:
+    """Convert uint8/float32 BGR or gray image to float32 grayscale in [0, 255]."""
+    arr = np.asarray(image_bgr)
+    if arr.ndim == 3 and arr.shape[2] >= 3:
+        if arr.shape[2] == 4:
+            gray = cv2.cvtColor(arr, cv2.COLOR_BGRA2GRAY)
+        else:
+            gray = cv2.cvtColor(arr[:, :, :3], cv2.COLOR_BGR2GRAY)
+    elif arr.ndim == 3 and arr.shape[2] == 1:
+        gray = arr[:, :, 0]
+    else:
+        gray = arr
+
+    gray_f = gray.astype(np.float32, copy=False)
+    if np.issubdtype(arr.dtype, np.floating):
+        max_val = float(np.max(gray_f)) if gray_f.size > 0 else 0.0
+        min_val = float(np.min(gray_f)) if gray_f.size > 0 else 0.0
+        if max_val <= 1.0 + 1e-5 and min_val >= -1e-5:
+            gray_f = gray_f * 255.0
+    return gray_f
+
+
+def _resize_gray(gray_f: np.ndarray, height: int, width: int) -> np.ndarray:
+    sh, sw = gray_f.shape[:2]
+    if sh == height and sw == width:
+        return gray_f
+    interp = cv2.INTER_AREA if (sh >= height and sw >= width) else cv2.INTER_LINEAR
+    return cv2.resize(gray_f, (width, height), interpolation=interp)
+
+
+def extract_compact_gradients(
+    image_bgr: np.ndarray,
+    size: tuple[int, int] = _DEFAULT_GRAD_SIZE,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute int8 quantized Sobel (gx, gy) at ``size=(H, W)`` for compact storage."""
+    gh = max(1, int(size[0]))
+    gw = max(1, int(size[1]))
+    if image_bgr is None or image_bgr.size == 0:
+        return np.zeros((gh, gw), dtype=np.int8), np.zeros((gh, gw), dtype=np.int8)
+
+    gray_f = _to_gray_float32(image_bgr)
+    resized = _resize_gray(gray_f, gh, gw)
+    gx = cv2.Sobel(resized, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(resized, cv2.CV_32F, 0, 1, ksize=3)
+
+    max_abs = max(
+        float(np.max(np.abs(gx))) if gx.size > 0 else 0.0,
+        float(np.max(np.abs(gy))) if gy.size > 0 else 0.0,
+    )
+    # Preserve direction exactly without per-axis clipping while keeping flat noise < 12.0
+    scale = max(6.0, max_abs / 127.0)
+    qx = np.clip(np.rint(gx / scale), -127, 127).astype(np.int8)
+    qy = np.clip(np.rint(gy / scale), -127, 127).astype(np.int8)
+    return qx, qy
+
+
+def _union_bbox(boxes: list[DetBox]) -> tuple[float, float, float, float]:
+    x1 = max(0.0, min(b.x1 for b in boxes))
+    y1 = max(0.0, min(b.y1 for b in boxes))
+    x2 = min(1.0, max(b.x2 for b in boxes))
+    y2 = min(1.0, max(b.y2 for b in boxes))
+    return x1, y1, max(x1 + 1e-4, x2), max(y1 + 1e-4, y2)
+
+
+def _rect_iou(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+) -> float:
+    ix1 = max(a[0], b[0])
+    iy1 = max(a[1], b[1])
+    ix2 = min(a[2], b[2])
+    iy2 = min(a[3], b[3])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(1e-8, (a[2] - a[0]) * (a[3] - a[1]))
+    area_b = max(1e-8, (b[2] - b[0]) * (b[3] - b[1]))
+    return float(inter / max(1e-8, area_a + area_b - inter))
+
+
+def _norm_rect_to_grid(
+    bbox: tuple[float, float, float, float],
+    gh: int,
+    gw: int,
+    pad: int = 0,
+) -> tuple[int, int, int, int]:
+    gx1 = max(0, min(gw - 1, int(math.floor(bbox[0] * gw)) - pad))
+    gy1 = max(0, min(gh - 1, int(math.floor(bbox[1] * gh)) - pad))
+    gx2 = max(gx1 + 1, min(gw, int(math.ceil(bbox[2] * gw)) + pad))
+    gy2 = max(gy1 + 1, min(gh, int(math.ceil(bbox[3] * gh)) + pad))
+    return gx1, gy1, gx2, gy2
+
+
+def _compute_prob_soft_iou(
+    pm_a: np.ndarray,
+    pm_b: np.ndarray,
+    bbox: tuple[float, float, float, float],
+) -> float:
+    if pm_a.size == 0 or pm_b.size == 0 or pm_a.shape != pm_b.shape:
+        return 0.0
+    ph, pw = pm_a.shape[:2]
+    cx1, cy1, cx2, cy2 = _norm_rect_to_grid(bbox, ph, pw, pad=1)
+    # Use full horizontal span inside the band's vertical span when boxes are wide or narrow
+    pa = pm_a[cy1:cy2, cx1:cx2].astype(np.float32) / 255.0
+    pb = pm_b[cy1:cy2, cx1:cx2].astype(np.float32) / 255.0
+    union = float(np.sum(np.maximum(pa, pb)))
+    if union <= 1e-6:
+        return 0.0
+    inter = float(np.sum(np.minimum(pa, pb)))
+    return float(max(0.0, min(1.0, inter / union)))
+
+
+def _slice_gradients(
+    prev_rec: VisualFrameRecord,
+    cur_rec: VisualFrameRecord,
+    bbox: tuple[float, float, float, float],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    if (
+        prev_rec.grad_x is None
+        or prev_rec.grad_y is None
+        or cur_rec.grad_x is None
+        or cur_rec.grad_y is None
+    ):
+        return None
+    if prev_rec.grad_x.shape != cur_rec.grad_x.shape or prev_rec.grad_x.size == 0:
+        return None
+    gh, gw = prev_rec.grad_x.shape[:2]
+    gx1, gy1, gx2, gy2 = _norm_rect_to_grid(bbox, gh, gw, pad=0)
+    px = prev_rec.grad_x[gy1:gy2, gx1:gx2].astype(np.float32)
+    py = prev_rec.grad_y[gy1:gy2, gx1:gx2].astype(np.float32)
+    cx = cur_rec.grad_x[gy1:gy2, gx1:gx2].astype(np.float32)
+    cy = cur_rec.grad_y[gy1:gy2, gx1:gx2].astype(np.float32)
+    return px, py, cx, cy
+
+
+def _stroke_cos_on_slices(
+    px: np.ndarray,
+    py: np.ndarray,
+    cx: np.ndarray,
+    cy: np.ndarray,
+) -> float:
+    mag_p = np.hypot(px, py)
+    mag_c = np.hypot(cx, cy)
+    if mag_p.size == 0:
+        return 0.0
+    thr_p = max(_MIN_COMPACT_STROKE_MAG, float(np.percentile(mag_p, 85)))
+    thr_c = max(_MIN_COMPACT_STROKE_MAG, float(np.percentile(mag_c, 85)))
+    mask = (mag_p >= thr_p) | (mag_c >= thr_c)
+    if not np.any(mask):
+        return 0.0
+
+    px_m = px[mask]
+    py_m = py[mask]
+    cx_m = cx[mask]
+    cy_m = cy[mask]
+    norm_p = float(np.sqrt(np.sum(px_m * px_m + py_m * py_m)))
+    norm_c = float(np.sqrt(np.sum(cx_m * cx_m + cy_m * cy_m)))
+    if norm_p <= 1e-6 or norm_c <= 1e-6:
+        return 0.0
+    dot = float(np.sum(px_m * cx_m + py_m * cy_m))
+    return float(max(-1.0, min(1.0, dot / (norm_p * norm_c))))
+
+
+def _check_missing_band_occlusion(
+    present_rec: VisualFrameRecord,
+    missing_rec: VisualFrameRecord,
+    present_boxes: list[DetBox],
+    present_is_prev: bool,
+) -> tuple[bool, float]:
+    """Return ``(occlusion_safe, band_cos)`` when a secondary band drops empty in one frame."""
+    bbox = _union_bbox(present_boxes)
+    slices = (
+        _slice_gradients(present_rec, missing_rec, bbox)
+        if present_is_prev
+        else _slice_gradients(missing_rec, present_rec, bbox)
+    )
+    if slices is None:
+        # Fallback when gradient maps are absent (e.g. blank missing frame without gradients)
+        if (
+            present_rec.det_prob_map.size > 0
+            and present_rec.det_prob_map.shape == missing_rec.det_prob_map.shape
+        ):
+            ph, pw = missing_rec.det_prob_map.shape[:2]
+            cx1, cy1, cx2, cy2 = _norm_rect_to_grid(bbox, ph, pw, pad=0)
+            miss_prob = float(np.mean(missing_rec.det_prob_map[cy1:cy2, cx1:cx2])) / 255.0
+            if miss_prob >= 0.25:
+                return False, 0.0
+        return True, 0.0
+
+    px, py, cx, cy = slices
+    pres_x, pres_y, miss_x, miss_y = (px, py, cx, cy) if present_is_prev else (cx, cy, px, py)
+
+    mag_pres = np.hypot(pres_x, pres_y)
+    mag_miss = np.hypot(miss_x, miss_y)
+    thr_pres = max(_MIN_COMPACT_STROKE_MAG, float(np.percentile(mag_pres, 85)))
+    pres_mask = mag_pres >= thr_pres
+    pres_count = int(np.sum(pres_mask))
+    if pres_count == 0:
+        return True, 1.0
+
+    pres_norm = float(np.sqrt(np.sum(pres_x[pres_mask] ** 2 + pres_y[pres_mask] ** 2)))
+    thr_miss = max(_MIN_MISSING_STROKE_MAG, float(np.percentile(mag_miss, 85)))
+    miss_mask = mag_miss >= thr_miss
+    miss_count = int(np.sum(miss_mask))
+    miss_norm = (
+        float(np.sqrt(np.sum(miss_x[miss_mask] ** 2 + miss_y[miss_mask] ** 2)))
+        if miss_count > 0
+        else 0.0
+    )
+
+    # Smooth wash or solid occlusion bars lack multi-column vertical glyph strokes (|gx|)
+    col_has_gx = np.any(np.abs(miss_x) >= 14.0, axis=0)
+    gx_col_ratio = float(np.mean(col_has_gx)) if col_has_gx.size > 0 else 0.0
+    has_distinct_energy = (
+        miss_count >= max(6, int(0.20 * pres_count))
+        and miss_norm >= 0.30 * max(1e-6, pres_norm)
+        and gx_col_ratio >= 0.18
+    )
+    if not has_distinct_energy:
+        return True, 0.0
+
+    band_cos = _stroke_cos_on_slices(px, py, cx, cy)
+    return (band_cos >= 0.45), band_cos
+
+
+def compute_visual_continuity(
+    prev_rec: VisualFrameRecord,
+    cur_rec: VisualFrameRecord,
+) -> ContinuityResult:
+    """Evaluate visual stroke continuity per active band between two consecutive records."""
+    prev_bands = {b: boxes for b, boxes in prev_rec.band_boxes.items() if boxes}
+    cur_bands = {b: boxes for b, boxes in cur_rec.band_boxes.items() if boxes}
+    all_bands = sorted(set(prev_bands.keys()) | set(cur_bands.keys()))
+
+    if not all_bands:
+        return ContinuityResult(
+            same_cue=True,
+            stroke_grad_cos=1.0,
+            det_iou=1.0,
+            span_iou=1.0,
+        )
+
+    shared_bands = [b for b in all_bands if b in prev_bands and b in cur_bands]
+    if not shared_bands:
+        return ContinuityResult(
+            same_cue=False,
+            stroke_grad_cos=0.0,
+            det_iou=0.0,
+            span_iou=0.0,
+        )
+
+    has_asymmetric = len(shared_bands) < len(all_bands)
+    per_band: dict[int, dict[str, float | bool]] = {}
+    shared_cos_list: list[float] = []
+    shared_det_list: list[float] = []
+    shared_span_list: list[float] = []
+    all_shared_ok = True
+    all_asymmetric_ok = True
+    conflict_cos: list[float] = []
+
+    for b in all_bands:
+        p_boxes = prev_bands.get(b)
+        c_boxes = cur_bands.get(b)
+        if p_boxes and c_boxes:
+            p_rect = _union_bbox(p_boxes)
+            c_rect = _union_bbox(c_boxes)
+            u_rect = (
+                min(p_rect[0], c_rect[0]),
+                min(p_rect[1], c_rect[1]),
+                max(p_rect[2], c_rect[2]),
+                max(p_rect[3], c_rect[3]),
+            )
+            span_iou = _rect_iou(p_rect, c_rect)
+            det_iou = _compute_prob_soft_iou(
+                prev_rec.det_prob_map, cur_rec.det_prob_map, u_rect
+            )
+            slices = _slice_gradients(prev_rec, cur_rec, u_rect)
+            if slices is not None:
+                stroke_cos = _stroke_cos_on_slices(*slices)
+                if has_asymmetric:
+                    band_ok = stroke_cos >= 0.80 and span_iou >= 0.78
+                else:
+                    band_ok = (stroke_cos >= 0.72) or (
+                        stroke_cos >= 0.60 and det_iou >= 0.72
+                    )
+            else:
+                stroke_cos = det_iou
+                band_ok = (
+                    (det_iou >= 0.72 and span_iou >= 0.78)
+                    if has_asymmetric
+                    else (det_iou >= 0.72 and span_iou >= 0.65)
+                )
+
+            per_band[b] = {
+                "stroke_grad_cos": stroke_cos,
+                "det_iou": det_iou,
+                "span_iou": span_iou,
+                "same_cue": band_ok,
+            }
+            shared_cos_list.append(stroke_cos)
+            shared_det_list.append(det_iou)
+            shared_span_list.append(span_iou)
+            if not band_ok:
+                all_shared_ok = False
+        else:
+            present_is_prev = bool(p_boxes)
+            present_boxes = p_boxes if p_boxes is not None else c_boxes
+            assert present_boxes is not None
+            occ_ok, occ_cos = _check_missing_band_occlusion(
+                prev_rec if present_is_prev else cur_rec,
+                cur_rec if present_is_prev else prev_rec,
+                present_boxes,
+                present_is_prev=present_is_prev,
+            )
+            per_band[b] = {
+                "stroke_grad_cos": occ_cos,
+                "det_iou": 0.0,
+                "span_iou": 0.0,
+                "same_cue": occ_ok,
+            }
+            if not occ_ok:
+                all_asymmetric_ok = False
+                conflict_cos.append(occ_cos)
+
+    same_cue = all_shared_ok and all_asymmetric_ok
+    agg_cos = min(shared_cos_list)
+    if conflict_cos:
+        agg_cos = min(agg_cos, min(conflict_cos))
+    agg_det = min(shared_det_list)
+    agg_span = min(shared_span_list)
+
+    return ContinuityResult(
+        same_cue=same_cue,
+        stroke_grad_cos=float(agg_cos),
+        det_iou=float(agg_det),
+        span_iou=float(agg_span),
+        per_band=per_band,
+    )
+
+
+def _sample_interior_timestamps(timestamps: list[float], max_samples: int = 11) -> list[float]:
+    n = len(timestamps)
+    if n == 0:
+        return []
+    if n <= 2:
+        return list(timestamps)
+    inner = timestamps[1:-1]
+    if len(inner) <= max_samples:
+        return list(inner)
+    indices = np.round(np.linspace(0, len(inner) - 1, max_samples)).astype(int)
+    return [inner[int(i)] for i in indices]
+
+
+@dataclass(slots=True)
+class _RawVisualEvent:
+    records: list[VisualFrameRecord]
+    prev_diff_t: float | None
+    next_diff_t: float | None
+    abut_prev: bool
+    abut_next: bool
+
+
+def segment_visual_events(
+    role: RoiRole,
+    records: list[VisualFrameRecord],
+    sample_fps: float,
+    video_duration_sec: float = 0.0,
+    band_polarities: dict[int, str] | None = None,
+) -> list[VisualSubtitleEvent]:
+    """Group consecutive active VisualFrameRecords into VisualSubtitleEvents."""
+    if not records:
+        return []
+
+    ordered = sorted(records, key=lambda r: (r.frame_idx, r.timestamp_sec))
+    fps_val = max(0.2, float(sample_fps))
+    half_step = 0.5 / fps_val
+    max_gap = min(1.0, max(0.40, 2.1 / fps_val))
+    pol_map = dict(band_polarities) if band_polarities is not None else {}
+
+    def _has_boxes(rec: VisualFrameRecord) -> bool:
+        return any(bool(boxes) for boxes in rec.band_boxes.values())
+
+    raw_events: list[_RawVisualEvent] = []
+    cur_recs: list[VisualFrameRecord] = []
+    cur_prev_diff_t: float | None = None
+    cur_abut_prev = False
+    last_inactive_t: float | None = None
+
+    for rec in ordered:
+        active = _has_boxes(rec)
+        if not active:
+            if cur_recs:
+                raw_events.append(
+                    _RawVisualEvent(
+                        records=cur_recs,
+                        prev_diff_t=cur_prev_diff_t,
+                        next_diff_t=rec.timestamp_sec,
+                        abut_prev=cur_abut_prev,
+                        abut_next=False,
+                    )
+                )
+                cur_recs = []
+                cur_prev_diff_t = None
+                cur_abut_prev = False
+            last_inactive_t = rec.timestamp_sec
+            continue
+
+        if not cur_recs:
+            cur_recs = [rec]
+            cur_prev_diff_t = last_inactive_t
+            cur_abut_prev = False
+            continue
+
+        prev_active = cur_recs[-1]
+        cont = compute_visual_continuity(prev_active, rec)
+        if cont.same_cue:
+            cur_recs.append(rec)
+        else:
+            raw_events.append(
+                _RawVisualEvent(
+                    records=cur_recs,
+                    prev_diff_t=cur_prev_diff_t,
+                    next_diff_t=rec.timestamp_sec,
+                    abut_prev=cur_abut_prev,
+                    abut_next=True,
+                )
+            )
+            cur_recs = [rec]
+            cur_prev_diff_t = prev_active.timestamp_sec
+            cur_abut_prev = True
+
+    if cur_recs:
+        raw_events.append(
+            _RawVisualEvent(
+                records=cur_recs,
+                prev_diff_t=cur_prev_diff_t,
+                next_diff_t=None,
+                abut_prev=cur_abut_prev,
+                abut_next=False,
+            )
+        )
+
+    if not raw_events:
+        return []
+
+    # Bridge single-frame empty OCR/Det dropouts when across-gap visual continuity passes
+    merged_raw: list[_RawVisualEvent] = [raw_events[0]]
+    for nxt in raw_events[1:]:
+        prev_ev = merged_raw[-1]
+        last_prev_rec = prev_ev.records[-1]
+        first_nxt_rec = nxt.records[0]
+        can_bridge = (
+            not (prev_ev.abut_next and nxt.abut_prev)
+            and (first_nxt_rec.frame_idx - last_prev_rec.frame_idx) <= 2
+            and (first_nxt_rec.timestamp_sec - last_prev_rec.timestamp_sec) <= max_gap + 1e-6
+            and compute_visual_continuity(last_prev_rec, first_nxt_rec).same_cue
+        )
+        if can_bridge:
+            prev_ev.records.extend(nxt.records)
+            prev_ev.next_diff_t = nxt.next_diff_t
+            prev_ev.abut_next = nxt.abut_next
+        else:
+            merged_raw.append(nxt)
+
+    events: list[VisualSubtitleEvent] = []
+    for idx, raw in enumerate(merged_raw):
+        recs = raw.records
+        first_t = float(recs[0].timestamp_sec)
+        last_t = float(recs[-1].timestamp_sec)
+        start_sec = max(0.0, first_t - half_step)
+        end_sec = last_t + half_step
+        if video_duration_sec > 0.0:
+            end_sec = min(float(video_duration_sec), end_sec)
+        end_sec = max(start_sec, end_sec)
+        timestamps = [float(r.timestamp_sec) for r in recs]
+
+        events.append(
+            VisualSubtitleEvent(
+                role=role,
+                event_idx=idx,
+                start_sec=start_sec,
+                end_sec=end_sec,
+                first_seen_t=first_t,
+                last_seen_t=last_t,
+                prev_diff_t=raw.prev_diff_t,
+                next_diff_t=raw.next_diff_t,
+                abut_prev=raw.abut_prev,
+                abut_next=raw.abut_next,
+                frame_indices=[int(r.frame_idx) for r in recs],
+                timestamps=timestamps,
+                band_boxes_per_frame=[r.band_boxes for r in recs],
+                band_polarities=dict(pol_map),
+                interior_timestamps=_sample_interior_timestamps(timestamps, max_samples=11),
+            )
+        )
+
+    return events
+
+
+def build_stroke_template(
+    interior_frames_bgr: list[np.ndarray],
+    boxes: list[DetBox],
+    grad_size: tuple[int, int] = _DEFAULT_TEMPLATE_SIZE,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float] | None:
+    """Compute reference temporal-median Sobel stroke template inside the union box of ``boxes``."""
+    if not interior_frames_bgr or not boxes:
+        return None
+
+    gh = max(1, int(grad_size[0]))
+    gw = max(1, int(grad_size[1]))
+
+    gx_list: list[np.ndarray] = []
+    gy_list: list[np.ndarray] = []
+    for frame in interior_frames_bgr:
+        if frame is None or frame.size == 0:
+            continue
+        gray_f = _to_gray_float32(frame)
+        resized = _resize_gray(gray_f, gh, gw)
+        gx_list.append(cv2.Sobel(resized, cv2.CV_32F, 1, 0, ksize=3))
+        gy_list.append(cv2.Sobel(resized, cv2.CV_32F, 0, 1, ksize=3))
+
+    if not gx_list:
+        return None
+
+    if len(gx_list) == 1:
+        med_gx = gx_list[0].astype(np.float32)
+        med_gy = gy_list[0].astype(np.float32)
+    elif len(gx_list) == 2:
+        med_gx = (0.5 * (gx_list[0] + gx_list[1])).astype(np.float32)
+        med_gy = (0.5 * (gy_list[0] + gy_list[1])).astype(np.float32)
+    else:
+        med_gx = np.median(np.stack(gx_list, axis=0), axis=0).astype(np.float32)
+        med_gy = np.median(np.stack(gy_list, axis=0), axis=0).astype(np.float32)
+
+    u_rect = _union_bbox(boxes)
+    ix1, iy1, ix2, iy2 = _norm_rect_to_grid(u_rect, gh, gw, pad=1)
+    roi_mask = np.zeros((gh, gw), dtype=bool)
+    roi_mask[iy1:iy2, ix1:ix2] = True
+
+    mag = np.hypot(med_gx, med_gy)
+    vals = mag[roi_mask]
+    if vals.size == 0:
+        return None
+
+    thr = max(_MIN_TEMPLATE_STROKE_MAG, float(np.percentile(vals, 85)))
+    stroke_mask = roi_mask & (mag >= thr)
+    if not np.any(stroke_mask):
+        return None
+
+    ref_gx = np.where(stroke_mask, med_gx, 0.0).astype(np.float32)
+    ref_gy = np.where(stroke_mask, med_gy, 0.0).astype(np.float32)
+    ref_norm = float(
+        np.sqrt(np.sum(ref_gx[stroke_mask] ** 2 + ref_gy[stroke_mask] ** 2))
+    )
+    if ref_norm <= 1e-6:
+        return None
+
+    return ref_gx, ref_gy, stroke_mask, ref_norm
+
+
+def score_window_against_template(
+    window_frames: list[tuple[float, np.ndarray]],
+    template: tuple[np.ndarray, np.ndarray, np.ndarray, float] | None,
+) -> np.ndarray:
+    """Compute directional gradient cosine similarity curve s(i) for frames in a window."""
+    if not window_frames:
+        return np.zeros((0,), dtype=np.float32)
+    if template is None:
+        return np.zeros((len(window_frames),), dtype=np.float32)
+
+    ref_gx, ref_gy, stroke_mask, ref_norm = template
+    if ref_norm <= 1e-6 or not np.any(stroke_mask):
+        return np.zeros((len(window_frames),), dtype=np.float32)
+
+    gh, gw = ref_gx.shape[:2]
+    rx = ref_gx[stroke_mask]
+    ry = ref_gy[stroke_mask]
+    norm_floor = _TEMPLATE_NORM_FLOOR_RATIO * float(ref_norm)
+
+    scores = np.zeros((len(window_frames),), dtype=np.float32)
+    for idx, (_, frame_bgr) in enumerate(window_frames):
+        if frame_bgr is None or frame_bgr.size == 0:
+            continue
+        gray_f = _to_gray_float32(frame_bgr)
+        resized = _resize_gray(gray_f, gh, gw)
+        gx = cv2.Sobel(resized, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(resized, cv2.CV_32F, 0, 1, ksize=3)
+        fx = gx[stroke_mask]
+        fy = gy[stroke_mask]
+        cur_norm = float(np.sqrt(np.sum(fx * fx + fy * fy)))
+        denom = float(ref_norm) * max(cur_norm, norm_floor)
+        if denom > 1e-6:
+            dot = float(np.sum(rx * fx + ry * fy))
+            scores[idx] = max(-1.0, min(1.0, dot / denom))
+
+    return scores
+
+
+def refine_boundary_changepoint(
+    timestamps: list[float],
+    scores_left: np.ndarray | None,
+    scores_right: np.ndarray | None,
+    mode: str,
+    thresh: float = 0.52,
+) -> tuple[float, float]:
+    """Find 1D global optimal changepoint k* via vectorized prefix sums.
+
+    Returns ``(boundary_ts, margin)`` where low ``margin`` (< 0.15) signals an
+    ambiguous visual transition suitable for GPU Rec verification.
+    """
+    n = len(timestamps)
+    if n == 0:
+        return 0.0, 0.0
+    if n == 1:
+        return float(timestamps[0]), 0.0
+
+    tau = float(thresh)
+    if mode == "appear":
+        if scores_right is None or len(scores_right) != n:
+            return float(timestamps[0]), 0.0
+        s_r = np.asarray(scores_right, dtype=np.float64)
+        right_pref = s_r - tau
+    elif mode == "disappear":
+        if scores_left is None or len(scores_left) != n:
+            return float(timestamps[-1]), 0.0
+        s_l = np.asarray(scores_left, dtype=np.float64)
+        right_pref = tau - s_l
+    elif mode == "switch":
+        if (
+            scores_left is None
+            or scores_right is None
+            or len(scores_left) != n
+            or len(scores_right) != n
+        ):
+            return float(timestamps[n // 2]), 0.0
+        s_l = np.asarray(scores_left, dtype=np.float64)
+        s_r = np.asarray(scores_right, dtype=np.float64)
+        right_pref = 0.5 * (s_r - s_l)
+    else:
+        raise ValueError(f"Unsupported changepoint mode: {mode!r}")
+
+    # J(k) = sum_{i < k}(-right_pref[i]) + sum_{i >= k}(right_pref[i])
+    #      = sum(right_pref) - 2 * prefix_sum[k]
+    pref = np.empty(n + 1, dtype=np.float64)
+    pref[0] = 0.0
+    np.cumsum(right_pref, out=pref[1:])
+    k_star = int(np.argmin(pref))
+
+    if k_star == 0:
+        boundary_ts = float(timestamps[0])
+        if mode == "appear":
+            margin = max(0.0, float(np.mean(s_r)) - tau)
+        else:
+            margin = 0.0
+        return boundary_ts, margin
+
+    if k_star >= n:
+        boundary_ts = float(timestamps[-1])
+        if mode == "disappear":
+            margin = max(0.0, float(np.mean(s_l)) - tau)
+        else:
+            margin = 0.0
+        return boundary_ts, margin
+
+    boundary_ts = float(timestamps[k_star])
+    if mode == "appear":
+        margin = abs(float(np.mean(s_r[:k_star])) - float(np.mean(s_r[k_star:])))
+    elif mode == "disappear":
+        margin = abs(float(np.mean(s_l[:k_star])) - float(np.mean(s_l[k_star:])))
+    else:
+        raw_diff = s_l - s_r
+        margin = 0.5 * abs(
+            float(np.mean(raw_diff[:k_star])) - float(np.mean(raw_diff[k_star:]))
+        )
+    return boundary_ts, float(margin)

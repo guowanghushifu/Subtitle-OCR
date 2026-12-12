@@ -1253,3 +1253,69 @@ def test_4d_filters_scale_linearly_on_13500_frames() -> None:
     assert prof_hard is not None
     assert len(prof_hard.bands) >= 2
     assert elapsed_hard < 2.0, f"13500-frame fit_visual_subtitle_profile took too long: {elapsed_hard:.2f}s"
+
+
+def test_dim_hdr_white_crisp_highlight_grad_threshold() -> None:
+    med_fg = np.array([160.0, 160.0, 160.0], dtype=np.float32)
+    profile = SubtitleProfile(
+        role=RoiRole.MAIN,
+        bands=[VerticalBand(cy=0.50, bh=0.35, count=20)],
+        align_mode="center",
+        align_anchor=0.50,
+        align_tol=0.09,
+        polarity="light",
+        med_p95=160.0,
+        med_p05=5.0,
+        med_con=155.0,
+        med_grad95=450.0,
+        med_fg_bgr=med_fg,
+    )
+
+    # Dimmer HDR white subtitle: fg_dist ~ 58 (<= 65.0), grad95 = 0.60 * med_grad95 (270.0),
+    # contrast = 125.0 (>= 0.72 * 155.0), luma_ok = True, match_ratio = 0.0 -> accepted
+    dimmer_hdr_white = _make_feat(
+        "暗白字幕",
+        0.35,
+        0.65,
+        0.32,
+        0.68,
+        p95=130.0,
+        p05=5.0,
+        grad95=270.0,
+        fg_bgr=(126.5, 126.5, 126.5),
+        sample_bgr=(20.0, 20.0, 20.0),
+        match_ratio=0.0,
+    )
+    assert profile.matches_box(dimmer_hdr_white) is True
+
+    # Mismatched-color box (fg_dist > 70) with 0.60 * med_grad95 must still be rejected
+    mismatched_color = _make_feat(
+        "偏色牌匾",
+        0.35,
+        0.65,
+        0.32,
+        0.68,
+        p95=140.0,
+        p05=10.0,
+        grad95=270.0,
+        fg_bgr=(90.0, 140.0, 210.0),
+        sample_bgr=(90.0, 140.0, 210.0),
+        match_ratio=0.0,
+    )
+    assert profile.matches_box(mismatched_color) is False
+
+    # Low-contrast background box (fg_dist ~ 58, contrast < 0.72 * med_con) must still be rejected
+    low_contrast_bg = _make_feat(
+        "低对比背景",
+        0.35,
+        0.65,
+        0.32,
+        0.68,
+        p95=130.0,
+        p05=50.0,
+        grad95=270.0,
+        fg_bgr=(126.5, 126.5, 126.5),
+        sample_bgr=(50.0, 50.0, 50.0),
+        match_ratio=0.0,
+    )
+    assert profile.matches_box(low_contrast_bg) is False
