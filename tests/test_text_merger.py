@@ -8,6 +8,9 @@ from subtitle_ocr.core.srt import entries_to_srt, format_srt_timestamp, write_sr
 from subtitle_ocr.core.text_merger import (
     FrameOcrSample,
     build_coarse_segments,
+    is_cross_script_line_superset,
+    is_strict_line_superset,
+    matches_boundary_text,
     merge_role_entries,
     pick_consensus_text,
     text_similarity,
@@ -110,3 +113,202 @@ def test_pick_consensus_text_preserves_bilingual_multiline_and_rejects_single_fr
     ]
     winner3, _ = pick_consensus_text(disjoint_noise)
     assert winner3 == "第一句"
+
+
+def test_coarse_segments_merge_bilingual_line_dropouts_tail_head_mid_and_noise() -> None:
+    bi = "不是这个词\nThat's not the line."
+    cn = "不是这个词"
+
+    # 1) Tail dropout: 4x bilingual -> 2x CN-only -> blank
+    tail_samples = [
+        FrameOcrSample(0.1, "", 0.0),
+        FrameOcrSample(0.3, bi, 1.0),
+        FrameOcrSample(0.5, bi, 1.0),
+        FrameOcrSample(0.7, bi, 1.0),
+        FrameOcrSample(0.9, bi, 1.0),
+        FrameOcrSample(1.1, cn, 1.0),
+        FrameOcrSample(1.3, cn, 1.0),
+        FrameOcrSample(1.5, "", 0.0),
+    ]
+    tail_segs = build_coarse_segments(
+        role=RoiRole.MAIN,
+        samples=tail_samples,
+        similarity_threshold=0.90,
+        sample_fps=5.0,
+        video_duration_sec=2.0,
+    )
+    assert len(tail_segs) == 1
+    assert tail_segs[0].best_text_and_confidence()[0] == bi
+    assert abs(tail_segs[0].first_seen_t - 0.3) < 1e-6
+    assert abs(tail_segs[0].last_seen_t - 1.3) < 1e-6
+    assert tail_segs[0].abut_next is False
+
+    # 2) Head dropout: 2x CN-only -> 4x bilingual
+    head_samples = [
+        FrameOcrSample(0.1, "", 0.0),
+        FrameOcrSample(0.3, cn, 1.0),
+        FrameOcrSample(0.5, cn, 1.0),
+        FrameOcrSample(0.7, bi, 1.0),
+        FrameOcrSample(0.9, bi, 1.0),
+        FrameOcrSample(1.1, bi, 1.0),
+        FrameOcrSample(1.3, bi, 1.0),
+        FrameOcrSample(1.5, "", 0.0),
+    ]
+    head_segs = build_coarse_segments(
+        role=RoiRole.MAIN,
+        samples=head_samples,
+        similarity_threshold=0.90,
+        sample_fps=5.0,
+        video_duration_sec=2.0,
+    )
+    assert len(head_segs) == 1
+    assert head_segs[0].best_text_and_confidence()[0] == bi
+    assert abs(head_segs[0].first_seen_t - 0.3) < 1e-6
+    assert abs(head_segs[0].last_seen_t - 1.3) < 1e-6
+
+    # 3) Mid-cue long bilingual dropout sandwich: 2x bilingual -> 10x CN-only -> 2x bilingual
+    mid_samples = [FrameOcrSample(0.1, "", 0.0)]
+    t = 0.3
+    for txt in ([bi] * 2 + [cn] * 10 + [bi] * 2):
+        mid_samples.append(FrameOcrSample(round(t, 3), txt, 1.0))
+        t += 0.2
+    mid_samples.append(FrameOcrSample(round(t, 3), "", 0.0))
+    mid_segs = build_coarse_segments(
+        role=RoiRole.MAIN,
+        samples=mid_samples,
+        similarity_threshold=0.90,
+        sample_fps=5.0,
+        video_duration_sec=4.0,
+    )
+    assert len(mid_segs) == 1
+    assert mid_segs[0].best_text_and_confidence()[0] == bi
+
+    # 4) Single-frame stray noise superset must NOT become the consensus text
+    noise_samples = [
+        FrameOcrSample(0.1, "", 0.0),
+        *[FrameOcrSample(round(0.3 + 0.2 * k, 3), "都给我坚持住", 0.99) for k in range(4)],
+        FrameOcrSample(1.1, "中国消防救援\n都给我坚持住", 0.99),
+        *[FrameOcrSample(round(1.3 + 0.2 * k, 3), "都给我坚持住", 0.99) for k in range(4)],
+        FrameOcrSample(2.1, "", 0.0),
+    ]
+    noise_segs = build_coarse_segments(
+        role=RoiRole.MAIN,
+        samples=noise_samples,
+        similarity_threshold=0.90,
+        sample_fps=5.0,
+        video_duration_sec=2.5,
+    )
+    assert len(noise_segs) == 1
+    assert noise_segs[0].best_text_and_confidence()[0] == "都给我坚持住"
+
+
+def test_line_superset_protections_and_boundary_matching() -> None:
+    # 1) Long persistent single-line watermark/cue + brief subtitle must NOT merge
+    wm_samples = [
+        *[FrameOcrSample(round(0.1 + 0.2 * k, 3), "IQ", 0.99) for k in range(50)],
+        *[FrameOcrSample(round(10.1 + 0.2 * k, 3), "IQ\n你好", 0.99) for k in range(10)],
+    ]
+    wm_segs = build_coarse_segments(
+        role=RoiRole.MAIN,
+        samples=wm_samples,
+        similarity_threshold=0.90,
+        sample_fps=5.0,
+        video_duration_sec=13.0,
+    )
+    assert len(wm_segs) == 2
+
+    # 2) Long same-script progressive dual-speaker cue (2.0s + 2.0s) must NOT merge
+    prog_samples = [
+        *[FrameOcrSample(round(0.1 + 0.2 * k, 3), "好了", 0.99) for k in range(10)],
+        *[FrameOcrSample(round(2.1 + 0.2 * k, 3), "好了\n我们走吧", 0.99) for k in range(10)],
+    ]
+    prog_segs = build_coarse_segments(
+        role=RoiRole.MAIN,
+        samples=prog_samples,
+        similarity_threshold=0.90,
+        sample_fps=5.0,
+        video_duration_sec=5.0,
+    )
+    assert len(prog_segs) == 2
+
+    # 3) Same-script cues separated by a brief blank gap must NOT merge
+    gap_samples = [
+        FrameOcrSample(0.1, "好的", 0.99),
+        FrameOcrSample(0.3, "好的", 0.99),
+        FrameOcrSample(0.5, "", 0.0),
+        FrameOcrSample(0.7, "好的\n我们走吧", 0.99),
+        FrameOcrSample(0.9, "好的\n我们走吧", 0.99),
+    ]
+    gap_segs = build_coarse_segments(
+        role=RoiRole.MAIN,
+        samples=gap_samples,
+        similarity_threshold=0.90,
+        sample_fps=5.0,
+        video_duration_sec=1.5,
+    )
+    assert len(gap_segs) == 2
+
+    # 4) Punctuation-only line must NOT qualify as strict line superset
+    assert is_strict_line_superset("...\nHello", "...") is False
+    assert is_cross_script_line_superset("不是这个词\nThat's not the line.", "不是这个词") is True
+    assert is_cross_script_line_superset("他是CEO\nHe is the CEO.", "他是CEO") is True
+    assert is_cross_script_line_superset("七十八\n78?", "七十八") is True
+    assert is_cross_script_line_superset("好了\n我们走吧", "好了") is False
+
+    # 5) Stage 2 boundary matcher
+    assert matches_boundary_text("不是这个词", "不是这个词\nThat's not the line.", 0.90) is True
+    assert matches_boundary_text("", "不是这个词\nThat's not the line.", 0.90) is False
+    assert (
+        matches_boundary_text(
+            "不是这个词",
+            "下一句\nNext.",
+            0.90,
+            neighbor_text="不是这个词\nThat's not the line.",
+        )
+        is False
+    )
+    assert (
+        matches_boundary_text(
+            "下一句",
+            "下一句\nNext.",
+            0.90,
+            neighbor_text="不是这个词\nThat's not the line.",
+        )
+        is True
+    )
+    assert (
+        matches_boundary_text(
+            "天意",
+            "天意\nTianyi!",
+            0.90,
+            neighbor_text="天意\nFate.",
+        )
+        is False
+    )
+    assert (
+        matches_boundary_text(
+            "天意\nTianyi!",
+            "天意\nTianyi!",
+            0.90,
+            neighbor_text="天意\nFate.",
+        )
+        is True
+    )
+    assert (
+        matches_boundary_text(
+            "好的",
+            "好的\n我们走吧",
+            0.90,
+            neighbor_text="好的",
+        )
+        is False
+    )
+    assert (
+        matches_boundary_text(
+            "好的\n我们走吧",
+            "好的\n我们走吧",
+            0.90,
+            neighbor_text="好的",
+        )
+        is True
+    )

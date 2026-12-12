@@ -28,6 +28,9 @@ from .text_merger import (
     CoarseSegment,
     FrameOcrSample,
     build_coarse_segments,
+    is_cross_script_line_superset,
+    is_strict_line_superset,
+    matches_boundary_text,
     merge_role_entries,
     text_similarity,
 )
@@ -89,6 +92,7 @@ class _BoundaryTask:
     win_end: float
     ext_end: float
     rep_text: str
+    neighbor_text: str = ""
 
 
 @dataclass(slots=True)
@@ -868,6 +872,14 @@ class SubtitleOcrPipeline:
             live_active_conf[role] = [conf]
         elif text_similarity(active, clean) >= settings.similarity_threshold:
             live_active_conf[role].append(conf)
+        elif is_strict_line_superset(active, clean):
+            live_active_conf[role].append(conf)
+        elif is_strict_line_superset(clean, active) and (
+            is_cross_script_line_superset(clean, active)
+            or (ts - live_active_start[role]) <= 1.0
+        ):
+            live_active_text[role] = clean
+            live_active_conf[role].append(conf)
         else:
             start_t = live_active_start[role]
             confs = live_active_conf[role]
@@ -920,6 +932,11 @@ class SubtitleOcrPipeline:
                     else (seg.first_seen_t + pad)
                 )
                 if s_win_end - s_win_start > 0.04:
+                    neighbor_text = (
+                        segs[idx - 1].best_text_and_confidence()[0]
+                        if (seg.abut_prev and idx > 0)
+                        else ""
+                    )
                     tasks_by_role.setdefault(role, []).append(
                         _BoundaryTask(
                             role=role,
@@ -929,6 +946,7 @@ class SubtitleOcrPipeline:
                             win_end=s_win_end,
                             ext_end=s_win_end + 0.04,
                             rep_text=rep_text,
+                            neighbor_text=neighbor_text,
                         )
                     )
                     total_tasks += 1
@@ -1176,10 +1194,11 @@ class SubtitleOcrPipeline:
                     still_active: list[_BinarySearchState] = []
                     for st, (txt, _) in zip(active_states, ocr_out):
                         mid = (st.lo + st.hi) // 2
-                        matched = bool(
-                            txt
-                            and text_similarity(txt, st.task.rep_text)
-                            >= settings.similarity_threshold
+                        matched = matches_boundary_text(
+                            frame_text=txt,
+                            rep_text=st.task.rep_text,
+                            similarity_threshold=settings.similarity_threshold,
+                            neighbor_text=st.task.neighbor_text,
                         )
                         if st.task.edge == "start":
                             if matched:

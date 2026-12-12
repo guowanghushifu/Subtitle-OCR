@@ -455,3 +455,83 @@ def test_pipeline_bilingual_white_cn_yellow_en_filters_background_signs(tmp_path
         assert len(lines) == 2, f"Expected 2 lines (CN + yellow EN), got: {got.text!r}"
         assert text_similarity(lines[0], exp_cn) >= 0.85
         assert text_similarity(lines[1], exp_en) >= 0.85
+
+
+def test_pipeline_bilingual_tail_dropout_merged_and_stage2_preserves_full_end(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+
+    ff = find_ffmpeg()
+    assert ff is not None
+
+    mp4_path = tmp_path / "bilingual_tail_dropout.mp4"
+    width, height, fps, total_sec = 320, 180, 25, 2.4
+    cmd = [
+        str(ff),
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        f"{width}x{height}",
+        "-r",
+        str(fps),
+        "-i",
+        "-",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        str(mp4_path),
+    ]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    assert proc.stdin is not None
+    for fi in range(int(round(total_sec * fps))):
+        t = fi / float(fps)
+        if 0.40 <= t < 1.20:
+            val = 120
+        elif 1.20 <= t < 1.60:
+            val = 220
+        else:
+            val = 20
+        frame = np.full((height, width, 3), val, dtype=np.uint8)
+        proc.stdin.write(frame.tobytes())
+    proc.stdin.close()
+    assert proc.wait() == 0
+
+    class _TailDropoutEngine:
+        def recognize(self, image_bgr: np.ndarray, min_confidence: float = 0.95) -> tuple[str, float]:
+            del min_confidence
+            mean_val = float(np.mean(image_bgr))
+            if mean_val < 70.0:
+                return "", 0.0
+            if mean_val < 170.0:
+                return "不是这个词\nThat's not the line.", 0.99
+            return "不是这个词", 0.99
+
+    pipeline = SubtitleOcrPipeline(ocr_engine=_TailDropoutEngine(), ffmpeg_path=ff)  # type: ignore[arg-type]
+    live_entries = []
+    entries = pipeline.run(
+        video_path=mp4_path,
+        rois={RoiRole.MAIN: NormalizedRect(0.10, 0.70, 0.80, 0.25)},
+        settings=OcrSettings(
+            sample_fps=5.0,
+            enable_boundary_refine=True,
+            min_confidence=0.95,
+            similarity_threshold=0.90,
+            min_duration_sec=0.20,
+        ),
+        on_live_entry=live_entries.append,
+    )
+
+    assert len(entries) == 1, f"Expected single merged entry, got: {entries}"
+    assert entries[0].text == "不是这个词\nThat's not the line."
+    assert abs(entries[0].start_sec - 0.40) <= 0.08
+    assert abs(entries[0].end_sec - 1.60) <= 0.08
+
+    assert len(live_entries) == 1
+    assert live_entries[0].text == "不是这个词\nThat's not the line."

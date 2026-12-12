@@ -9,6 +9,8 @@ from difflib import SequenceMatcher
 from ..models import RoiRole, SubtitleEntry
 
 _PUNCT_STRIP_RE = re.compile(r"[\s\u3000.,!?;:'\"`~·•，。！？；：、‘’“”（）()【】\[\]<>《》—\-_]+")
+_CJK_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+_ASCII_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
 
 
 @dataclass(slots=True)
@@ -77,27 +79,88 @@ def _vote_exact_buckets(observations: list[tuple[str, float]]) -> tuple[str, flo
     return best_text, best_conf
 
 
-def _is_strict_line_superset(candidate: str, base: str) -> bool:
-    """Return True when ``candidate`` has strictly more lines and preserves every line in ``base``."""
-    cand_lines = [ln.strip() for ln in candidate.splitlines() if ln.strip()]
-    base_lines = [ln.strip() for ln in base.splitlines() if ln.strip()]
-    if not (len(cand_lines) > len(base_lines) >= 1):
-        return False
-
+def _match_superset_line_indices(
+    cand_lines: list[str], base_lines: list[str]
+) -> set[int] | None:
+    """Match each non-empty base line to a distinct candidate line; return matched indices."""
     used: set[int] = set()
     for bl in base_lines:
+        if not normalize_for_compare(bl):
+            return None
         best_idx = -1
         best_sim = 0.0
         for ci, cl in enumerate(cand_lines):
-            if ci in used:
+            if ci in used or not normalize_for_compare(cl):
                 continue
             sim = text_similarity(cl, bl)
             if sim >= 0.85 and sim > best_sim:
                 best_sim = sim
                 best_idx = ci
         if best_idx < 0:
-            return False
+            return None
         used.add(best_idx)
+    return used
+
+
+def is_strict_line_superset(candidate: str, base: str) -> bool:
+    """Return True when ``candidate`` has strictly more lines and preserves every line in ``base``."""
+    cand_lines = [ln.strip() for ln in candidate.splitlines() if ln.strip()]
+    base_lines = [ln.strip() for ln in base.splitlines() if ln.strip()]
+    if not (len(cand_lines) > len(base_lines) >= 1):
+        return False
+    return _match_superset_line_indices(cand_lines, base_lines) is not None
+
+
+_is_strict_line_superset = is_strict_line_superset
+
+
+def is_cross_script_line_superset(candidate: str, base: str) -> bool:
+    """Return True when ``candidate`` adds a complementary script line (e.g. CJK + Latin) to ``base``."""
+    cand_lines = [ln.strip() for ln in candidate.splitlines() if ln.strip()]
+    base_lines = [ln.strip() for ln in base.splitlines() if ln.strip()]
+    if not (len(cand_lines) > len(base_lines) >= 1):
+        return False
+    used = _match_superset_line_indices(cand_lines, base_lines)
+    if used is None:
+        return False
+
+    base_joined = "\n".join(base_lines)
+    extra_joined = "\n".join(cl for idx, cl in enumerate(cand_lines) if idx not in used)
+
+    base_cjk = bool(_CJK_CHAR_RE.search(base_joined))
+    base_ascii = bool(_ASCII_ALNUM_RE.search(base_joined))
+    extra_cjk = bool(_CJK_CHAR_RE.search(extra_joined))
+    extra_ascii = bool(_ASCII_ALNUM_RE.search(extra_joined))
+
+    return (base_cjk and not extra_cjk and extra_ascii) or (
+        extra_cjk and not base_cjk and base_ascii
+    )
+
+
+def matches_boundary_text(
+    frame_text: str,
+    rep_text: str,
+    similarity_threshold: float,
+    neighbor_text: str = "",
+) -> bool:
+    """Return True when Stage 2 boundary frame text matches ``rep_text`` (or its non-ambiguous line subset)."""
+    clean = (frame_text or "").strip()
+    if not clean or not rep_text:
+        return False
+    if text_similarity(clean, rep_text) >= similarity_threshold:
+        return True
+    if not (
+        is_strict_line_superset(rep_text, clean)
+        or is_strict_line_superset(clean, rep_text)
+    ):
+        return False
+    if neighbor_text:
+        if (
+            text_similarity(clean, neighbor_text) >= similarity_threshold
+            or is_strict_line_superset(neighbor_text, clean)
+            or is_strict_line_superset(clean, neighbor_text)
+        ):
+            return False
     return True
 
 
@@ -110,7 +173,7 @@ def pick_consensus_text(observations: list[tuple[str, float]]) -> tuple[str, flo
     best_text, best_conf = _vote_exact_buckets(non_empty)
 
     # Preserve complete bilingual/multiline cues when supported by a coherent superset cluster
-    superset_obs = [(t, c) for t, c in non_empty if _is_strict_line_superset(t, best_text)]
+    superset_obs = [(t, c) for t, c in non_empty if is_strict_line_superset(t, best_text)]
     if superset_obs:
         clusters: list[tuple[str, list[tuple[str, float]]]] = []
         for t, c in superset_obs:
@@ -210,27 +273,118 @@ def build_coarse_segments(
             current.end_sec = min(video_duration_sec, current.end_sec)
         raw_segments.append(current)
 
-    # Bridge brief 1-frame OCR dropouts (<= 0.4s) between nearly identical segments
+    # Bridge brief 1-frame OCR dropouts (<= 0.4s) and transient single-line dropouts
     if len(raw_segments) <= 1:
         return raw_segments
 
-    merged: list[CoarseSegment] = [raw_segments[0]]
     max_gap = min(1.2, max(0.40, 2.1 / max(0.2, sample_fps)))
-    for seg in raw_segments[1:]:
-        prev = merged[-1]
-        gap = seg.first_seen_t - prev.last_seen_t
-        prev_txt, _ = prev.best_text_and_confidence()
-        cur_txt, _ = seg.best_text_and_confidence()
-        if gap <= max_gap and text_similarity(prev_txt, cur_txt) >= similarity_threshold:
-            prev.observations.extend(seg.observations)
-            prev.last_seen_t = seg.last_seen_t
-            prev.end_sec = seg.end_sec
-            prev.next_diff_t = seg.next_diff_t
-            prev.abut_next = seg.abut_next
-        else:
-            merged.append(seg)
+    segments = list(raw_segments)
+    changed = True
+    while changed:
+        changed = False
+        merged: list[CoarseSegment] = []
+        i = 0
+        while i < len(segments):
+            if merged and i + 1 < len(segments):
+                prev = merged[-1]
+                mid = segments[i]
+                nxt = segments[i + 1]
+                if (
+                    _segments_adjacent(prev, mid, max_gap)[0]
+                    and _segments_adjacent(mid, nxt, max_gap)[0]
+                ):
+                    prev_txt, _ = prev.best_text_and_confidence()
+                    mid_txt, _ = mid.best_text_and_confidence()
+                    nxt_txt, _ = nxt.best_text_and_confidence()
+                    if (
+                        text_similarity(prev_txt, nxt_txt) >= similarity_threshold
+                        and is_strict_line_superset(prev_txt, mid_txt)
+                    ):
+                        combined_txt, _ = pick_consensus_text(
+                            prev.observations + mid.observations + nxt.observations
+                        )
+                        if text_similarity(combined_txt, prev_txt) >= similarity_threshold:
+                            _absorb_segment(prev, mid)
+                            _absorb_segment(prev, nxt)
+                            changed = True
+                            i += 2
+                            continue
 
-    return merged
+            if merged and _should_merge_adjacent_segments(
+                merged[-1], segments[i], similarity_threshold, max_gap
+            ):
+                _absorb_segment(merged[-1], segments[i])
+                changed = True
+                i += 1
+            else:
+                merged.append(segments[i])
+                i += 1
+        segments = merged
+
+    return segments
+
+
+def _absorb_segment(target: CoarseSegment, nxt: CoarseSegment) -> None:
+    """Merge ``nxt`` into ``target`` in place."""
+    target.observations.extend(nxt.observations)
+    target.last_seen_t = nxt.last_seen_t
+    target.end_sec = nxt.end_sec
+    target.next_diff_t = nxt.next_diff_t
+    target.abut_next = nxt.abut_next
+
+
+def _segments_adjacent(
+    prev: CoarseSegment, seg: CoarseSegment, max_gap: float
+) -> tuple[bool, bool]:
+    """Return ``(within_gap, abutting)`` for two consecutive segments."""
+    abutting = bool(prev.abut_next and seg.abut_prev)
+    within_gap = abutting or ((seg.first_seen_t - prev.last_seen_t) <= max_gap)
+    return within_gap, abutting
+
+
+def _should_merge_adjacent_segments(
+    prev: CoarseSegment,
+    seg: CoarseSegment,
+    similarity_threshold: float,
+    max_gap: float,
+) -> bool:
+    """Decide whether two adjacent coarse segments belong to the same subtitle cue."""
+    within_gap, abutting = _segments_adjacent(prev, seg, max_gap)
+    if not within_gap:
+        return False
+
+    prev_txt, _ = prev.best_text_and_confidence()
+    cur_txt, _ = seg.best_text_and_confidence()
+    if text_similarity(prev_txt, cur_txt) >= similarity_threshold:
+        return True
+
+    if is_strict_line_superset(prev_txt, cur_txt):
+        sup_seg, sub_seg, sup_txt, sub_txt, direction = prev, seg, prev_txt, cur_txt, "tail"
+    elif is_strict_line_superset(cur_txt, prev_txt):
+        sup_seg, sub_seg, sup_txt, sub_txt, direction = seg, prev, cur_txt, prev_txt, "head"
+    else:
+        return False
+
+    cross_script = is_cross_script_line_superset(sup_txt, sub_txt)
+    sub_dur = max(0.0, sub_seg.end_sec - sub_seg.start_sec)
+
+    if not abutting:
+        if not (cross_script or (direction == "tail" and sub_dur <= 1.0)):
+            return False
+    elif direction == "head" and not cross_script:
+        if not (sub_dur <= 1.0 and len(sub_seg.observations) <= len(sup_seg.observations)):
+            return False
+
+    combined_txt, _ = pick_consensus_text(prev.observations + seg.observations)
+    if text_similarity(combined_txt, sup_txt) >= similarity_threshold:
+        return True
+    if (
+        len(sup_seg.observations) == 1
+        and len(sub_seg.observations) >= 2
+        and text_similarity(combined_txt, sub_txt) >= similarity_threshold
+    ):
+        return True
+    return False
 
 
 def merge_role_entries(entries_by_role: dict[RoiRole, list[SubtitleEntry]]) -> list[SubtitleEntry]:
