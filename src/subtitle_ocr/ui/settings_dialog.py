@@ -56,7 +56,7 @@ class SettingsDialog(QtWidgets.QDialog):
         root.addWidget(ff_group)
 
         # OCR group
-        ocr_group = QtWidgets.QGroupBox("OCR 引擎与识别管线（内置离线 PP-OCRv6）")
+        ocr_group = QtWidgets.QGroupBox("OCR 引擎与三阶段识别管线（内置离线 PP-OCRv6，支持中/英/日与双语）")
         form = QtWidgets.QFormLayout(ocr_group)
         form.setSpacing(8)
 
@@ -66,7 +66,7 @@ class SettingsDialog(QtWidgets.QDialog):
         form.addRow("OCR 模型规格：", self.combo_model)
 
         gpu_desc = (
-            "启用 Apple GPU 加速 (CoreML MLProgram 静态分桶)，不可用时自动回退 CPU"
+            "启用 Apple GPU 加速 (CoreML MLProgram 双 Worker 并发)，不可用时自动回退 CPU"
             if sys.platform == "darwin"
             else (
                 "启用 GPU 加速 (DirectML)，不可用时自动回退 CPU"
@@ -85,10 +85,10 @@ class SettingsDialog(QtWidgets.QDialog):
         self.spin_threads.setSpecialValueText("自动")
         self.spin_threads.setSuffix(" 线程")
         self.spin_threads.setToolTip(
-            "限制 CPU 推理线程数（0=自动限制为半核上限4线程），避免占满全部 CPU 核心；"
-            "启用 Apple GPU 加速时仅用于少量后处理或回退路径"
+            "仅在关闭 GPU 加速或 GPU 不可用回退至 CPU 推理时生效（0=自动限制为半核上限 4 线程）"
         )
-        form.addRow("CPU 线程数限制：", self.spin_threads)
+        self.chk_gpu.toggled.connect(lambda checked: self.spin_threads.setEnabled(not checked))
+        form.addRow("CPU 回退线程数限制：", self.spin_threads)
 
         self.spin_fps = QtWidgets.QDoubleSpinBox()
         self.spin_fps.setRange(0.5, 15.0)
@@ -96,19 +96,24 @@ class SettingsDialog(QtWidgets.QDialog):
         self.spin_fps.setDecimals(1)
         self.spin_fps.setSuffix(" fps")
         self.spin_fps.setToolTip(
-            "默认 5.0 fps（每 200ms 采样 1 帧），兼顾短字幕防漏字与 GPU 批量吞吐"
+            "阶段1/3 视觉检测与背景采样率，默认 5.0 fps（每 200ms 采样 1 帧），兼顾短字幕防漏检与 Apple GPU 批量吞吐"
         )
-        form.addRow("字幕识别采样帧率：", self.spin_fps)
+        form.addRow("阶段1检测采样帧率：", self.spin_fps)
 
-        self.chk_refine = QtWidgets.QCheckBox("启用时间轴精准校准（阶段2/2，回查原帧率至 ~50ms 精度）")
+        self.chk_refine = QtWidgets.QCheckBox(
+            "启用时间轴精准校准（阶段2/3，按原帧率 1D 变点精修至帧级精度）"
+        )
+        self.chk_refine.setToolTip(
+            "使用 1D 全局最优变点在原帧率过渡窗口精修起止时间轴；低区分度歧义边界自动交给阶段3 GPU 复核"
+        )
         form.addRow(self.chk_refine)
 
         self.chk_filter_bg = QtWidgets.QCheckBox(
-            "智能过滤背景非台词文字（自动按字幕位置、字高与画面特征剔除场景杂字）"
+            "启用四维时空背景过滤（自动剔除移动招牌、常驻水印与非台词杂字）"
         )
         self.chk_filter_bg.setToolTip(
-            "按每条字幕带独立学习垂直位置、字高、居中/左/右对齐、清晰度与前景颜色（支持白字中文+黄字英文等双色双语），"
-            "自动剔除招牌、水印与物品标签等背景杂字，并适度放宽匹配字幕带的短台词置信度门槛"
+            "自动过滤运动漂移文字与常驻静态水印，按字幕带学习位置、字高、对齐与前景色彩特征"
+            "（支持中/英/日单语、双语双色及 HDR 画面），并在识别后终审剔除孤立角标"
         )
         form.addRow(self.chk_filter_bg)
 
@@ -116,14 +121,10 @@ class SettingsDialog(QtWidgets.QDialog):
         self.spin_conf.setRange(0.00, 1.00)
         self.spin_conf.setSingleStep(0.05)
         self.spin_conf.setDecimals(2)
-        self.spin_conf.setToolTip("识别置信度低于该阈值的结果将被直接丢弃，不进入字幕列表和导出文件")
+        self.spin_conf.setToolTip(
+            "阶段3/3 多视图融合识别置信度低于该阈值的结果将被丢弃（启用背景过滤且匹配字幕带画像时，自动适度放宽短台词门槛）"
+        )
         form.addRow("置信度阈值（低于丢弃）：", self.spin_conf)
-
-        self.spin_sim = QtWidgets.QDoubleSpinBox()
-        self.spin_sim.setRange(0.50, 0.98)
-        self.spin_sim.setSingleStep(0.02)
-        self.spin_sim.setDecimals(2)
-        form.addRow("文本合并相似度：", self.spin_sim)
 
         self.spin_min_dur = QtWidgets.QDoubleSpinBox()
         self.spin_min_dur.setRange(0.10, 2.00)
@@ -166,11 +167,11 @@ class SettingsDialog(QtWidgets.QDialog):
             self.combo_model.setCurrentIndex(model_idx)
         self.chk_gpu.setChecked(s.use_gpu)
         self.spin_threads.setValue(s.cpu_threads)
+        self.spin_threads.setEnabled(not s.use_gpu)
         self.spin_fps.setValue(s.sample_fps)
         self.chk_refine.setChecked(s.enable_boundary_refine)
         self.chk_filter_bg.setChecked(s.filter_background_text)
         self.spin_conf.setValue(s.min_confidence)
-        self.spin_sim.setValue(s.similarity_threshold)
         self.spin_min_dur.setValue(s.min_duration_sec)
         idx = self.combo_theme.findData(self._config.theme_mode)
         if idx >= 0:
@@ -216,6 +217,5 @@ class SettingsDialog(QtWidgets.QDialog):
         cfg.ocr_settings.enable_boundary_refine = self.chk_refine.isChecked()
         cfg.ocr_settings.filter_background_text = self.chk_filter_bg.isChecked()
         cfg.ocr_settings.min_confidence = float(self.spin_conf.value())
-        cfg.ocr_settings.similarity_threshold = float(self.spin_sim.value())
         cfg.ocr_settings.min_duration_sec = float(self.spin_min_dur.value())
         return cfg

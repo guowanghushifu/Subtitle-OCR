@@ -18,12 +18,13 @@ if [[ ! -f "assets/models/ppocrv6_small/manifest.json" || ! -f "assets/models/pp
   uv run python scripts/download_models.py
 fi
 
-echo "[INFO] Building SubtitleOCR.app with PyInstaller..."
+APP_VERSION="$(uv run --offline python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+echo "[INFO] Building SubtitleOCR v${APP_VERSION} (SubtitleOCR.app) with PyInstaller..."
 export PYINSTALLER_CONFIG_DIR="${PYINSTALLER_CONFIG_DIR:-$ROOT_DIR/build/.pyinstaller}"
 uv run --offline pyinstaller --noconfirm packaging/subtitle_ocr.spec
 
 APP_PATH="$ROOT_DIR/dist/SubtitleOCR.app"
-DMG_PATH="$ROOT_DIR/dist/SubtitleOCR-macOS-arm64.dmg"
+DMG_PATH="$ROOT_DIR/dist/SubtitleOCR-v${APP_VERSION}-macOS-arm64.dmg"
 ICON_ICNS="$ROOT_DIR/assets/icons/SubtitleOCR.icns"
 
 if [[ ! -d "$APP_PATH" ]]; then

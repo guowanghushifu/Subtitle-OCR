@@ -372,7 +372,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if self._is_loaded_engine_current() and eng is not None and eng.fallback_reason:
             self.lbl_backend_badge.setToolTip(f"GPU 回退原因：{eng.fallback_reason}")
         elif "Apple GPU" in backend_text:
-            self.lbl_backend_badge.setToolTip("CoreML MLProgram 静态分桶批量推理（Apple GPU）")
+            self.lbl_backend_badge.setToolTip("CoreML MLProgram 双 Worker 并发静态分桶推理（Apple GPU）")
         else:
             self.lbl_backend_badge.setToolTip(backend_text)
 
@@ -382,7 +382,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if eng is not None and eng.fallback_reason:
             self.lbl_backend_badge.setToolTip(f"GPU 回退原因：{eng.fallback_reason}")
         elif "Apple GPU" in active_backend:
-            self.lbl_backend_badge.setToolTip("CoreML MLProgram 静态分桶批量推理（Apple GPU）")
+            self.lbl_backend_badge.setToolTip("CoreML MLProgram 双 Worker 并发静态分桶推理（Apple GPU）")
         else:
             self.lbl_backend_badge.setToolTip(active_backend)
 

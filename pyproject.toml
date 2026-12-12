@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "subtitle-ocr"
-version = "0.1.0"
-description = "桌面视频硬字幕 OCR 提取工具（基于 PySide6、RapidOCR PP-OCRv5 与 FFmpeg）"
+version = "0.1.1"
+description = "桌面视频硬字幕 OCR 提取工具（基于 PySide6、RapidOCR PP-OCRv6 与 FFmpeg）"
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
 dependencies = [

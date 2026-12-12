@@ -17,7 +17,7 @@ from ..models import BatchItem, NormalizedRect, OcrSettings, RoiRole
 
 
 class SingleOcrWorker(QtCore.QThread):
-    """Runs two-stage SubtitleOcrPipeline on a single video off the UI thread."""
+    """Runs three-stage V2 SubtitleOcrPipeline on a single video off the UI thread."""
 
     engineReady = QtCore.Signal(str, str)  # (model_display_name, active_backend)
     progressChanged = QtCore.Signal(float, str)

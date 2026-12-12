@@ -5,11 +5,14 @@ from __future__ import annotations
 
 import posixpath
 import sys
+import tomllib
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_submodules
 
 REPO_ROOT = Path(SPECPATH).resolve().parent
+with (REPO_ROOT / "pyproject.toml").open("rb") as _pyproject_file:
+    APP_VERSION = str(tomllib.load(_pyproject_file)["project"]["version"])
 SRC_DIR = REPO_ROOT / "src"
 MODEL_SMALL_SRC = REPO_ROOT / "assets" / "models" / "ppocrv6_small"
 MODEL_MEDIUM_SRC = REPO_ROOT / "assets" / "models" / "ppocrv6_medium"
@@ -217,8 +220,8 @@ if sys.platform == "darwin":
         info_plist={
             "CFBundleName": "SubtitleOCR",
             "CFBundleDisplayName": "SubtitleOCR",
-            "CFBundleShortVersionString": "0.1.0",
-            "CFBundleVersion": "0.1.0",
+            "CFBundleShortVersionString": APP_VERSION,
+            "CFBundleVersion": APP_VERSION,
             "NSHighResolutionCapable": True,
             "LSMinimumSystemVersion": "13.0",
         },

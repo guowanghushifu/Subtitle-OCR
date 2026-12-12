@@ -28,7 +28,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: SubtitleOCR-macOS-arm64
-          path: dist/SubtitleOCR-macOS-arm64.dmg
+          path: dist/SubtitleOCR-v*-macOS-arm64.dmg
 
   build-windows:
     runs-on: windows-latest

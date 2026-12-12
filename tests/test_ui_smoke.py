@@ -11,7 +11,9 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from subtitle_ocr import __version__  # noqa: E402
 from subtitle_ocr.config import AppConfig, get_app_icon_path, load_config  # noqa: E402
+from subtitle_ocr.constants import APP_VERSION  # noqa: E402
 from subtitle_ocr.models import NormalizedRect, RoiRole, SubtitleEntry, VideoMeta  # noqa: E402
 from subtitle_ocr.ui.batch_panel import BatchQueuePanel  # noqa: E402
 from subtitle_ocr.ui.main_window import DurationTimeEdit, MainWindow  # noqa: E402
@@ -82,24 +84,32 @@ def test_batch_panel_and_settings_dialog(qapp: QtWidgets.QApplication, tmp_path:
     assert panel.items()[0].output_srt_path == v1.with_suffix(".srt")
 
     cfg = AppConfig()
+    assert APP_VERSION == "0.1.1"
+    assert __version__ == "0.1.1"
     assert cfg.ocr_settings.model_variant == "medium"
     assert cfg.ocr_settings.min_confidence == 0.95
     assert cfg.ocr_settings.similarity_threshold == 0.90
     dlg = SettingsDialog(cfg, active_backend="CoreML MLProgram (Apple GPU)")
+    assert not hasattr(dlg, "spin_sim")
+    assert "阶段2/3" in dlg.chk_refine.text()
+    assert "阶段2/2" not in dlg.chk_refine.text()
     assert dlg.chk_filter_bg.isChecked() is True
+    assert dlg.spin_threads.isEnabled() is False
     small_idx = dlg.combo_model.findData("small")
     assert small_idx >= 0
     dlg.combo_model.setCurrentIndex(small_idx)
+    dlg.chk_gpu.setChecked(False)
+    assert dlg.spin_threads.isEnabled() is True
     dlg.spin_threads.setValue(3)
     dlg.spin_fps.setValue(4.5)
     dlg.spin_conf.setValue(0.85)
-    dlg.chk_gpu.setChecked(False)
     dlg.chk_filter_bg.setChecked(False)
     updated = dlg.result_config()
     assert updated.ocr_settings.model_variant == "small"
     assert updated.ocr_settings.cpu_threads == 3
     assert updated.ocr_settings.sample_fps == 4.5
     assert updated.ocr_settings.min_confidence == 0.85
+    assert updated.ocr_settings.similarity_threshold == 0.90
     assert updated.ocr_settings.use_gpu is False
     assert updated.ocr_settings.filter_background_text is False
 
@@ -112,7 +122,7 @@ def test_main_window_offscreen_instantiation(
     del qapp
     monkeypatch.setattr("subtitle_ocr.config.get_app_config_dir", lambda: tmp_path / "cfg")
     win = MainWindow(check_ffmpeg_on_start=False)
-    assert win.windowTitle().startswith("SubtitleOCR")
+    assert win.windowTitle() == f"SubtitleOCR v{APP_VERSION}"
     assert RoiRole.MAIN in win.player_widget.rois()
     assert win.config.ocr_settings.model_variant == "medium"
     assert win.config.ocr_settings.min_confidence == 0.95
