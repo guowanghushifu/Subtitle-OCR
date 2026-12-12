@@ -1,0 +1,614 @@
+"""Full audio/video preview player with interactive QGraphicsVideoItem ROI overlays."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PySide6 import QtCore, QtGui, QtMultimedia, QtMultimediaWidgets, QtWidgets
+
+from ..core.ffmpeg import extract_single_frame
+from ..core.srt import format_srt_timestamp
+from ..models import NormalizedRect, RoiRole, VideoMeta, default_main_roi
+from .roi_overlay import RoiOverlayItem
+
+
+def _format_tc_dot(seconds: float) -> str:
+    return format_srt_timestamp(seconds).replace(",", ".")
+
+
+def _qimage_to_bgr(image: QtGui.QImage) -> np.ndarray | None:
+    if image.isNull():
+        return None
+    converted = image.convertToFormat(QtGui.QImage.Format.Format_RGBA8888)
+    width = converted.width()
+    height = converted.height()
+    if width <= 0 or height <= 0:
+        return None
+    ptr = converted.bits()
+    arr = np.frombuffer(ptr, dtype=np.uint8).reshape((height, converted.bytesPerLine() // 4, 4))
+    rgba = arr[:, :width, :]
+    return cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR)
+
+
+class VideoCanvasView(QtWidgets.QGraphicsView):
+    """Graphics view rendering QGraphicsVideoItem and mouse-drawable ROI overlays."""
+
+    roisChanged = QtCore.Signal(object)          # dict[RoiRole, NormalizedRect]
+    selectedRoleChanged = QtCore.Signal(object)
+    drawModeFinished = QtCore.Signal()
+
+    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setRenderHints(
+            QtGui.QPainter.RenderHint.Antialiasing | QtGui.QPainter.RenderHint.SmoothPixmapTransform
+        )
+        self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+
+        self._scene = QtWidgets.QGraphicsScene(self)
+        self.setScene(self._scene)
+
+        self._video_size = QtCore.QSizeF(1280.0, 720.0)
+        self._scene.setSceneRect(QtCore.QRectF(0.0, 0.0, 1280.0, 720.0))
+
+        self.video_item = QtMultimediaWidgets.QGraphicsVideoItem()
+        self.video_item.setSize(self._video_size)
+        self.video_item.setZValue(0.0)
+        self._scene.addItem(self.video_item)
+
+        self._placeholder = QtWidgets.QGraphicsSimpleTextItem("拖入视频文件或点击「打开视频」开始")
+        font = QtGui.QFont()
+        font.setPointSize(16)
+        self._placeholder.setFont(font)
+        self._placeholder.setBrush(QtGui.QColor("#6B7280"))
+        self._placeholder.setZValue(1.0)
+        self._scene.addItem(self._placeholder)
+        self._center_placeholder()
+
+        self._roi_items: dict[RoiRole, RoiOverlayItem] = {}
+        self._active_role: RoiRole = RoiRole.MAIN
+        self._draw_armed: bool = False
+        self._drawing = False
+        self._draw_origin = QtCore.QPointF()
+        self._preview_rect_item: QtWidgets.QGraphicsRectItem | None = None
+
+        self.set_rois({RoiRole.MAIN: default_main_roi()}, emit_signal=False)
+
+    def _center_placeholder(self) -> None:
+        br = self._placeholder.boundingRect()
+        self._placeholder.setPos(
+            (self._video_size.width() - br.width()) * 0.5,
+            (self._video_size.height() - br.height()) * 0.5,
+        )
+
+    def set_placeholder_visible(self, visible: bool) -> None:
+        self._placeholder.setVisible(visible)
+
+    def set_video_dimensions(self, width: int, height: int) -> None:
+        w = float(max(16, width))
+        h = float(max(16, height))
+        self._video_size = QtCore.QSizeF(w, h)
+        self._scene.setSceneRect(QtCore.QRectF(0.0, 0.0, w, h))
+        self.video_item.setSize(self._video_size)
+        for item in self._roi_items.values():
+            item.set_scene_size(self._video_size)
+        self._center_placeholder()
+        self._fit_scene()
+
+    def set_draw_armed(self, armed: bool, role: RoiRole | None = None) -> None:
+        if role is not None:
+            self.set_active_role(role)
+        self._draw_armed = armed
+        self.viewport().setCursor(
+            QtCore.Qt.CursorShape.CrossCursor if armed else QtCore.Qt.CursorShape.ArrowCursor
+        )
+
+    def set_active_role(self, role: RoiRole) -> None:
+        self._active_role = role
+        for r, item in self._roi_items.items():
+            item.set_active(r == role)
+        self.selectedRoleChanged.emit(role)
+
+    def active_role(self) -> RoiRole:
+        return self._active_role
+
+    def rois(self) -> dict[RoiRole, NormalizedRect]:
+        return {role: item.normalized_rect() for role, item in self._roi_items.items()}
+
+    def roi_item(self, role: RoiRole) -> RoiOverlayItem | None:
+        return self._roi_items.get(role)
+
+    def set_rois(
+        self,
+        rois: dict[RoiRole, NormalizedRect],
+        emit_signal: bool = True,
+    ) -> None:
+        # Remove roles not present in new mapping
+        for existing_role in list(self._roi_items.keys()):
+            if existing_role not in rois:
+                item = self._roi_items.pop(existing_role)
+                self._scene.removeItem(item)
+
+        for role, rect in rois.items():
+            if role in self._roi_items:
+                self._roi_items[role].set_normalized_rect(rect, emit_signal=False)
+            else:
+                item = RoiOverlayItem(role, self._video_size, rect)
+                item.geometryChanged.connect(self._on_item_geometry_changed)
+                item.activated.connect(self._on_item_activated)
+                self._scene.addItem(item)
+                self._roi_items[role] = item
+
+        if self._active_role not in self._roi_items and RoiRole.MAIN in self._roi_items:
+            self._active_role = RoiRole.MAIN
+        for r, item in self._roi_items.items():
+            item.set_active(r == self._active_role)
+
+        if emit_signal:
+            self.roisChanged.emit(self.rois())
+
+    def remove_top_note(self) -> None:
+        if RoiRole.TOP_NOTE in self._roi_items:
+            item = self._roi_items.pop(RoiRole.TOP_NOTE)
+            self._scene.removeItem(item)
+            self.set_active_role(RoiRole.MAIN)
+            self.roisChanged.emit(self.rois())
+
+    def _on_item_geometry_changed(self, role: RoiRole, rect: NormalizedRect) -> None:
+        del role, rect
+        self.roisChanged.emit(self.rois())
+
+    def _on_item_activated(self, role: RoiRole) -> None:
+        self.set_active_role(role)
+
+    def _fit_scene(self) -> None:
+        rect = self._scene.sceneRect()
+        if rect.width() > 0 and rect.height() > 0:
+            self.fitInView(rect, QtCore.Qt.AspectRatioMode.KeepAspectRatio)
+
+    def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._fit_scene()
+
+    def _clamp_scene_pt(self, pt: QtCore.QPointF) -> QtCore.QPointF:
+        return QtCore.QPointF(
+            max(0.0, min(self._video_size.width(), pt.x())),
+            max(0.0, min(self._video_size.height(), pt.y())),
+        )
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
+        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            scene_pt = self._clamp_scene_pt(self.mapToScene(event.position().toPoint()))
+            # If draw is armed, start drawing directly even over existing boxes
+            if self._draw_armed:
+                self._start_draw(scene_pt)
+                event.accept()
+                return
+
+            # Otherwise let existing ROI handle clicks inside/on handles
+            item_at_pos = self.itemAt(event.position().toPoint())
+            if isinstance(item_at_pos, RoiOverlayItem):
+                super().mousePressEvent(event)
+                return
+
+            # Clicking empty video canvas draws the active role box
+            self._start_draw(scene_pt)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def _start_draw(self, scene_pt: QtCore.QPointF) -> None:
+        self._drawing = True
+        self._draw_origin = scene_pt
+        color = QtGui.QColor(self._active_role.color_hex)
+        pen = QtGui.QPen(color, 2.0, QtCore.Qt.PenStyle.DashLine)
+        pen.setCosmetic(True)
+        fill = QtGui.QColor(color)
+        fill.setAlpha(45)
+        self._preview_rect_item = self._scene.addRect(
+            QtCore.QRectF(scene_pt, scene_pt), pen, fill
+        )
+        self._preview_rect_item.setZValue(20.0)
+
+    def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
+        if self._drawing and self._preview_rect_item is not None:
+            cur = self._clamp_scene_pt(self.mapToScene(event.position().toPoint()))
+            rect = QtCore.QRectF(self._draw_origin, cur).normalized()
+            self._preview_rect_item.setRect(rect)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QtGui.QMouseEvent) -> None:
+        if self._drawing and event.button() == QtCore.Qt.MouseButton.LeftButton:
+            self._drawing = False
+            cur = self._clamp_scene_pt(self.mapToScene(event.position().toPoint()))
+            rect = QtCore.QRectF(self._draw_origin, cur).normalized()
+            if self._preview_rect_item is not None:
+                self._scene.removeItem(self._preview_rect_item)
+                self._preview_rect_item = None
+
+            if rect.width() >= 12.0 and rect.height() >= 12.0:
+                norm = NormalizedRect.from_pixel_rect(
+                    rect.x(),
+                    rect.y(),
+                    rect.width(),
+                    rect.height(),
+                    int(round(self._video_size.width())),
+                    int(round(self._video_size.height())),
+                )
+                updated = self.rois()
+                updated[self._active_role] = norm
+                self.set_rois(updated, emit_signal=True)
+
+            if self._draw_armed:
+                self.set_draw_armed(False)
+                self.drawModeFinished.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
+class VideoPlayerWidget(QtWidgets.QWidget):
+    """Complete video preview widget with transport controls and ROI toolbar."""
+
+    roisChanged = QtCore.Signal(object)
+    testCurrentFrameRequested = QtCore.Signal()
+
+    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._video_meta: VideoMeta | None = None
+        self._ffmpeg_path: Path | None = None
+        self._slider_dragging = False
+        self._syncing_spinboxes = False
+        self._duration_ms = 0
+
+        self.player = QtMultimedia.QMediaPlayer(self)
+        self.audio_output = QtMultimedia.QAudioOutput(self)
+        self.audio_output.setVolume(0.8)
+        self.player.setAudioOutput(self.audio_output)
+
+        self.canvas = VideoCanvasView(self)
+        self.player.setVideoOutput(self.canvas.video_item)
+
+        self._build_ui()
+        self._connect_signals()
+
+    def _build_ui(self) -> None:
+        root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(6)
+
+        # ROI toolbar
+        roi_bar = QtWidgets.QHBoxLayout()
+        roi_bar.setSpacing(6)
+
+        self.btn_draw_main = QtWidgets.QPushButton("框选主字幕")
+        self.btn_draw_main.setObjectName("mainRoiBtn")
+        self.btn_draw_main.setCheckable(True)
+        self.btn_draw_main.setChecked(True)
+        self.btn_draw_main.setToolTip("选中主字幕框，或在画面上直接拖拽重画主字幕范围")
+
+        self.btn_draw_top = QtWidgets.QPushButton("框选顶部注释")
+        self.btn_draw_top.setObjectName("topRoiBtn")
+        self.btn_draw_top.setCheckable(True)
+        self.btn_draw_top.setToolTip("在画面顶部框选/调整可选的顶部注释区域")
+
+        self.btn_clear_top = QtWidgets.QPushButton("清除注释框")
+        self.btn_clear_top.setEnabled(False)
+
+        self.spin_x = QtWidgets.QSpinBox()
+        self.spin_y = QtWidgets.QSpinBox()
+        self.spin_w = QtWidgets.QSpinBox()
+        self.spin_h = QtWidgets.QSpinBox()
+        for sp in (self.spin_x, self.spin_y, self.spin_w, self.spin_h):
+            sp.setRange(0, 9999)
+            sp.setFixedWidth(64)
+
+        self.btn_test_frame = QtWidgets.QPushButton("试识别当前帧")
+        self.btn_test_frame.setEnabled(False)
+        self.btn_test_frame.setToolTip("对当前帧框选区域立即运行一次 OCR 验证识别效果")
+
+        roi_bar.addWidget(self.btn_draw_main)
+        roi_bar.addWidget(self.btn_draw_top)
+        roi_bar.addWidget(self.btn_clear_top)
+        roi_bar.addSpacing(6)
+        roi_bar.addWidget(QtWidgets.QLabel("X:"))
+        roi_bar.addWidget(self.spin_x)
+        roi_bar.addWidget(QtWidgets.QLabel("Y:"))
+        roi_bar.addWidget(self.spin_y)
+        roi_bar.addWidget(QtWidgets.QLabel("W:"))
+        roi_bar.addWidget(self.spin_w)
+        roi_bar.addWidget(QtWidgets.QLabel("H:"))
+        roi_bar.addWidget(self.spin_h)
+        roi_bar.addStretch(1)
+        roi_bar.addWidget(self.btn_test_frame)
+        root.addLayout(roi_bar)
+
+        # Video canvas
+        self.canvas.setMinimumHeight(320)
+        root.addWidget(self.canvas, stretch=1)
+
+        # Seek slider + timecode
+        seek_row = QtWidgets.QHBoxLayout()
+        self.seek_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
+        self.seek_slider.setRange(0, 0)
+        self.seek_slider.setEnabled(False)
+        self.lbl_time = QtWidgets.QLabel("00:00:00.000 / 00:00:00.000")
+        self.lbl_time.setObjectName("timecodeLabel")
+        mono_font = QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont)
+        self.lbl_time.setFont(mono_font)
+        self.lbl_time.setMinimumWidth(224)
+        self.lbl_time.setAlignment(
+            QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter
+        )
+        seek_row.addWidget(self.seek_slider, stretch=1)
+        seek_row.addWidget(self.lbl_time)
+        root.addLayout(seek_row)
+
+        # Transport controls
+        ctrl_row = QtWidgets.QHBoxLayout()
+        ctrl_row.setSpacing(6)
+
+        self.btn_play = QtWidgets.QPushButton("播放")
+        self.btn_play.setFixedWidth(74)
+        self.btn_play.setEnabled(False)
+
+        self.btn_back_5s = QtWidgets.QPushButton("-5秒")
+        self.btn_prev_frame = QtWidgets.QPushButton("-1帧")
+        self.btn_next_frame = QtWidgets.QPushButton("+1帧")
+        self.btn_fwd_5s = QtWidgets.QPushButton("+5秒")
+        for b in (self.btn_back_5s, self.btn_prev_frame, self.btn_next_frame, self.btn_fwd_5s):
+            b.setEnabled(False)
+
+        self.btn_mute = QtWidgets.QPushButton("静音")
+        self.btn_mute.setCheckable(True)
+        self.vol_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
+        self.vol_slider.setRange(0, 100)
+        self.vol_slider.setValue(80)
+        self.vol_slider.setFixedWidth(90)
+
+        ctrl_row.addWidget(self.btn_play)
+        ctrl_row.addWidget(self.btn_back_5s)
+        ctrl_row.addWidget(self.btn_prev_frame)
+        ctrl_row.addWidget(self.btn_next_frame)
+        ctrl_row.addWidget(self.btn_fwd_5s)
+        ctrl_row.addStretch(1)
+        ctrl_row.addWidget(self.btn_mute)
+        ctrl_row.addWidget(self.vol_slider)
+        root.addLayout(ctrl_row)
+
+        self._refresh_spinboxes()
+
+    def _connect_signals(self) -> None:
+        self.btn_draw_main.clicked.connect(lambda: self._activate_draw_role(RoiRole.MAIN))
+        self.btn_draw_top.clicked.connect(lambda: self._activate_draw_role(RoiRole.TOP_NOTE))
+        self.btn_clear_top.clicked.connect(self.canvas.remove_top_note)
+        self.btn_test_frame.clicked.connect(self.testCurrentFrameRequested)
+
+        for sp in (self.spin_x, self.spin_y, self.spin_w, self.spin_h):
+            sp.valueChanged.connect(self._on_spinbox_changed)
+
+        self.canvas.roisChanged.connect(self._on_canvas_rois_changed)
+        self.canvas.selectedRoleChanged.connect(self._on_selected_role_changed)
+        self.canvas.drawModeFinished.connect(self._on_draw_finished)
+        self.canvas.video_item.nativeSizeChanged.connect(self._on_native_size_changed)
+
+        self.btn_play.clicked.connect(self.toggle_play)
+        self.btn_back_5s.clicked.connect(lambda: self.seek_relative_ms(-5000))
+        self.btn_fwd_5s.clicked.connect(lambda: self.seek_relative_ms(5000))
+        self.btn_prev_frame.clicked.connect(lambda: self.step_frames(-1))
+        self.btn_next_frame.clicked.connect(lambda: self.step_frames(1))
+
+        self.seek_slider.sliderPressed.connect(self._on_slider_pressed)
+        self.seek_slider.sliderReleased.connect(self._on_slider_released)
+        self.seek_slider.sliderMoved.connect(self._on_slider_moved)
+
+        self.btn_mute.toggled.connect(self.audio_output.setMuted)
+        self.vol_slider.valueChanged.connect(lambda v: self.audio_output.setVolume(v / 100.0))
+
+        self.player.positionChanged.connect(self._on_position_changed)
+        self.player.durationChanged.connect(self._on_duration_changed)
+        self.player.playbackStateChanged.connect(self._on_playback_state_changed)
+
+    def set_ffmpeg_path(self, ffmpeg_path: Path | None) -> None:
+        self._ffmpeg_path = ffmpeg_path
+
+    def load_video(self, meta: VideoMeta, rois: dict[RoiRole, NormalizedRect] | None = None) -> None:
+        self._video_meta = meta
+        self.canvas.set_placeholder_visible(False)
+        self.canvas.set_video_dimensions(meta.width, meta.height)
+
+        if rois is not None:
+            self.canvas.set_rois(rois, emit_signal=False)
+
+        self.player.stop()
+        self.player.setSource(QtCore.QUrl.fromLocalFile(str(meta.path)))
+        self._duration_ms = int(round(meta.duration_sec * 1000))
+        self.seek_slider.setRange(0, max(0, self._duration_ms))
+        self.seek_slider.setValue(0)
+        self._update_time_label(0, self._duration_ms)
+
+        for w in (
+            self.btn_play,
+            self.btn_back_5s,
+            self.btn_prev_frame,
+            self.btn_next_frame,
+            self.btn_fwd_5s,
+            self.seek_slider,
+            self.btn_test_frame,
+        ):
+            w.setEnabled(True)
+
+        # Render initial frame promptly
+        self.player.pause()
+        self._on_canvas_rois_changed(self.canvas.rois())
+
+    def current_video_meta(self) -> VideoMeta | None:
+        return self._video_meta
+
+    def current_position_sec(self) -> float:
+        return max(0.0, self.player.position() / 1000.0)
+
+    def rois(self) -> dict[RoiRole, NormalizedRect]:
+        return self.canvas.rois()
+
+    def set_rois(self, rois: dict[RoiRole, NormalizedRect]) -> None:
+        self.canvas.set_rois(rois, emit_signal=True)
+
+    def seek_to_sec(self, seconds: float, pause: bool = True) -> None:
+        if self._video_meta is None:
+            return
+        ms = max(0, int(round(seconds * 1000)))
+        if self._duration_ms > 0:
+            ms = min(self._duration_ms, ms)
+        if pause:
+            self.player.pause()
+        self.player.setPosition(ms)
+        self._update_time_label(ms, self._duration_ms)
+
+    def seek_relative_ms(self, delta_ms: int) -> None:
+        if self._video_meta is None:
+            return
+        target = max(0, self.player.position() + delta_ms)
+        if self._duration_ms > 0:
+            target = min(self._duration_ms, target)
+        self.player.setPosition(target)
+
+    def step_frames(self, count: int) -> None:
+        if self._video_meta is None:
+            return
+        self.player.pause()
+        fps = self._video_meta.fps if self._video_meta.fps > 0 else 25.0
+        step_ms = max(1, int(round(1000.0 / fps)))
+        self.seek_relative_ms(count * step_ms)
+
+    def toggle_play(self) -> None:
+        if self._video_meta is None:
+            return
+        if self.player.playbackState() == QtMultimedia.QMediaPlayer.PlaybackState.PlayingState:
+            self.player.pause()
+        else:
+            self.player.play()
+
+    def grab_current_frame_bgr(self) -> np.ndarray | None:
+        """Capture current video frame via QVideoSink, falling back to FFmpeg if needed."""
+        sink = self.canvas.video_item.videoSink()
+        if sink is not None:
+            vframe = sink.videoFrame()
+            if vframe.isValid():
+                qimg = vframe.toImage()
+                bgr = _qimage_to_bgr(qimg)
+                if bgr is not None:
+                    return bgr
+
+        if self._video_meta is not None and self._ffmpeg_path is not None:
+            return extract_single_frame(
+                video_path=self._video_meta.path,
+                timestamp_sec=self.current_position_sec(),
+                ffmpeg_path=self._ffmpeg_path,
+                frame_size=(self._video_meta.width, self._video_meta.height),
+            )
+        return None
+
+    def _activate_draw_role(self, role: RoiRole) -> None:
+        self.btn_draw_main.setChecked(role == RoiRole.MAIN)
+        self.btn_draw_top.setChecked(role == RoiRole.TOP_NOTE)
+        self.canvas.set_draw_armed(True, role=role)
+        self._refresh_spinboxes()
+
+    def _on_draw_finished(self) -> None:
+        role = self.canvas.active_role()
+        self.btn_draw_main.setChecked(role == RoiRole.MAIN)
+        self.btn_draw_top.setChecked(role == RoiRole.TOP_NOTE)
+
+    def _on_selected_role_changed(self, role: RoiRole) -> None:
+        self.btn_draw_main.setChecked(role == RoiRole.MAIN)
+        self.btn_draw_top.setChecked(role == RoiRole.TOP_NOTE)
+        self._refresh_spinboxes()
+
+    def _on_canvas_rois_changed(self, rois: dict[RoiRole, NormalizedRect]) -> None:
+        self.btn_clear_top.setEnabled(RoiRole.TOP_NOTE in rois)
+        self._refresh_spinboxes()
+        self.roisChanged.emit(rois)
+
+    def _refresh_spinboxes(self) -> None:
+        role = self.canvas.active_role()
+        item = self.canvas.roi_item(role)
+        w_dim = self._video_meta.width if self._video_meta else 1280
+        h_dim = self._video_meta.height if self._video_meta else 720
+
+        self._syncing_spinboxes = True
+        try:
+            for sp in (self.spin_x, self.spin_y, self.spin_w, self.spin_h):
+                sp.setEnabled(item is not None)
+            if item is not None:
+                px, py, pw, ph = item.normalized_rect().to_pixel_rect(w_dim, h_dim)
+                self.spin_x.setMaximum(max(0, w_dim - 8))
+                self.spin_y.setMaximum(max(0, h_dim - 8))
+                self.spin_w.setMaximum(w_dim)
+                self.spin_h.setMaximum(h_dim)
+                self.spin_x.setValue(px)
+                self.spin_y.setValue(py)
+                self.spin_w.setValue(pw)
+                self.spin_h.setValue(ph)
+        finally:
+            self._syncing_spinboxes = False
+
+    def _on_spinbox_changed(self) -> None:
+        if self._syncing_spinboxes:
+            return
+        role = self.canvas.active_role()
+        item = self.canvas.roi_item(role)
+        if item is None:
+            return
+        w_dim = self._video_meta.width if self._video_meta else 1280
+        h_dim = self._video_meta.height if self._video_meta else 720
+        norm = NormalizedRect.from_pixel_rect(
+            self.spin_x.value(),
+            self.spin_y.value(),
+            max(8, self.spin_w.value()),
+            max(8, self.spin_h.value()),
+            w_dim,
+            h_dim,
+        )
+        item.set_normalized_rect(norm, emit_signal=True)
+
+    def _on_native_size_changed(self, size: QtCore.QSizeF) -> None:
+        if size.width() > 0 and size.height() > 0:
+            self.canvas.set_video_dimensions(int(round(size.width())), int(round(size.height())))
+            if self._video_meta is not None:
+                self._video_meta.width = int(round(size.width()))
+                self._video_meta.height = int(round(size.height()))
+            self._refresh_spinboxes()
+
+    def _on_slider_pressed(self) -> None:
+        self._slider_dragging = True
+
+    def _on_slider_released(self) -> None:
+        self._slider_dragging = False
+        self.player.setPosition(self.seek_slider.value())
+
+    def _on_slider_moved(self, value: int) -> None:
+        self._update_time_label(value, self._duration_ms)
+
+    def _on_position_changed(self, pos_ms: int) -> None:
+        if not self._slider_dragging:
+            self.seek_slider.setValue(pos_ms)
+            self._update_time_label(pos_ms, self._duration_ms)
+
+    def _on_duration_changed(self, dur_ms: int) -> None:
+        if dur_ms > 0:
+            self._duration_ms = dur_ms
+            self.seek_slider.setRange(0, dur_ms)
+            self._update_time_label(self.player.position(), dur_ms)
+
+    def _on_playback_state_changed(self, state: QtMultimedia.QMediaPlayer.PlaybackState) -> None:
+        playing = state == QtMultimedia.QMediaPlayer.PlaybackState.PlayingState
+        self.btn_play.setText("暂停" if playing else "播放")
+
+    def _update_time_label(self, pos_ms: int, dur_ms: int) -> None:
+        self.lbl_time.setText(f"{_format_tc_dot(pos_ms / 1000.0)} / {_format_tc_dot(dur_ms / 1000.0)}")

@@ -1,0 +1,899 @@
+"""Main application window coordinating player, ROI overlays, OCR workers, proofreading, and batch queue."""
+
+from __future__ import annotations
+
+import copy
+import sys
+import threading
+from pathlib import Path
+
+from PySide6 import QtCore, QtGui, QtWidgets
+
+from ..config import AppConfig, load_config, save_config
+from ..constants import (
+    APP_NAME,
+    APP_VERSION,
+    DEFAULT_OCR_MODEL_VARIANT,
+    MODEL_VARIANT_SHORT_LABELS,
+    VIDEO_EXTENSIONS,
+)
+from ..core.coreml_static import is_metal_gpu_available
+from ..core.ffmpeg import find_ffmpeg, probe_video
+from ..core.ocr_engine import OcrEngine
+from ..core.srt import write_srt
+from ..models import (
+    BatchItemStatus,
+    NormalizedRect,
+    OcrSettings,
+    RoiRole,
+    SubtitleEntry,
+    VideoMeta,
+    resolve_cpu_threads,
+)
+from .batch_panel import BatchQueuePanel
+from .settings_dialog import SettingsDialog
+from .subtitle_table import SubtitleTableWidget
+from .theme import apply_theme
+from .video_player import VideoPlayerWidget
+from .worker import BatchOcrWorker, FrameTestWorker, SingleOcrWorker
+
+
+class DurationTimeEdit(QtWidgets.QTimeEdit):
+    """HH:MM:SS duration editor supporting rollover stepping across time sections."""
+
+    MAX_SECONDS = 86399  # 23:59:59
+
+    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(QtCore.QTime(0, 0, 0), parent)
+        self._max_seconds = self.MAX_SECONDS
+        self.setDisplayFormat("HH:mm:ss")
+        self.setTimeRange(QtCore.QTime(0, 0, 0), QtCore.QTime(23, 59, 59))
+        self.setFixedWidth(118)
+        self.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont))
+
+    def seconds(self) -> int:
+        return QtCore.QTime(0, 0, 0).secsTo(self.time())
+
+    def max_seconds(self) -> int:
+        return self._max_seconds
+
+    def set_max_seconds(self, max_sec: float) -> None:
+        clamped = max(0, min(self.MAX_SECONDS, int(max_sec)))
+        self._max_seconds = clamped
+        self.setMaximumTime(QtCore.QTime(0, 0, 0).addSecs(clamped))
+
+    def set_seconds(self, sec: float) -> None:
+        clamped = max(0, min(self._max_seconds, int(round(sec))))
+        self.setTime(QtCore.QTime(0, 0, 0).addSecs(clamped))
+
+    def stepEnabled(self) -> QtWidgets.QAbstractSpinBox.StepEnabledFlag:
+        if self.isReadOnly() or self._max_seconds <= 0:
+            return QtWidgets.QAbstractSpinBox.StepEnabledFlag.StepNone
+        flags = QtWidgets.QAbstractSpinBox.StepEnabledFlag.StepNone
+        cur = self.seconds()
+        if cur < self._max_seconds:
+            flags |= QtWidgets.QAbstractSpinBox.StepEnabledFlag.StepUpEnabled
+        if cur > 0:
+            flags |= QtWidgets.QAbstractSpinBox.StepEnabledFlag.StepDownEnabled
+        return flags
+
+    def stepBy(self, steps: int) -> None:
+        section = self.currentSection()
+        unit = 1
+        if section == QtWidgets.QDateTimeEdit.Section.HourSection:
+            unit = 3600
+        elif section == QtWidgets.QDateTimeEdit.Section.MinuteSection:
+            unit = 60
+        target = max(0, min(self._max_seconds, self.seconds() + steps * unit))
+        self.setTime(QtCore.QTime(0, 0, 0).addSecs(target))
+        if section != QtWidgets.QDateTimeEdit.Section.NoSection:
+            self.setCurrentSection(section)
+
+
+class MainWindow(QtWidgets.QMainWindow):
+    """SubtitleOCR desktop main window."""
+
+    def __init__(self, check_ffmpeg_on_start: bool = True) -> None:
+        super().__init__()
+        self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
+        self.resize(1340, 840)
+        self.setAcceptDrops(True)
+
+        self.config: AppConfig = load_config()
+        self._ocr_engine: OcrEngine | None = None
+        self._engine_lock = threading.Lock()
+        self._single_worker: SingleOcrWorker | None = None
+        self._batch_worker: BatchOcrWorker | None = None
+        self._test_worker: FrameTestWorker | None = None
+        self._current_meta: VideoMeta | None = None
+        self._syncing_quick_ocr = False
+
+        self._build_ui()
+        self._connect_signals()
+        self._restore_initial_state()
+
+        if check_ffmpeg_on_start:
+            QtCore.QTimer.singleShot(150, self._check_ffmpeg_startup)
+
+    def _build_ui(self) -> None:
+        # Top toolbar
+        tb = QtWidgets.QToolBar("主工具栏")
+        tb.setMovable(False)
+        self.addToolBar(tb)
+        self.toolbar = tb
+
+        self.act_open = QtGui.QAction("打开视频", self)
+        self.act_batch_add = QtGui.QAction("批量添加", self)
+        self.act_export = QtGui.QAction("导出 SRT", self)
+        self.act_export.setEnabled(False)
+        self.act_settings = QtGui.QAction("设置", self)
+
+        tb.addAction(self.act_open)
+        tb.addAction(self.act_batch_add)
+        tb.addSeparator()
+        tb.addAction(self.act_export)
+        tb.addSeparator()
+
+        quick_ocr_widget = QtWidgets.QWidget(tb)
+        quick_ocr_widget.setObjectName("toolbarQuickOcr")
+        quick_layout = QtWidgets.QHBoxLayout(quick_ocr_widget)
+        quick_layout.setContentsMargins(4, 0, 4, 0)
+        quick_layout.setSpacing(6)
+        quick_layout.addWidget(QtWidgets.QLabel("OCR 模型:"))
+
+        self.combo_quick_model = QtWidgets.QComboBox()
+        self.combo_quick_model.addItem("PP-OCRv6 medium（高精度）", "medium")
+        self.combo_quick_model.addItem("PP-OCRv6 small（更快）", "small")
+        self.combo_quick_model.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToContents
+        )
+        self.combo_quick_model.setMinimumWidth(185)
+        quick_layout.addWidget(self.combo_quick_model)
+
+        quick_layout.addSpacing(10)
+        quick_layout.addWidget(QtWidgets.QLabel("置信度≥(低于丢弃):"))
+        self.spin_quick_conf = QtWidgets.QDoubleSpinBox()
+        self.spin_quick_conf.setRange(0.00, 1.00)
+        self.spin_quick_conf.setSingleStep(0.05)
+        self.spin_quick_conf.setDecimals(2)
+        self.spin_quick_conf.setFixedWidth(74)
+        self.spin_quick_conf.setToolTip("识别置信度低于该阈值的结果将被直接丢弃")
+        quick_layout.addWidget(self.spin_quick_conf)
+        self.act_quick_ocr = tb.addWidget(quick_ocr_widget)
+
+        spacer = QtWidgets.QWidget()
+        spacer.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Preferred)
+        tb.addWidget(spacer)
+        tb.addAction(self.act_settings)
+
+        # Central 2-pane splitter
+        central = QtWidgets.QWidget()
+        self.setCentralWidget(central)
+        outer = QtWidgets.QVBoxLayout(central)
+        outer.setContentsMargins(10, 8, 10, 8)
+        outer.setSpacing(8)
+
+        splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
+        outer.addWidget(splitter, stretch=1)
+
+        # Left pane: video preview + OCR execution bar
+        left_pane = QtWidgets.QWidget()
+        left_layout = QtWidgets.QVBoxLayout(left_pane)
+        left_layout.setContentsMargins(0, 0, 4, 0)
+        left_layout.setSpacing(8)
+
+        self.player_widget = VideoPlayerWidget(left_pane)
+        left_layout.addWidget(self.player_widget, stretch=1)
+
+        # OCR action card
+        action_card = QtWidgets.QFrame()
+        action_card.setObjectName("panelCard")
+        self.action_card = action_card
+        action_layout = QtWidgets.QVBoxLayout(action_card)
+        action_layout.setContentsMargins(12, 10, 12, 10)
+        action_layout.setSpacing(8)
+
+        ctrl_row = QtWidgets.QHBoxLayout()
+        ctrl_row.setContentsMargins(0, 0, 0, 0)
+        ctrl_row.setSpacing(8)
+        ctrl_row.addWidget(QtWidgets.QLabel("识别时段:"))
+        self.spin_range_start = DurationTimeEdit()
+        self.spin_range_start.setToolTip("识别开始时间（HH:MM:SS）")
+
+        self.spin_range_end = DurationTimeEdit()
+        self.spin_range_end.setToolTip(
+            "识别结束时间（HH:MM:SS；默认至视频末尾，设为 00:00:00 也表示识别至结尾）"
+        )
+
+        ctrl_row.addWidget(self.spin_range_start)
+        ctrl_row.addWidget(QtWidgets.QLabel("—"))
+        ctrl_row.addWidget(self.spin_range_end)
+        ctrl_row.addStretch(1)
+
+        self.btn_cancel_ocr = QtWidgets.QPushButton("取消")
+        self.btn_cancel_ocr.setObjectName("dangerBtn")
+        self.btn_cancel_ocr.setMinimumWidth(72)
+        self.btn_cancel_ocr.setEnabled(False)
+        self.btn_start_ocr = QtWidgets.QPushButton("开始识别")
+        self.btn_start_ocr.setObjectName("primaryBtn")
+        self.btn_start_ocr.setMinimumWidth(92)
+        self.btn_start_ocr.setEnabled(False)
+
+        ctrl_row.addWidget(self.btn_cancel_ocr)
+        ctrl_row.addWidget(self.btn_start_ocr)
+        action_layout.addLayout(ctrl_row)
+
+        divider = QtWidgets.QFrame(action_card)
+        divider.setObjectName("cardDivider")
+        divider.setFrameShape(QtWidgets.QFrame.Shape.HLine)
+        divider.setFixedHeight(1)
+        action_layout.addWidget(divider)
+
+        prog_block = QtWidgets.QVBoxLayout()
+        prog_block.setContentsMargins(0, 0, 0, 0)
+        prog_block.setSpacing(5)
+
+        prog_header = QtWidgets.QHBoxLayout()
+        prog_header.setContentsMargins(0, 0, 0, 0)
+        prog_header.setSpacing(8)
+
+        self.lbl_stage = QtWidgets.QLabel("就绪")
+        self.lbl_stage.setObjectName("stageLabel")
+        self.lbl_stage.setAlignment(
+            QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter
+        )
+        self.lbl_stage.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Ignored,
+            QtWidgets.QSizePolicy.Policy.Preferred,
+        )
+
+        self.lbl_progress_pct = QtWidgets.QLabel("0%")
+        self.lbl_progress_pct.setObjectName("progressPctLabel")
+        self.lbl_progress_pct.setAlignment(
+            QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter
+        )
+
+        prog_header.addWidget(self.lbl_stage, stretch=1)
+        prog_header.addWidget(self.lbl_progress_pct)
+        prog_block.addLayout(prog_header)
+
+        self.progress_bar = QtWidgets.QProgressBar()
+        self.progress_bar.setObjectName("ocrProgressBar")
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedHeight(8)
+        self.progress_bar.valueChanged.connect(lambda v: self.lbl_progress_pct.setText(f"{v}%"))
+        prog_block.addWidget(self.progress_bar)
+
+        action_layout.addLayout(prog_block)
+
+        left_layout.addWidget(action_card)
+        splitter.addWidget(left_pane)
+
+        # Right pane: Results table & Batch queue tabs
+        self.right_tabs = QtWidgets.QTabWidget()
+        self.subtitle_table = SubtitleTableWidget()
+        self.batch_panel = BatchQueuePanel()
+        self.right_tabs.addTab(self.subtitle_table, "识别结果 (0)")
+        self.right_tabs.addTab(self.batch_panel, "批量队列 (0)")
+        splitter.addWidget(self.right_tabs)
+
+        splitter.setStretchFactor(0, 62)
+        splitter.setStretchFactor(1, 38)
+        splitter.setSizes([820, 500])
+
+        # Status bar
+        self.lbl_backend_badge = QtWidgets.QLabel()
+        self.lbl_ffmpeg_badge = QtWidgets.QLabel("FFmpeg：检测中...")
+        self.statusBar().addPermanentWidget(self.lbl_ffmpeg_badge)
+        self.statusBar().addPermanentWidget(self.lbl_backend_badge)
+        self.statusBar().showMessage("拖入视频或点击「打开视频」开始")
+
+        # Space shortcut for Play/Pause when not typing into input widgets
+        space_sc = QtGui.QShortcut(QtGui.QKeySequence(QtCore.Qt.Key.Key_Space), self)
+        space_sc.activated.connect(self._on_space_shortcut)
+
+    def _connect_signals(self) -> None:
+        self.act_open.triggered.connect(self._on_open_video_dialog)
+        self.act_batch_add.triggered.connect(self._on_batch_add_dialog)
+        self.act_export.triggered.connect(self.export_current_srt)
+        self.act_settings.triggered.connect(self.open_settings_dialog)
+
+        self.player_widget.roisChanged.connect(self._on_rois_changed)
+        self.player_widget.testCurrentFrameRequested.connect(self.test_current_frame)
+        self.combo_quick_model.currentIndexChanged.connect(self._on_quick_model_changed)
+        self.spin_quick_conf.valueChanged.connect(self._on_quick_conf_changed)
+        self.btn_start_ocr.clicked.connect(self.start_single_ocr)
+        self.btn_cancel_ocr.clicked.connect(self.cancel_active_ocr)
+
+        self.subtitle_table.seekRequested.connect(lambda sec: self.player_widget.seek_to_sec(sec, pause=True))
+        self.subtitle_table.exportRequested.connect(self.export_current_srt)
+        self.subtitle_table.entriesChanged.connect(self._on_entries_count_changed)
+
+        self.batch_panel.startBatchRequested.connect(self.start_batch_ocr)
+        self.batch_panel.cancelBatchRequested.connect(self.cancel_active_ocr)
+        self.batch_panel.openItemRequested.connect(self._on_open_batch_item)
+        self.batch_panel.assignCurrentRoiRequested.connect(self._on_assign_roi_to_batch_item)
+        self.batch_panel.queueCountChanged.connect(
+            lambda n: self.right_tabs.setTabText(1, f"批量队列 ({n})")
+        )
+
+    def _current_model_label(self) -> str:
+        variant = self.config.ocr_settings.model_variant
+        return MODEL_VARIANT_SHORT_LABELS.get(variant, MODEL_VARIANT_SHORT_LABELS[DEFAULT_OCR_MODEL_VARIANT])
+
+    def _sync_quick_ocr_controls(self) -> None:
+        self._syncing_quick_ocr = True
+        try:
+            idx = self.combo_quick_model.findData(self.config.ocr_settings.model_variant)
+            if idx >= 0:
+                self.combo_quick_model.setCurrentIndex(idx)
+            self.spin_quick_conf.setValue(self.config.ocr_settings.min_confidence)
+        finally:
+            self._syncing_quick_ocr = False
+
+    def _is_loaded_engine_current(self) -> bool:
+        eng = self._ocr_engine
+        s = self.config.ocr_settings
+        return (
+            eng is not None
+            and eng.requested_gpu == bool(s.use_gpu)
+            and eng.model_variant == s.model_variant
+            and eng.requested_cpu_threads == int(s.cpu_threads)
+        )
+
+    def _expected_backend_text(self) -> str:
+        s = self.config.ocr_settings
+        threads = resolve_cpu_threads(s.cpu_threads)
+        if s.use_gpu and sys.platform == "darwin":
+            if is_metal_gpu_available():
+                return "CoreML MLProgram (Apple GPU，待加载)"
+            return f"CPU ({threads}线程，GPU不可用)"
+        if s.use_gpu and sys.platform == "win32":
+            return "DirectML (GPU，待加载)"
+        return f"CPU ({threads}线程，待加载)"
+
+    def _current_backend_status_text(self) -> str:
+        if self._is_loaded_engine_current():
+            assert self._ocr_engine is not None
+            return self._ocr_engine.active_backend
+        return self._expected_backend_text()
+
+    def _refresh_backend_badge(self, initializing: bool = False) -> None:
+        if initializing:
+            self.lbl_backend_badge.setText(f"模型：{self._current_model_label()} | 后端：初始化中...")
+            self.lbl_backend_badge.setToolTip("正在加载并预热 OCR 引擎，请稍候...")
+            return
+
+        backend_text = self._current_backend_status_text()
+        self.lbl_backend_badge.setText(f"模型：{self._current_model_label()} | 后端：{backend_text}")
+        eng = self._ocr_engine
+        if self._is_loaded_engine_current() and eng is not None and eng.fallback_reason:
+            self.lbl_backend_badge.setToolTip(f"GPU 回退原因：{eng.fallback_reason}")
+        elif "Apple GPU" in backend_text:
+            self.lbl_backend_badge.setToolTip("CoreML MLProgram 静态分桶批量推理（Apple GPU）")
+        else:
+            self.lbl_backend_badge.setToolTip(backend_text)
+
+    def _on_engine_ready(self, model_label: str, active_backend: str) -> None:
+        self.lbl_backend_badge.setText(f"模型：{model_label} | 后端：{active_backend}")
+        eng = self._ocr_engine
+        if eng is not None and eng.fallback_reason:
+            self.lbl_backend_badge.setToolTip(f"GPU 回退原因：{eng.fallback_reason}")
+        elif "Apple GPU" in active_backend:
+            self.lbl_backend_badge.setToolTip("CoreML MLProgram 静态分桶批量推理（Apple GPU）")
+        else:
+            self.lbl_backend_badge.setToolTip(active_backend)
+
+    def _restore_initial_state(self) -> None:
+        self.player_widget.set_rois(self.config.last_rois)
+        self._sync_quick_ocr_controls()
+        self._refresh_ffmpeg_badge()
+        self._refresh_backend_badge()
+
+    def _get_or_init_engine(
+        self, use_gpu: bool, model_variant: str, cpu_threads: int = 0
+    ) -> OcrEngine:
+        with self._engine_lock:
+            if (
+                self._ocr_engine is not None
+                and self._ocr_engine.requested_gpu == use_gpu
+                and self._ocr_engine.model_variant == model_variant
+                and self._ocr_engine.requested_cpu_threads == cpu_threads
+            ):
+                return self._ocr_engine
+            self._ocr_engine = OcrEngine(
+                use_gpu=use_gpu,
+                model_variant=model_variant,
+                cpu_threads=cpu_threads,
+            )
+            return self._ocr_engine
+
+    def _on_quick_model_changed(self) -> None:
+        if self._syncing_quick_ocr:
+            return
+        variant = str(self.combo_quick_model.currentData() or DEFAULT_OCR_MODEL_VARIANT)
+        if variant == self.config.ocr_settings.model_variant:
+            return
+        self.config.ocr_settings.model_variant = variant
+        if not self._is_busy():
+            with self._engine_lock:
+                self._ocr_engine = None
+        else:
+            self._ocr_engine = None
+        self._refresh_backend_badge()
+        try:
+            save_config(self.config)
+        except OSError:
+            pass
+
+    def _on_quick_conf_changed(self, value: float) -> None:
+        if self._syncing_quick_ocr:
+            return
+        self.config.ocr_settings.min_confidence = round(float(value), 2)
+        try:
+            save_config(self.config)
+        except OSError:
+            pass
+
+    def _refresh_ffmpeg_badge(self) -> Path | None:
+        ff = find_ffmpeg(self.config.custom_ffmpeg_path)
+        self.player_widget.set_ffmpeg_path(ff)
+        if ff is not None:
+            self.lbl_ffmpeg_badge.setText(f"FFmpeg：{ff.name}")
+            self.lbl_ffmpeg_badge.setToolTip(str(ff))
+        else:
+            self.lbl_ffmpeg_badge.setText("FFmpeg：未找到")
+            self.lbl_ffmpeg_badge.setToolTip("请在设置中指定 FFmpeg 路径或安装 FFmpeg")
+        return ff
+
+    def _check_ffmpeg_startup(self) -> None:
+        if self._refresh_ffmpeg_badge() is None:
+            self._show_missing_ffmpeg_dialog()
+
+    def _show_missing_ffmpeg_dialog(self) -> None:
+        msg = QtWidgets.QMessageBox(self)
+        msg.setIcon(QtWidgets.QMessageBox.Icon.Warning)
+        msg.setWindowTitle("未检测到 FFmpeg")
+        if sys.platform == "darwin":
+            guide = (
+                "SubtitleOCR 需要依赖外部 FFmpeg 工具解码视频画面。\n\n"
+                "未在应用同目录、系统 PATH 或 Homebrew 路径中检测到 ffmpeg，请选择以下任一方式安装：\n"
+                "1. 在终端运行：brew install ffmpeg\n"
+                "2. 将 ffmpeg 可执行文件放到 SubtitleOCR.app 所在同一目录下\n"
+                "3. 点击「打开设置」手动选择本机的 ffmpeg 路径"
+            )
+        else:
+            guide = (
+                "SubtitleOCR 需要依赖外部 FFmpeg 工具解码视频画面。\n\n"
+                "未在应用同目录或系统 PATH 中检测到 ffmpeg.exe，请将 ffmpeg.exe 放到程序同目录、"
+                "加入系统 PATH，或点击「打开设置」手动指定路径。"
+            )
+        msg.setText(guide)
+        btn_settings = msg.addButton("打开设置", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+        msg.addButton("稍后处理", QtWidgets.QMessageBox.ButtonRole.RejectRole)
+        msg.exec()
+        if msg.clickedButton() == btn_settings:
+            self.open_settings_dialog()
+
+    def _require_ffmpeg(self) -> Path | None:
+        ff = self._refresh_ffmpeg_badge()
+        if ff is None:
+            self._show_missing_ffmpeg_dialog()
+            ff = self._refresh_ffmpeg_badge()
+        return ff
+
+    def _on_space_shortcut(self) -> None:
+        focus = QtWidgets.QApplication.focusWidget()
+        if isinstance(focus, (QtWidgets.QLineEdit, QtWidgets.QTextEdit, QtWidgets.QPlainTextEdit, QtWidgets.QAbstractSpinBox)):
+            return
+        if self.subtitle_table.table.state() == QtWidgets.QAbstractItemView.State.EditingState:
+            return
+        self.player_widget.toggle_play()
+
+    def _on_open_video_dialog(self) -> None:
+        exts = " ".join(f"*{ext}" for ext in VIDEO_EXTENSIONS)
+        file_path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "打开视频文件", "", f"视频文件 ({exts});;所有文件 (*)"
+        )
+        if file_path:
+            self.load_video_file(Path(file_path))
+
+    def _on_batch_add_dialog(self) -> None:
+        exts = " ".join(f"*{ext}" for ext in VIDEO_EXTENSIONS)
+        files, _ = QtWidgets.QFileDialog.getOpenFileNames(
+            self, "批量添加视频", "", f"视频文件 ({exts});;所有文件 (*)"
+        )
+        if files:
+            added = self.batch_panel.add_videos([Path(f) for f in files])
+            if added > 0:
+                self.right_tabs.setCurrentIndex(1)
+
+    def load_video_file(
+        self,
+        video_path: Path,
+        override_rois: dict[RoiRole, NormalizedRect] | None = None,
+        entries: list[SubtitleEntry] | None = None,
+    ) -> bool:
+        ff = self._require_ffmpeg()
+        if ff is None:
+            return False
+
+        try:
+            meta = probe_video(video_path, ff)
+        except Exception as exc:
+            QtWidgets.QMessageBox.critical(self, "打开视频失败", str(exc))
+            return False
+
+        self._current_meta = meta
+        rois = override_rois if override_rois is not None else self.config.last_rois
+        self.player_widget.load_video(meta, rois=rois)
+        if meta.duration_sec > 0:
+            dur_sec = min(
+                DurationTimeEdit.MAX_SECONDS,
+                max(0, int(round(meta.duration_sec * 1000.0)) // 1000),
+            )
+            self.spin_range_start.set_max_seconds(dur_sec)
+            self.spin_range_end.set_max_seconds(dur_sec)
+            self.spin_range_start.set_seconds(0)
+            self.spin_range_end.set_seconds(dur_sec)
+        else:
+            self.spin_range_start.set_max_seconds(DurationTimeEdit.MAX_SECONDS)
+            self.spin_range_end.set_max_seconds(DurationTimeEdit.MAX_SECONDS)
+            self.spin_range_start.set_seconds(0)
+            self.spin_range_end.set_seconds(0)
+
+        self.subtitle_table.set_entries(entries or [])
+        self.btn_start_ocr.setEnabled(not self._is_busy())
+        self.progress_bar.setValue(0)
+        self.lbl_stage.setText("就绪")
+        self.statusBar().showMessage(
+            f"已加载：{video_path.name} ({meta.width}x{meta.height}, {meta.fps:.2f} fps, {meta.duration_sec:.1f}s)"
+        )
+        return True
+
+    def _is_busy(self) -> bool:
+        return (
+            (self._single_worker is not None and self._single_worker.isRunning())
+            or (self._batch_worker is not None and self._batch_worker.isRunning())
+        )
+
+    def _set_busy_ui(self, busy: bool) -> None:
+        self.btn_start_ocr.setEnabled(not busy and self._current_meta is not None)
+        self.btn_cancel_ocr.setEnabled(busy)
+        self.combo_quick_model.setEnabled(not busy)
+        self.spin_quick_conf.setEnabled(not busy)
+        self.spin_range_start.setEnabled(not busy)
+        self.spin_range_end.setEnabled(not busy)
+        self.act_open.setEnabled(not busy)
+        self.act_settings.setEnabled(not busy)
+        self.batch_panel.set_running(busy)
+
+    def _on_rois_changed(self, rois: dict[RoiRole, NormalizedRect]) -> None:
+        self.config.last_rois = {
+            (r if isinstance(r, RoiRole) else RoiRole(r)): rect for r, rect in rois.items()
+        }
+
+    def _on_entries_count_changed(self, count: int) -> None:
+        self.right_tabs.setTabText(0, f"识别结果 ({count})")
+        self.act_export.setEnabled(count > 0)
+
+    def test_current_frame(self) -> None:
+        if self._current_meta is None:
+            return
+        if self._test_worker is not None and self._test_worker.isRunning():
+            return
+
+        bgr = self.player_widget.grab_current_frame_bgr()
+        if bgr is None:
+            QtWidgets.QMessageBox.warning(self, "试识别失败", "无法获取当前视频帧，请先播放或检查 FFmpeg。")
+            return
+
+        self.player_widget.btn_test_frame.setEnabled(False)
+        self.lbl_stage.setText("正在试识别当前帧...")
+        if not self._is_loaded_engine_current():
+            self._refresh_backend_badge(initializing=True)
+        self._test_worker = FrameTestWorker(
+            frame_bgr=bgr,
+            rois=self.player_widget.rois(),
+            min_confidence=self.config.ocr_settings.min_confidence,
+            use_gpu=self.config.ocr_settings.use_gpu,
+            model_variant=self.config.ocr_settings.model_variant,
+            cpu_threads=self.config.ocr_settings.cpu_threads,
+            engine_provider=self._get_or_init_engine,
+            parent=self,
+        )
+        self._test_worker.engineReady.connect(self._on_engine_ready)
+        self._test_worker.completed.connect(self._on_test_frame_completed)
+        self._test_worker.failed.connect(self._on_test_frame_failed)
+        self._test_worker.start()
+
+    def _on_test_frame_completed(self, results: dict, active_backend: str) -> None:
+        self.player_widget.btn_test_frame.setEnabled(True)
+        self.lbl_stage.setText("试识别完成")
+        self._on_engine_ready(self._current_model_label(), active_backend)
+
+        min_conf = self.config.ocr_settings.min_confidence
+        lines: list[str] = []
+        for role in (RoiRole.MAIN, RoiRole.TOP_NOTE):
+            if role in results:
+                txt, conf = results[role]
+                if txt:
+                    lines.append(f"【{role.label}】(置信度 {conf * 100:.1f}%):\n{txt}")
+                else:
+                    lines.append(f"【{role.label}】: （未检测到文本或低于置信度阈值 {min_conf:.2f}）")
+
+        QtWidgets.QMessageBox.information(self, "当前帧试识别结果", "\n\n".join(lines))
+
+    def _on_test_frame_failed(self, err: str) -> None:
+        self.player_widget.btn_test_frame.setEnabled(True)
+        self.lbl_stage.setText("试识别失败")
+        self._refresh_backend_badge()
+        QtWidgets.QMessageBox.critical(self, "试识别失败", err)
+
+    def _resolve_ocr_range_seconds(self) -> tuple[float, float | None]:
+        start_sec = float(self.spin_range_start.seconds())
+        end_val = self.spin_range_end.seconds()
+        max_end_sec = self.spin_range_end.max_seconds()
+        at_video_end = (
+            self._current_meta is not None
+            and self._current_meta.duration_sec > 0
+            and max_end_sec > 0
+            and end_val >= max_end_sec
+        )
+        end_sec = None if (end_val <= start_sec or at_video_end) else float(end_val)
+        return start_sec, end_sec
+
+    def start_single_ocr(self) -> None:
+        if self._current_meta is None or self._is_busy():
+            return
+        ff = self._require_ffmpeg()
+        if ff is None:
+            return
+
+        rois = self.player_widget.rois()
+        if RoiRole.MAIN not in rois:
+            QtWidgets.QMessageBox.warning(self, "缺少框选区域", "请先在画面上框选主字幕区域。")
+            return
+
+        settings = copy.deepcopy(self.config.ocr_settings)
+        settings.start_sec, settings.end_sec = self._resolve_ocr_range_seconds()
+
+        self.subtitle_table.clear()
+        self.right_tabs.setCurrentIndex(0)
+        self.progress_bar.setValue(0)
+        self.lbl_stage.setText("准备识别...")
+        if not self._is_loaded_engine_current():
+            self._refresh_backend_badge(initializing=True)
+        self._set_busy_ui(True)
+
+        self._single_worker = SingleOcrWorker(
+            video_path=self._current_meta.path,
+            rois=rois,
+            settings=settings,
+            ffmpeg_path=ff,
+            engine_provider=self._get_or_init_engine,
+            parent=self,
+        )
+        self._single_worker.engineReady.connect(self._on_engine_ready)
+        self._single_worker.progressChanged.connect(self._on_single_progress)
+        self._single_worker.entryDetected.connect(self.subtitle_table.append_live_entry)
+        self._single_worker.finishedEntries.connect(self._on_single_finished)
+        self._single_worker.failed.connect(self._on_single_failed)
+        self._single_worker.cancelled.connect(self._on_single_cancelled)
+        self._single_worker.start()
+
+    def _on_single_progress(self, pct: float, msg: str) -> None:
+        self.progress_bar.setValue(int(round(pct * 100)))
+        self.lbl_stage.setText(msg)
+
+    def _on_single_finished(self, entries: list[SubtitleEntry], active_backend: str) -> None:
+        self._set_busy_ui(False)
+        self.progress_bar.setValue(100)
+        self.lbl_stage.setText(f"完成（共 {len(entries)} 条）")
+        self._on_engine_ready(self._current_model_label(), active_backend)
+        self.subtitle_table.set_entries(entries)
+        self.statusBar().showMessage(f"识别完成：共提取 {len(entries)} 条字幕")
+
+    def _on_single_failed(self, err: str) -> None:
+        self._set_busy_ui(False)
+        self.lbl_stage.setText("识别出错")
+        self._refresh_backend_badge()
+        QtWidgets.QMessageBox.critical(self, "OCR 识别失败", err)
+
+    def _on_single_cancelled(self) -> None:
+        self._set_busy_ui(False)
+        self.lbl_stage.setText("已取消")
+        self._refresh_backend_badge()
+        self.statusBar().showMessage("识别已取消")
+
+    def start_batch_ocr(self) -> None:
+        if self._is_busy():
+            return
+        ff = self._require_ffmpeg()
+        if ff is None:
+            return
+
+        items = self.batch_panel.items()
+        if not items:
+            return
+
+        shared_rois = self.player_widget.rois()
+        if RoiRole.MAIN not in shared_rois:
+            QtWidgets.QMessageBox.warning(self, "缺少框选区域", "请先在预览画面中设置主字幕框。")
+            return
+
+        pending = [
+            (idx, it)
+            for idx, it in enumerate(items)
+            if it.status in {BatchItemStatus.PENDING, BatchItemStatus.FAILED, BatchItemStatus.CANCELLED}
+        ]
+        if not pending:
+            pending = list(enumerate(items))
+
+        for idx, _ in pending:
+            self.batch_panel.update_item_state(idx, BatchItemStatus.PENDING, 0.0)
+
+        self._set_busy_ui(True)
+        self.lbl_stage.setText("批量识别中...")
+        self.progress_bar.setValue(0)
+        if not self._is_loaded_engine_current():
+            self._refresh_backend_badge(initializing=True)
+
+        settings = copy.deepcopy(self.config.ocr_settings)
+        self._batch_worker = BatchOcrWorker(
+            items=pending,
+            shared_rois=shared_rois,
+            use_shared_rois=self.batch_panel.use_shared_rois(),
+            settings=settings,
+            ffmpeg_path=ff,
+            engine_provider=self._get_or_init_engine,
+            parent=self,
+        )
+        self._batch_worker.engineReady.connect(self._on_engine_ready)
+        self._batch_worker.itemStarted.connect(
+            lambda idx: self.batch_panel.update_item_state(idx, BatchItemStatus.RUNNING, 0.0)
+        )
+        self._batch_worker.itemProgress.connect(self._on_batch_item_progress)
+        self._batch_worker.itemFinished.connect(self._on_batch_item_finished)
+        self._batch_worker.itemFailed.connect(
+            lambda idx, err: self.batch_panel.update_item_state(idx, BatchItemStatus.FAILED, 0.0, err)
+        )
+        self._batch_worker.itemCancelled.connect(
+            lambda idx: self.batch_panel.update_item_state(idx, BatchItemStatus.CANCELLED, 0.0)
+        )
+        self._batch_worker.batchFinished.connect(self._on_batch_finished)
+        self._batch_worker.start()
+
+    def _on_batch_item_progress(self, idx: int, pct: float, msg: str) -> None:
+        self.batch_panel.update_item_state(idx, BatchItemStatus.RUNNING, pct)
+        self.progress_bar.setValue(int(round(pct * 100)))
+        self.lbl_stage.setText(f"[队列 #{idx + 1}] {msg}")
+
+    def _on_batch_item_finished(self, idx: int, entries: list[SubtitleEntry]) -> None:
+        item = self.batch_panel.item_at(idx)
+        if item is not None:
+            item.entries = entries
+        self.batch_panel.update_item_state(idx, BatchItemStatus.DONE, 1.0)
+
+    def _on_batch_finished(self, active_backend: str) -> None:
+        self._set_busy_ui(False)
+        if active_backend:
+            self._on_engine_ready(self._current_model_label(), active_backend)
+        else:
+            self._refresh_backend_badge()
+        self.lbl_stage.setText("批量队列完成")
+        self.statusBar().showMessage("批量队列处理完成")
+
+    def _on_open_batch_item(self, idx: int) -> None:
+        item = self.batch_panel.item_at(idx)
+        if item is None:
+            return
+        rois = item.custom_rois if (not self.batch_panel.use_shared_rois() and item.custom_rois) else None
+        if self.load_video_file(item.video_path, override_rois=rois, entries=item.entries):
+            if item.entries:
+                self.right_tabs.setCurrentIndex(0)
+
+    def _on_assign_roi_to_batch_item(self, idx: int) -> None:
+        item = self.batch_panel.item_at(idx)
+        if item is None:
+            return
+        item.custom_rois = dict(self.player_widget.rois())
+        self.batch_panel.refresh_row_labels()
+        self.statusBar().showMessage(f"已将当前框选比例保存给：{item.video_path.name}")
+
+    def cancel_active_ocr(self) -> None:
+        if self._single_worker is not None and self._single_worker.isRunning():
+            self._single_worker.cancel()
+        if self._batch_worker is not None and self._batch_worker.isRunning():
+            self._batch_worker.cancel()
+        self.lbl_stage.setText("正在取消...")
+
+    def export_current_srt(self) -> None:
+        entries = self.subtitle_table.entries()
+        if not entries:
+            QtWidgets.QMessageBox.information(self, "暂无字幕", "当前没有可导出的字幕内容。")
+            return
+
+        default_path = (
+            self._current_meta.path.with_suffix(".srt")
+            if self._current_meta is not None
+            else Path("subtitles.srt")
+        )
+        out_file, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "导出标准 UTF-8 SRT 字幕", str(default_path), "SRT 字幕 (*.srt)"
+        )
+        if not out_file:
+            return
+        out_path = Path(out_file)
+        if out_path.suffix.lower() != ".srt":
+            out_path = out_path.with_suffix(".srt")
+        write_srt(entries, out_path)
+        self.statusBar().showMessage(f"已导出 SRT：{out_path}")
+
+    def open_settings_dialog(self) -> None:
+        backend = self._current_backend_status_text()
+        dlg = SettingsDialog(self.config, active_backend=backend, parent=self)
+        if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted:
+            old_gpu = self.config.ocr_settings.use_gpu
+            old_variant = self.config.ocr_settings.model_variant
+            old_threads = self.config.ocr_settings.cpu_threads
+            old_theme = self.config.theme_mode
+            self.config = dlg.result_config()
+            self._sync_quick_ocr_controls()
+            try:
+                save_config(self.config)
+            except OSError:
+                pass
+            self._refresh_ffmpeg_badge()
+
+            if self.config.theme_mode != old_theme:
+                app = QtWidgets.QApplication.instance()
+                if isinstance(app, QtWidgets.QApplication):
+                    apply_theme(app, self.config.theme_mode)
+
+            if (
+                self.config.ocr_settings.use_gpu != old_gpu
+                or self.config.ocr_settings.model_variant != old_variant
+                or self.config.ocr_settings.cpu_threads != old_threads
+            ):
+                if not self._is_busy():
+                    with self._engine_lock:
+                        self._ocr_engine = None
+                else:
+                    self._ocr_engine = None
+            self._refresh_backend_badge()
+
+    def dragEnterEvent(self, event: QtGui.QDragEnterEvent) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event: QtGui.QDropEvent) -> None:
+        if self._is_busy():
+            return
+        files = [
+            Path(url.toLocalFile())
+            for url in event.mimeData().urls()
+            if url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in VIDEO_EXTENSIONS
+        ]
+        if not files:
+            return
+        if len(files) == 1:
+            self.load_video_file(files[0])
+        else:
+            self.batch_panel.add_videos(files)
+            self.right_tabs.setCurrentIndex(1)
+            self.load_video_file(files[0])
+        event.acceptProposedAction()
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        self.cancel_active_ocr()
+        for worker in (self._single_worker, self._batch_worker, self._test_worker):
+            if worker is not None and worker.isRunning():
+                worker.wait(3000)
+        try:
+            save_config(self.config)
+        except OSError:
+            pass
+        super().closeEvent(event)

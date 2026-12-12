@@ -1,0 +1,238 @@
+"""Core data structures for ROI regions, OCR configuration, subtitles, and batch queue."""
+
+from __future__ import annotations
+
+import os
+import uuid
+from dataclasses import asdict, dataclass, field
+from enum import Enum
+from pathlib import Path
+from typing import Any
+
+from .constants import (
+    DEFAULT_MAIN_ROI,
+    DEFAULT_MIN_CONFIDENCE,
+    DEFAULT_OCR_MODEL_VARIANT,
+    DEFAULT_SIMILARITY_THRESHOLD,
+    OCR_MODEL_VARIANTS,
+    ROLE_COLORS,
+    ROLE_LABELS,
+)
+
+
+class RoiRole(str, Enum):
+    """Preset subtitle ROI roles."""
+
+    MAIN = "main"
+    TOP_NOTE = "top_note"
+
+    @property
+    def label(self) -> str:
+        return ROLE_LABELS[self.value]
+
+    @property
+    def color_hex(self) -> str:
+        return ROLE_COLORS[self.value]
+
+
+@dataclass(slots=True)
+class NormalizedRect:
+    """Rectangle in normalized frame coordinates (0.0 .. 1.0)."""
+
+    x: float
+    y: float
+    w: float
+    h: float
+
+    def clamped(self, min_size: float = 0.01) -> "NormalizedRect":
+        w = max(min_size, min(1.0, float(self.w)))
+        h = max(min_size, min(1.0, float(self.h)))
+        x = max(0.0, min(1.0 - w, float(self.x)))
+        y = max(0.0, min(1.0 - h, float(self.y)))
+        return NormalizedRect(x=x, y=y, w=w, h=h)
+
+    def is_valid(self) -> bool:
+        return self.w > 0.0 and self.h > 0.0 and 0.0 <= self.x < 1.0 and 0.0 <= self.y < 1.0
+
+    def to_pixel_rect(self, frame_width: int, frame_height: int, min_px: int = 8) -> tuple[int, int, int, int]:
+        """Convert normalized coordinates to clamped (x, y, w, h) integer pixels."""
+        fw = max(min_px, int(frame_width))
+        fh = max(min_px, int(frame_height))
+        norm = self.clamped(min_size=min_px / float(max(fw, fh)))
+
+        x = int(round(norm.x * fw))
+        y = int(round(norm.y * fh))
+        w = int(round(norm.w * fw))
+        h = int(round(norm.h * fh))
+
+        w = max(min_px, min(fw, w))
+        h = max(min_px, min(fh, h))
+        x = max(0, min(fw - w, x))
+        y = max(0, min(fh - h, y))
+        return x, y, w, h
+
+    @classmethod
+    def from_pixel_rect(
+        cls,
+        x: float,
+        y: float,
+        w: float,
+        h: float,
+        frame_width: int,
+        frame_height: int,
+    ) -> "NormalizedRect":
+        fw = max(1, int(frame_width))
+        fh = max(1, int(frame_height))
+        return cls(x=x / fw, y=y / fh, w=w / fw, h=h / fh).clamped()
+
+    def to_dict(self) -> dict[str, float]:
+        return {
+            "x": round(self.x, 6),
+            "y": round(self.y, 6),
+            "w": round(self.w, 6),
+            "h": round(self.h, 6),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "NormalizedRect":
+        return cls(
+            x=float(data["x"]),
+            y=float(data["y"]),
+            w=float(data["w"]),
+            h=float(data["h"]),
+        ).clamped()
+
+
+@dataclass(slots=True)
+class RoiConfig:
+    """Named ROI configuration."""
+
+    role: RoiRole
+    rect: NormalizedRect
+    enabled: bool = True
+
+
+@dataclass(slots=True)
+class VideoMeta:
+    """Probed video stream metadata (effective display dimensions after rotation)."""
+
+    path: Path
+    width: int
+    height: int
+    fps: float
+    duration_sec: float
+
+
+@dataclass(slots=True)
+class OcrSettings:
+    """Configurable OCR & pipeline settings."""
+
+    sample_fps: float = 5.0
+    enable_boundary_refine: bool = True
+    use_gpu: bool = True
+    model_variant: str = DEFAULT_OCR_MODEL_VARIANT
+    cpu_threads: int = 0
+    min_confidence: float = DEFAULT_MIN_CONFIDENCE
+    similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD
+    min_duration_sec: float = 0.20
+    static_diff_threshold: float = 4.0
+    heartbeat_sec: float = 0.8
+    filter_background_text: bool = True
+    start_sec: float = 0.0
+    end_sec: float | None = None
+
+    def to_persisted_dict(self) -> dict[str, Any]:
+        """Serialize persistent defaults (excluding per-video start/end range)."""
+        data = asdict(self)
+        data.pop("start_sec", None)
+        data.pop("end_sec", None)
+        return data
+
+    @classmethod
+    def from_persisted_dict(cls, data: dict[str, Any] | None) -> "OcrSettings":
+        if not data:
+            return cls()
+        defaults = cls()
+        variant = str(data.get("model_variant", defaults.model_variant)).lower()
+        if variant not in OCR_MODEL_VARIANTS:
+            variant = defaults.model_variant
+        min_conf = max(0.0, min(1.0, float(data.get("min_confidence", defaults.min_confidence))))
+        cpu_threads = max(0, min(32, int(data.get("cpu_threads", defaults.cpu_threads))))
+        return cls(
+            sample_fps=float(data.get("sample_fps", defaults.sample_fps)),
+            enable_boundary_refine=bool(
+                data.get("enable_boundary_refine", defaults.enable_boundary_refine)
+            ),
+            use_gpu=bool(data.get("use_gpu", defaults.use_gpu)),
+            model_variant=variant,
+            cpu_threads=cpu_threads,
+            min_confidence=min_conf,
+            similarity_threshold=float(
+                data.get("similarity_threshold", defaults.similarity_threshold)
+            ),
+            min_duration_sec=float(data.get("min_duration_sec", defaults.min_duration_sec)),
+            static_diff_threshold=float(
+                data.get("static_diff_threshold", defaults.static_diff_threshold)
+            ),
+            heartbeat_sec=float(data.get("heartbeat_sec", defaults.heartbeat_sec)),
+            filter_background_text=bool(
+                data.get("filter_background_text", defaults.filter_background_text)
+            ),
+        )
+
+
+@dataclass(slots=True)
+class SubtitleEntry:
+    """Single recognized subtitle cue."""
+
+    role: RoiRole
+    start_sec: float
+    end_sec: float
+    text: str
+    confidence: float
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
+
+
+class BatchItemStatus(str, Enum):
+    """Execution status of a batch queue item."""
+
+    PENDING = "pending"
+    RUNNING = "running"
+    DONE = "done"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+    @property
+    def label(self) -> str:
+        return {
+            BatchItemStatus.PENDING: "等待中",
+            BatchItemStatus.RUNNING: "识别中",
+            BatchItemStatus.DONE: "已完成",
+            BatchItemStatus.FAILED: "失败",
+            BatchItemStatus.CANCELLED: "已取消",
+        }[self]
+
+
+@dataclass(slots=True)
+class BatchItem:
+    """One video task in the batch queue."""
+
+    video_path: Path
+    output_srt_path: Path
+    status: BatchItemStatus = BatchItemStatus.PENDING
+    progress: float = 0.0
+    error_message: str = ""
+    custom_rois: dict[RoiRole, NormalizedRect] | None = None
+    entries: list[SubtitleEntry] = field(default_factory=list)
+
+
+def resolve_cpu_threads(cpu_threads: int) -> int:
+    """Resolve effective CPU intra-op thread count (0 = auto-cap to half cores, max 4)."""
+    if cpu_threads > 0:
+        return max(1, min(32, int(cpu_threads)))
+    cores = os.cpu_count() or 4
+    return min(4, max(1, cores // 2))
+
+
+def default_main_roi() -> NormalizedRect:
+    return NormalizedRect(*DEFAULT_MAIN_ROI)
