@@ -8,14 +8,18 @@ import sys
 import threading
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from subtitle_ocr.core.ffmpeg import (
+    apply_hdr_lut,
+    build_hdr_to_sdr_lut,
     extract_single_frame,
     extract_window_frames,
     find_ffmpeg,
     probe_video,
     stream_roi_frames,
+    stream_roi_frames_sharded,
 )
 from subtitle_ocr.models import RoiRole
 
@@ -222,3 +226,493 @@ def test_odd_dimension_roi_stream_and_window_alignment(tmp_path: Path) -> None:
     for i in range(len(win_frames) - 1):
         assert (win_frames[i + 1][0] - win_frames[i][0]) == pytest.approx(0.04, abs=1e-6)
     _assert_green_bar_unshifted(win_frames[-1][1])
+
+
+def test_hdr_lut_pq_hlg_monotonic_and_apply() -> None:
+    assert build_hdr_to_sdr_lut("") is None
+    assert build_hdr_to_sdr_lut("bt709") is None
+    assert build_hdr_to_sdr_lut("unknown") is None
+
+    pq_lut = build_hdr_to_sdr_lut("smpte2084")
+    assert pq_lut is not None
+    assert pq_lut.shape == (256,)
+    assert pq_lut.dtype == np.uint8
+    assert int(pq_lut[0]) == 0
+    assert int(pq_lut[255]) == 255
+    assert bool(np.all(np.diff(pq_lut.astype(np.int32)) >= 0))
+    assert int(pq_lut[145]) >= 210
+    assert np.array_equal(build_hdr_to_sdr_lut("SMPTE2084"), pq_lut)
+
+    hlg_lut = build_hdr_to_sdr_lut("arib-std-b67")
+    assert hlg_lut is not None
+    assert hlg_lut.shape == (256,)
+    assert hlg_lut.dtype == np.uint8
+    assert int(hlg_lut[0]) == 0
+    assert int(hlg_lut[255]) == 255
+    assert bool(np.all(np.diff(hlg_lut.astype(np.int32)) >= 0))
+    assert int(hlg_lut[145]) > 145
+    assert int(hlg_lut[191]) >= 220
+
+    img = np.full((8, 16, 3), 145, dtype=np.uint8)
+    assert apply_hdr_lut(img, None) is img
+    mapped = apply_hdr_lut(img, pq_lut)
+    assert mapped.shape == img.shape
+    assert mapped.dtype == np.uint8
+    assert int(mapped[0, 0, 0]) >= 210
+
+    big = np.full((20, 30, 3), 145, dtype=np.uint8)
+    non_contig_mapped = apply_hdr_lut(big[4:12, 5:21], pq_lut)
+    assert non_contig_mapped.shape == (8, 16, 3)
+    assert int(non_contig_mapped[0, 0, 0]) >= 210
+
+    empty = np.zeros((0, 0, 3), dtype=np.uint8)
+    assert apply_hdr_lut(empty, pq_lut).size == 0
+
+
+def test_hdr_metadata_probing_and_lut_decoding(tmp_path: Path) -> None:
+    ff = find_ffmpeg()
+    assert ff is not None, "ffmpeg must be installed locally for ffmpeg tests"
+
+    pq_mp4 = tmp_path / "pq_hdr.mp4"
+    subprocess.run(
+        [
+            str(ff),
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=#919191:s=320x180:r=25:d=1",
+            "-vf",
+            "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p10le",
+            str(pq_mp4),
+        ],
+        check=True,
+    )
+
+    meta = probe_video(pq_mp4, ff)
+    assert meta.is_hdr is True
+    assert meta.color_transfer == "smpte2084"
+    assert meta.color_primaries == "bt2020"
+    assert meta.pix_fmt == "yuv420p10le"
+
+    lut = build_hdr_to_sdr_lut(meta.color_transfer)
+    assert lut is not None
+
+    roi = {RoiRole.MAIN: (20, 20, 120, 60)}
+    raw_frames = list(
+        stream_roi_frames(
+            video_path=pq_mp4,
+            roi_pixel_rects=roi,
+            sample_fps=2.0,
+            ffmpeg_path=ff,
+            hdr_lut=None,
+        )
+    )
+    lut_frames = list(
+        stream_roi_frames(
+            video_path=pq_mp4,
+            roi_pixel_rects=roi,
+            sample_fps=2.0,
+            ffmpeg_path=ff,
+            hdr_lut=lut,
+        )
+    )
+    assert len(raw_frames) == len(lut_frames) >= 2
+    assert float(raw_frames[0][1][RoiRole.MAIN].mean()) < 160.0
+    assert float(lut_frames[0][1][RoiRole.MAIN].mean()) >= 210.0
+
+    one_raw = extract_single_frame(pq_mp4, 0.2, ff, crop_rect=(20, 20, 120, 60))
+    one_lut = extract_single_frame(pq_mp4, 0.2, ff, crop_rect=(20, 20, 120, 60), hdr_lut=lut)
+    assert one_raw is not None and one_lut is not None
+    assert float(one_raw.mean()) < 160.0
+    assert float(one_lut.mean()) >= 210.0
+
+    win_lut = extract_window_frames(
+        video_path=pq_mp4,
+        meta=meta,
+        crop_rect=(20, 20, 120, 60),
+        start_sec=0.1,
+        end_sec=0.5,
+        ffmpeg_path=ff,
+        hdr_lut=lut,
+    )
+    assert len(win_lut) >= 5
+    assert float(win_lut[0][1].mean()) >= 210.0
+
+    sdr_mp4 = tmp_path / "sdr.mp4"
+    subprocess.run(
+        [
+            str(ff),
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=#919191:s=320x180:r=25:d=1",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(sdr_mp4),
+        ],
+        check=True,
+    )
+    sdr_meta = probe_video(sdr_mp4, ff)
+    assert sdr_meta.is_hdr is False
+    assert build_hdr_to_sdr_lut(sdr_meta.color_transfer) is None
+
+
+def test_stream_roi_frames_sharded_ordered_unordered_and_cancel(tmp_path: Path) -> None:
+    ff = find_ffmpeg()
+    assert ff is not None, "ffmpeg must be installed locally for ffmpeg tests"
+
+    sample_mp4 = tmp_path / "sharded_test.mp4"
+    subprocess.run(
+        [
+            str(ff),
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=320x180:r=25:d=6",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(sample_mp4),
+        ],
+        check=True,
+    )
+
+    roi = {RoiRole.MAIN: (20, 80, 200, 60)}
+    baseline = list(
+        stream_roi_frames(
+            video_path=sample_mp4,
+            roi_pixel_rects=roi,
+            sample_fps=5.0,
+            ffmpeg_path=ff,
+            start_sec=0.0,
+            end_sec=6.0,
+        )
+    )
+    assert len(baseline) == 30
+
+    sharded_ordered = list(
+        stream_roi_frames_sharded(
+            video_path=sample_mp4,
+            roi_pixel_rects=roi,
+            sample_fps=5.0,
+            ffmpeg_path=ff,
+            start_sec=0.0,
+            end_sec=6.0,
+            duration_sec=6.0,
+            max_shards=4,
+            ordered=True,
+            min_shard_span_sec=1.5,
+        )
+    )
+    assert len(sharded_ordered) == 30
+    assert [idx for idx, _, _ in sharded_ordered] == list(range(30))
+    for (idx, ts, frame_map), (base_ts, base_map) in zip(sharded_ordered, baseline, strict=True):
+        assert ts == pytest.approx(base_ts, abs=1e-6)
+        assert ts == pytest.approx((idx + 0.5) * 0.2, abs=1e-6)
+        assert frame_map[RoiRole.MAIN].shape == base_map[RoiRole.MAIN].shape == (60, 200, 3)
+
+    sharded_unordered = list(
+        stream_roi_frames_sharded(
+            video_path=sample_mp4,
+            roi_pixel_rects=roi,
+            sample_fps=5.0,
+            ffmpeg_path=ff,
+            start_sec=0.0,
+            end_sec=6.0,
+            duration_sec=6.0,
+            max_shards=4,
+            ordered=False,
+            min_shard_span_sec=1.5,
+        )
+    )
+    assert len(sharded_unordered) == 30
+    unordered_sorted = sorted(sharded_unordered, key=lambda item: item[0])
+    assert [idx for idx, _, _ in unordered_sorted] == list(range(30))
+    for idx, ts, frame_map in unordered_sorted:
+        assert ts == pytest.approx((idx + 0.5) * 0.2, abs=1e-6)
+        assert frame_map[RoiRole.MAIN].shape == (60, 200, 3)
+
+    # Non-zero start/end range alignment
+    sub_sharded = list(
+        stream_roi_frames_sharded(
+            video_path=sample_mp4,
+            roi_pixel_rects=roi,
+            sample_fps=5.0,
+            ffmpeg_path=ff,
+            start_sec=0.4,
+            end_sec=5.6,
+            duration_sec=6.0,
+            max_shards=4,
+            ordered=True,
+            min_shard_span_sec=1.5,
+        )
+    )
+    assert len(sub_sharded) == 26
+    assert [idx for idx, _, _ in sub_sharded] == list(range(26))
+    for idx, ts, _ in sub_sharded:
+        assert ts == pytest.approx(0.4 + (idx + 0.5) * 0.2, abs=1e-6)
+
+    # Single-stream fallback path (max_shards=1)
+    single_fallback = list(
+        stream_roi_frames_sharded(
+            video_path=sample_mp4,
+            roi_pixel_rects=roi,
+            sample_fps=5.0,
+            ffmpeg_path=ff,
+            start_sec=0.0,
+            end_sec=6.0,
+            duration_sec=6.0,
+            max_shards=1,
+            ordered=True,
+            min_shard_span_sec=1.5,
+        )
+    )
+    assert [idx for idx, _, _ in single_fallback] == list(range(30))
+
+    # Cancellation for both ordered=True and ordered=False
+    for ordered_flag in (True, False):
+        cancel = threading.Event()
+        collected: list[int] = []
+        for idx, _ts, _frame_map in stream_roi_frames_sharded(
+            video_path=sample_mp4,
+            roi_pixel_rects=roi,
+            sample_fps=5.0,
+            ffmpeg_path=ff,
+            start_sec=0.0,
+            end_sec=6.0,
+            duration_sec=6.0,
+            cancel_event=cancel,
+            max_shards=4,
+            ordered=ordered_flag,
+            min_shard_span_sec=1.5,
+        ):
+            collected.append(idx)
+            if len(collected) == 5:
+                cancel.set()
+        assert len(collected) == 5
+
+    # Error propagation on missing video path
+    with pytest.raises(RuntimeError):
+        list(
+            stream_roi_frames_sharded(
+                video_path=tmp_path / "does_not_exist.mp4",
+                roi_pixel_rects=roi,
+                sample_fps=5.0,
+                ffmpeg_path=ff,
+                start_sec=0.0,
+                end_sec=6.0,
+                duration_sec=6.0,
+                max_shards=4,
+                ordered=True,
+                min_shard_span_sec=1.5,
+            )
+        )
+
+    # Dual-ROI + duration_sec (end_sec=None) + hdr_lut sharded check
+    lut = build_hdr_to_sdr_lut("smpte2084")
+    dual_roi = {
+        RoiRole.MAIN: (20, 80, 200, 60),
+        RoiRole.TOP_NOTE: (10, 10, 120, 40),
+    }
+    dual_sharded = list(
+        stream_roi_frames_sharded(
+            video_path=sample_mp4,
+            roi_pixel_rects=dual_roi,
+            sample_fps=5.0,
+            ffmpeg_path=ff,
+            duration_sec=6.0,
+            hdr_lut=lut,
+            max_shards=4,
+            ordered=True,
+            min_shard_span_sec=1.5,
+        )
+    )
+    assert len(dual_sharded) == 30
+    assert dual_sharded[0][2][RoiRole.MAIN].shape == (60, 200, 3)
+    assert dual_sharded[0][2][RoiRole.TOP_NOTE].shape == (40, 120, 3)
+
+
+def test_stream_roi_frames_sharded_zero_hol_blocking_and_platform_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+    import subtitle_ocr.core.ffmpeg as ff_mod
+
+    dummy_video = tmp_path / "dummy.mp4"
+    dummy_ff = tmp_path / "ffmpeg"
+    roi = {RoiRole.MAIN: (0, 0, 16, 16)}
+
+    def _fake_stream(
+        video_path: Path,
+        roi_pixel_rects: dict[RoiRole, tuple[int, int, int, int]],
+        sample_fps: float,
+        ffmpeg_path: Path,
+        start_sec: float = 0.0,
+        end_sec: float | None = None,
+        cancel_event: threading.Event | None = None,
+        use_hwaccel: bool = True,
+        hdr_lut: np.ndarray | None = None,
+    ):
+        if start_sec < 0.5:
+            time.sleep(0.15)
+        span = (end_sec or 4.0) - start_sec
+        count = int(round(span * sample_fps))
+        for j in range(count):
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            ts = start_sec + (j + 0.5) / sample_fps
+            arr = np.full((16, 16, 3), int(round(start_sec * 10 + j)), dtype=np.uint8)
+            yield ts, {RoiRole.MAIN: arr}
+
+    monkeypatch.setattr(ff_mod, "stream_roi_frames", _fake_stream)
+    monkeypatch.setattr(sys, "platform", "darwin")
+
+    # ordered=False emits fast shard 1 before slow shard 0 finishes (zero HOL blocking)
+    unordered_items = list(
+        stream_roi_frames_sharded(
+            video_path=dummy_video,
+            roi_pixel_rects=roi,
+            sample_fps=5.0,
+            ffmpeg_path=dummy_ff,
+            start_sec=0.0,
+            end_sec=4.0,
+            duration_sec=4.0,
+            max_shards=2,
+            ordered=False,
+            min_shard_span_sec=1.5,
+        )
+    )
+    unordered_indices = [idx for idx, _, _ in unordered_items]
+    assert len(unordered_indices) == 20
+    assert sorted(unordered_indices) == list(range(20))
+    assert unordered_indices[0] >= 10  # shard 1 arrived before delayed shard 0
+
+    # ordered=True reorders strictly despite shard 0 delay
+    ordered_items = list(
+        stream_roi_frames_sharded(
+            video_path=dummy_video,
+            roi_pixel_rects=roi,
+            sample_fps=5.0,
+            ffmpeg_path=dummy_ff,
+            start_sec=0.0,
+            end_sec=4.0,
+            duration_sec=4.0,
+            max_shards=2,
+            ordered=True,
+            min_shard_span_sec=1.5,
+        )
+    )
+    assert [idx for idx, _, _ in ordered_items] == list(range(20))
+
+    # Non-macOS platform falls back cleanly to single-stream
+    monkeypatch.setattr(sys, "platform", "win32")
+    fallback_items = list(
+        stream_roi_frames_sharded(
+            video_path=dummy_video,
+            roi_pixel_rects=roi,
+            sample_fps=5.0,
+            ffmpeg_path=dummy_ff,
+            start_sec=0.0,
+            end_sec=4.0,
+            duration_sec=4.0,
+            max_shards=4,
+            ordered=False,
+            min_shard_span_sec=1.5,
+        )
+    )
+    assert [idx for idx, _, _ in fallback_items] == list(range(20))
+
+
+def test_shard_queue_maxsize_respects_4k_byte_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import queue as queue_mod
+    import subtitle_ocr.core.ffmpeg as ff_mod
+
+    # 4K MAIN ROI ~3 MB (3072 x 323 x 3 = 2,976,768 bytes)
+    large_roi = {RoiRole.MAIN: (384, 1750, 3072, 323)}
+    frame_bytes = 3072 * 323 * 3
+    budget = 192 * 1024 * 1024
+
+    ordered_max = ff_mod._compute_shard_queue_maxsize(large_roi, n_shards=4, ordered=True)
+    unordered_max = ff_mod._compute_shard_queue_maxsize(large_roi, n_shards=4, ordered=False)
+    assert ordered_max == max(4, min(64, budget // (frame_bytes * 4)))
+    assert ordered_max == 16
+    assert ordered_max * 4 * frame_bytes <= budget
+    assert unordered_max == 64
+
+    # Huge ROI (~12 MB) clamps both modes safely below budget
+    huge_roi = {RoiRole.MAIN: (0, 0, 3840, 1080)}
+    huge_ordered = ff_mod._compute_shard_queue_maxsize(huge_roi, n_shards=4, ordered=True)
+    huge_unordered = ff_mod._compute_shard_queue_maxsize(huge_roi, n_shards=4, ordered=False)
+    assert huge_ordered == 4
+    assert huge_unordered == 16
+
+    # Verify stream_roi_frames_sharded passes the computed maxsize into queue.Queue
+    observed_maxsizes: list[int] = []
+    real_queue = queue_mod.Queue
+
+    def _spy_queue(maxsize: int = 0) -> queue_mod.Queue[object]:
+        observed_maxsizes.append(maxsize)
+        return real_queue(maxsize=maxsize)
+
+    monkeypatch.setattr(ff_mod.queue, "Queue", _spy_queue)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(
+        ff_mod,
+        "stream_roi_frames",
+        lambda **_kwargs: iter([]),
+    )
+
+    list(
+        stream_roi_frames_sharded(
+            video_path=tmp_path / "dummy.mp4",
+            roi_pixel_rects=large_roi,
+            sample_fps=5.0,
+            ffmpeg_path=tmp_path / "ffmpeg",
+            start_sec=0.0,
+            end_sec=240.0,
+            duration_sec=240.0,
+            max_shards=4,
+            ordered=True,
+            min_shard_span_sec=60.0,
+            max_buffer_bytes=budget,
+        )
+    )
+    assert observed_maxsizes == [16, 16, 16, 16]
+
+    observed_maxsizes.clear()
+    list(
+        stream_roi_frames_sharded(
+            video_path=tmp_path / "dummy.mp4",
+            roi_pixel_rects=huge_roi,
+            sample_fps=5.0,
+            ffmpeg_path=tmp_path / "ffmpeg",
+            start_sec=0.0,
+            end_sec=240.0,
+            duration_sec=240.0,
+            max_shards=4,
+            ordered=False,
+            min_shard_span_sec=60.0,
+            max_buffer_bytes=budget,
+        )
+    )
+    assert observed_maxsizes == [16]

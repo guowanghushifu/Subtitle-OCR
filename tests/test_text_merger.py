@@ -8,10 +8,13 @@ from subtitle_ocr.core.srt import entries_to_srt, format_srt_timestamp, write_sr
 from subtitle_ocr.core.text_merger import (
     FrameOcrSample,
     build_coarse_segments,
+    consolidate_final_entries,
+    fold_cjk_variants_for_compare,
     is_cross_script_line_superset,
     is_strict_line_superset,
     matches_boundary_text,
     merge_role_entries,
+    normalize_for_compare,
     pick_consensus_text,
     text_similarity,
 )
@@ -311,4 +314,88 @@ def test_line_superset_protections_and_boundary_matching() -> None:
             neighbor_text="好的",
         )
         is True
+    )
+
+
+def test_cjk_variant_folding_for_compare_only() -> None:
+    # Required Traditional + Japanese Shinjitai variants fold cleanly for comparison
+    src_trad = "減別麼這說國學體氣"
+    src_shinjitai = "駅塩黒変読楽対実"
+    assert fold_cjk_variants_for_compare(src_trad) == "减别么这说国学体气"
+    assert fold_cjk_variants_for_compare(src_shinjitai) == "驿盐黑变读乐对实"
+
+    # Default text_similarity remains strict (backward compatible)
+    assert text_similarity("哪个是减盐的酱油啊", "哪个是減盐的酱油啊") < 0.90
+    assert text_similarity("哪个是减盐的酱油啊", "哪个是減盐的酱油啊", fold_cjk_variants=True) == 1.0
+    assert normalize_for_compare("駅で黒の電車！", fold_cjk_variants=False) == "駅で黒の電車"
+    assert normalize_for_compare("駅で黒の電車！", fold_cjk_variants=True) == "驿で黑の电车"
+
+
+def test_consolidate_final_entries_bridges_gaps_and_preserves_distinct_cues() -> None:
+    entries = [
+        # 1) 160ms post-filter gap with 1-char variant jitter -> merges & keeps higher-conf text
+        SubtitleEntry(RoiRole.MAIN, 1.00, 2.00, "哪个是减盐的酱油啊", 0.97),
+        SubtitleEntry(RoiRole.TOP_NOTE, 1.10, 2.80, "TOP", 0.95),
+        SubtitleEntry(RoiRole.MAIN, 2.16, 2.80, "哪个是減盐的酱油啊", 0.91),
+        # 2) Genuine separated repetition (gap = 0.60 > 0.35) -> must NOT merge
+        SubtitleEntry(RoiRole.MAIN, 3.40, 4.00, "哪个是减盐的酱油啊", 0.96),
+        # 3) Distinct adjacent cue -> must NOT merge
+        SubtitleEntry(RoiRole.MAIN, 4.10, 5.20, "完全不同的下一句台词", 0.98),
+        # 4) Japanese Shinjitai preserved unmutated when higher confidence
+        SubtitleEntry(RoiRole.MAIN, 6.00, 7.00, "これは黒の電車です", 0.96),
+        SubtitleEntry(RoiRole.MAIN, 7.12, 8.00, "これは黑の電車です", 0.89),
+        # 5) Cross-script bilingual superset across 200ms occlusion -> merges
+        SubtitleEntry(RoiRole.MAIN, 9.00, 10.50, "千万别吐\nWhatever you do", 0.94),
+        SubtitleEntry(RoiRole.MAIN, 10.70, 11.40, "Whatever you do", 0.98),
+        # 6) Long sustained same-script progressive dual-speaker cue (2.0s + 2.0s) -> must NOT merge
+        SubtitleEntry(RoiRole.MAIN, 12.00, 14.00, "好了", 0.98),
+        SubtitleEntry(RoiRole.MAIN, 14.00, 16.00, "好了\n我们走吧", 0.97),
+    ]
+
+    out = consolidate_final_entries(entries, similarity_threshold=0.90, max_gap_sec=0.35)
+    main_out = [e for e in out if e.role == RoiRole.MAIN]
+    top_out = [e for e in out if e.role == RoiRole.TOP_NOTE]
+
+    assert len(top_out) == 1
+    assert top_out[0].text == "TOP"
+
+    assert len(main_out) == 7
+    assert (main_out[0].start_sec, main_out[0].end_sec, main_out[0].text) == (
+        1.00,
+        2.80,
+        "哪个是减盐的酱油啊",
+    )
+    assert main_out[1].start_sec == 3.40 and main_out[1].text == "哪个是减盐的酱油啊"
+    assert main_out[2].text == "完全不同的下一句台词"
+    assert (main_out[3].start_sec, main_out[3].end_sec, main_out[3].text) == (
+        6.00,
+        8.00,
+        "これは黒の電車です",
+    )
+    assert (main_out[4].start_sec, main_out[4].end_sec, main_out[4].text) == (
+        9.00,
+        11.40,
+        "千万别吐\nWhatever you do",
+    )
+    assert main_out[5].text == "好了"
+    assert main_out[6].text == "好了\n我们走吧"
+
+    # 7) Longer text wins over truncated variant across brief gap; brief same-script tail occlusion merges
+    longer_entries = [
+        SubtitleEntry(RoiRole.MAIN, 1.00, 2.00, "哪个是减盐的酱油", 0.98),
+        SubtitleEntry(RoiRole.MAIN, 2.15, 2.90, "哪个是减盐的酱油啊", 0.95),
+        SubtitleEntry(RoiRole.MAIN, 4.00, 5.50, "第一行\n第二行", 0.96),
+        SubtitleEntry(RoiRole.MAIN, 5.65, 6.05, "第一行", 0.94),
+    ]
+    longer_out = consolidate_final_entries(longer_entries, similarity_threshold=0.85, max_gap_sec=0.35)
+    assert len(longer_out) == 2
+    assert (longer_out[0].start_sec, longer_out[0].end_sec, longer_out[0].text) == (
+        1.00,
+        2.90,
+        "哪个是减盐的酱油啊",
+    )
+    assert (longer_out[1].start_sec, longer_out[1].end_sec, longer_out[1].text) == (
+        4.00,
+        6.05,
+        "第一行\n第二行",
     )

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import ctypes
 import math
+import queue
 import sys
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -27,13 +29,29 @@ from .box_filter import (
 )
 
 DET_BUCKETS: tuple[tuple[int, int], ...] = ((160, 960), (256, 960), (512, 960))
+DET_BATCH_BY_BUCKET: dict[tuple[int, int], int] = {
+    (160, 960): 16,
+    (256, 960): 16,
+    (512, 960): 8,
+}
 REC_IMG_HEIGHT = 48
 REC_WIDTH_BUCKETS: tuple[int, ...] = (192, 320, 480, 640, 1024)
+REC_BATCH_BY_BUCKET: dict[int, int] = {
+    192: 32,
+    320: 32,
+    480: 32,
+    640: 16,
+    1024: 16,
+}
 COREML_BATCH_SIZE = 8
+COREML_GPU_WORKERS = 2
 SPACE_RECOVER_PROB_THRESH = 0.02
 SPACE_RECOVER_WIDE_GAP_COLS = 6
 SPACE_RECOVER_WIDE_GAP_PROB_THRESH = 0.005
-_CJK_PUNCT_NO_SPACE = frozenset("，。！？；：、（）【】《》「」『』“”‘’—…·～")
+_CJK_PUNCT_NO_SPACE = frozenset(
+    "，。！？；：、（）【】《》「」『』“”‘’—…·～"
+    "ー・〜♪ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ"
+)
 
 
 @dataclass(slots=True)
@@ -70,6 +88,27 @@ class DetStageOutput:
     num_frames: int
     frame_shapes: list[tuple[int, int]] = field(default_factory=list)
     rec_batches_by_bucket: dict[int, list[_RecCropItem]] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class DetPostResult:
+    """Thread-safe CPU detection postprocessing result for a single ROI frame."""
+
+    ori_h: int
+    ori_w: int
+    boxes: list[np.ndarray]
+    visuals: list[BoxVisualStats]
+    prob_map_u8: np.ndarray
+
+
+@dataclass(slots=True)
+class RecProbOutput:
+    """Post-softmax CTC probability output sliced to valid timesteps for one crop."""
+
+    probs: np.ndarray
+    valid_steps: int
+    resized_w: int
+    bucket_w: int
 
 
 def is_metal_gpu_available() -> bool:
@@ -164,6 +203,25 @@ def preprocess_rec_static(
     return tensor_chw[np.newaxis, ...]
 
 
+def _is_cjk_or_kana(ch: str) -> bool:
+    if not ch:
+        return False
+    code = ord(ch)
+    return (
+        0x4E00 <= code <= 0x9FFF
+        or 0x3400 <= code <= 0x4DBF
+        or 0x3040 <= code <= 0x30FF
+        or 0xFF66 <= code <= 0xFF9F
+    )
+
+
+def _is_kana(ch: str) -> bool:
+    if not ch:
+        return False
+    code = ord(ch)
+    return 0x3040 <= code <= 0x30FF or 0xFF66 <= code <= 0xFF9F
+
+
 def decode_ctc_with_spaces(
     logits: np.ndarray,
     valid_steps: list[int],
@@ -175,7 +233,9 @@ def decode_ctc_with_spaces(
     For PP-OCRv6 multilingual recognition, inter-word spaces (especially in CJK
     subtitles) often sit inside multi-column blank spans where the space token
     ranks second behind ``blank``. Checking peak space probability in blank
-    gaps recovers real spaces without distorting non-space character confidence.
+    gaps recovers real spaces without distorting non-space character confidence,
+    while requiring wider gaps for adjacent CJK/Kana glyphs so Japanese words do
+    not split on slight character spacing.
     """
     if logits is None or len(logits) == 0:
         return []
@@ -222,14 +282,35 @@ def decode_ctc_with_spaces(
                 c2 = int(cols[k + 1])
                 gap_cols = c2 - c1
                 if gap_cols > 1:
-                    eff_thresh = (
-                        min(space_prob_thresh, SPACE_RECOVER_WIDE_GAP_PROB_THRESH)
-                        if gap_cols >= SPACE_RECOVER_WIDE_GAP_COLS
-                        else space_prob_thresh
-                    )
-                    max_sp = float(space_probs[i, c1 + 1 : c2].max())
-                    if max_sp >= eff_thresh:
-                        out_parts.append(" ")
+                    next_ch = chars[k + 1]
+                    eff_thresh: float | None
+                    if _is_cjk_or_kana(ch) and _is_cjk_or_kana(next_ch):
+                        if _is_kana(ch) or _is_kana(next_ch):
+                            if gap_cols >= SPACE_RECOVER_WIDE_GAP_COLS:
+                                eff_thresh = min(space_prob_thresh, 0.012)
+                            elif gap_cols == 5:
+                                eff_thresh = max(space_prob_thresh, 0.08)
+                            else:
+                                eff_thresh = None
+                        else:
+                            if gap_cols >= SPACE_RECOVER_WIDE_GAP_COLS:
+                                eff_thresh = min(
+                                    space_prob_thresh, SPACE_RECOVER_WIDE_GAP_PROB_THRESH
+                                )
+                            elif gap_cols == 5:
+                                eff_thresh = max(space_prob_thresh, 0.08)
+                            else:
+                                eff_thresh = None
+                    else:
+                        eff_thresh = (
+                            min(space_prob_thresh, SPACE_RECOVER_WIDE_GAP_PROB_THRESH)
+                            if gap_cols >= SPACE_RECOVER_WIDE_GAP_COLS
+                            else space_prob_thresh
+                        )
+                    if eff_thresh is not None:
+                        max_sp = float(space_probs[i, c1 + 1 : c2].max())
+                        if max_sp >= eff_thresh:
+                            out_parts.append(" ")
 
         clean_txt = "".join(out_parts).strip()
         if not clean_txt:
@@ -240,6 +321,153 @@ def decode_ctc_with_spaces(
         results.append((clean_txt, mean_conf))
 
     return results
+
+
+def create_db_postprocess() -> DBPostProcess:
+    """Create an isolated DBNet postprocessor instance (one per worker thread)."""
+    return DBPostProcess(
+        thresh=0.3,
+        box_thresh=0.5,
+        max_candidates=1000,
+        unclip_ratio=1.6,
+        use_dilation=True,
+        score_mode="fast",
+    )
+
+
+def prepare_det_item(image_bgr: np.ndarray) -> PreparedDetItem | None:
+    """Prepare a single BGR ROI frame for batched static detection inference."""
+    if image_bgr is None or image_bgr.size == 0:
+        return None
+
+    ori_h, ori_w = image_bgr.shape[:2]
+    pad_top = 0
+    work_img = image_bgr
+
+    # Give very thin single-line strips comfortable vertical padding so DBNet preserves text
+    if ori_h <= 30 or (ori_w / max(1, ori_h)) > 10.0:
+        pad_each = max(16, (48 - ori_h) // 2)
+        work_img = cv2.copyMakeBorder(
+            image_bgr, pad_each, pad_each, 0, 0, cv2.BORDER_REPLICATE
+        )
+        pad_top = pad_each
+
+    work_h, work_w = work_img.shape[:2]
+    bucket_h, bucket_w = select_det_bucket(work_h, work_w)
+    tensor_chw, new_h, new_w = preprocess_det_chw(work_img, bucket_h, bucket_w)
+    return PreparedDetItem(
+        work_img=work_img,
+        tensor_chw=tensor_chw,
+        ori_h=ori_h,
+        ori_w=ori_w,
+        work_h=work_h,
+        work_w=work_w,
+        new_h=new_h,
+        new_w=new_w,
+        pad_top=pad_top,
+        bucket_h=bucket_h,
+        bucket_w=bucket_w,
+    )
+
+
+def postprocess_det_map(
+    db_post: DBPostProcess,
+    pred_single: np.ndarray,
+    item: PreparedDetItem,
+    prob_map_size: tuple[int, int] = (32, 192),
+) -> DetPostResult:
+    """Run thread-safe DBNet postprocessing, box stats extraction, and prob-map downsampling."""
+    pred_arr = np.asarray(pred_single, dtype=np.float32)
+    if pred_arr.ndim == 2:
+        pred_4d = pred_arr[np.newaxis, np.newaxis, ...]
+    elif pred_arr.ndim == 3:
+        pred_4d = pred_arr[np.newaxis, ...]
+    else:
+        pred_4d = pred_arr
+
+    valid_h = max(1, min(int(pred_4d.shape[2]), int(item.new_h)))
+    valid_w = max(1, min(int(pred_4d.shape[3]), int(item.new_w)))
+    pred_valid = pred_4d[:1, :1, :valid_h, :valid_w]
+
+    pm_h = max(1, int(prob_map_size[0]))
+    pm_w = max(1, int(prob_map_size[1]))
+    if item.pad_top > 0 and item.work_h > item.ori_h:
+        scale_y = valid_h / float(max(1, item.work_h))
+        y0 = max(0, min(valid_h - 1, int(round(item.pad_top * scale_y))))
+        y1 = max(y0 + 1, min(valid_h, int(round((item.pad_top + item.ori_h) * scale_y))))
+        prob_2d = pred_valid[0, 0, y0:y1, :valid_w]
+    else:
+        prob_2d = pred_valid[0, 0, :valid_h, :valid_w]
+
+    interp = (
+        cv2.INTER_AREA
+        if (prob_2d.shape[0] >= pm_h and prob_2d.shape[1] >= pm_w)
+        else cv2.INTER_LINEAR
+    )
+    resized_prob = cv2.resize(prob_2d, (pm_w, pm_h), interpolation=interp)
+    prob_map_u8 = np.clip(np.rint(resized_prob * 255.0), 0, 255).astype(np.uint8)
+
+    raw_boxes, _ = db_post(pred_valid, (item.work_h, item.work_w))
+    boxes: list[np.ndarray] = []
+    visuals: list[BoxVisualStats] = []
+    if raw_boxes is not None and len(raw_boxes) > 0:
+        ori_view = item.work_img[item.pad_top : item.pad_top + item.ori_h, : item.ori_w]
+        sorted_boxes = TextDetector.sorted_boxes(raw_boxes)
+        for box in sorted_boxes:
+            mapped_box = box.astype(np.float32).copy()
+            if item.pad_top:
+                mapped_box[:, 1] -= float(item.pad_top)
+            mapped_box[:, 0] = np.clip(mapped_box[:, 0], 0.0, float(item.ori_w))
+            mapped_box[:, 1] = np.clip(mapped_box[:, 1], 0.0, float(item.ori_h))
+            bx1 = float(np.min(mapped_box[:, 0]))
+            bx2 = float(np.max(mapped_box[:, 0]))
+            by1 = float(np.min(mapped_box[:, 1]))
+            by2 = float(np.max(mapped_box[:, 1]))
+            if (bx2 - bx1) < 1.0 or (by2 - by1) < 1.0:
+                continue
+            visual = extract_box_visual_stats(ori_view, bx1, by1, bx2, by2)
+            boxes.append(mapped_box)
+            visuals.append(visual)
+
+    return DetPostResult(
+        ori_h=item.ori_h,
+        ori_w=item.ori_w,
+        boxes=boxes,
+        visuals=visuals,
+        prob_map_u8=prob_map_u8,
+    )
+
+
+def normalize_rec_crop_bgr(crop: np.ndarray | None) -> np.ndarray | None:
+    """Normalize a line crop (2D gray, 1-ch, BGRA, or BGR) into a valid 3-channel BGR image."""
+    if crop is None or crop.size == 0 or crop.ndim < 2:
+        return None
+    ch, cw = crop.shape[:2]
+    if ch <= 0 or cw <= 0:
+        return None
+    if crop.ndim == 2:
+        return cv2.cvtColor(crop, cv2.COLOR_GRAY2BGR)
+    if crop.ndim != 3:
+        return None
+    channels = crop.shape[2]
+    if channels == 3:
+        return crop
+    if channels == 1:
+        return cv2.cvtColor(crop, cv2.COLOR_GRAY2BGR)
+    if channels == 4:
+        return cv2.cvtColor(crop, cv2.COLOR_BGRA2BGR)
+    return None
+
+
+def _empty_rec_prob_output(vocab_size: int) -> RecProbOutput:
+    probs = np.zeros((1, max(1, vocab_size)), dtype=np.float32)
+    probs[0, 0] = 1.0
+    return RecProbOutput(
+        probs=probs,
+        valid_steps=1,
+        resized_w=1,
+        bucket_w=REC_WIDTH_BUCKETS[0],
+    )
 
 
 def _inspect_model_input_and_chars(model_path: Path) -> tuple[str, list[Any], list[str] | None]:
@@ -265,6 +493,7 @@ class StaticCoreMLRunner:
         dict_path: Path | None = None,
         force_cpu_providers: bool = False,
         batch_size: int | None = None,
+        num_gpu_workers: int | None = None,
     ) -> None:
         self.det_path = det_path
         self.rec_path = rec_path
@@ -272,37 +501,69 @@ class StaticCoreMLRunner:
         self.dict_path = dict_path
         self.force_cpu_providers = force_cpu_providers
         if batch_size is None:
-            self.batch_size = 1 if force_cpu_providers else COREML_BATCH_SIZE
+            self._explicit_batch_size: int | None = None
+            self.batch_size = (
+                1 if force_cpu_providers else DET_BATCH_BY_BUCKET[DET_BUCKETS[0]]
+            )
         else:
-            self.batch_size = max(1, int(batch_size))
+            self._explicit_batch_size = max(1, int(batch_size))
+            self.batch_size = self._explicit_batch_size
+
+        if num_gpu_workers is not None:
+            self.num_gpu_workers = max(1, int(num_gpu_workers))
+        else:
+            self.num_gpu_workers = 1 if force_cpu_providers else COREML_GPU_WORKERS
 
         self.cache_root = get_coreml_cache_root()
         self._det_lock = threading.Lock()
         self._rec_lock = threading.Lock()
-        self._db_lock = threading.Lock()
+        self._db_local = threading.local()
 
         self._det_input_name, self._det_shape_template, _ = _inspect_model_input_and_chars(det_path)
         self._rec_input_name, self._rec_shape_template, char_list = _inspect_model_input_and_chars(
             rec_path
         )
 
-        self._db_post = DBPostProcess(
-            thresh=0.3,
-            box_thresh=0.5,
-            max_candidates=1000,
-            unclip_ratio=1.6,
-            use_dilation=True,
-            score_mode="fast",
-        )
+        self._db_post = create_db_postprocess()
         self._ctc_decode = CTCLabelDecode(
             character=char_list,
             character_path=dict_path if char_list is None else None,
         )
 
-        self._det_sessions: dict[tuple[int, int], ort.InferenceSession] = {}
-        self._rec_sessions: dict[int, ort.InferenceSession] = {}
+        self._det_sessions: dict[tuple[int, int, int], ort.InferenceSession] = {}
+        self._det_session_locks: dict[tuple[int, int, int], threading.Lock] = {}
+        self._rec_sessions: dict[tuple[int, int], ort.InferenceSession] = {}
+        self._rec_session_locks: dict[tuple[int, int], threading.Lock] = {}
 
         self._warmup()
+
+    @property
+    def character_list(self) -> list[str]:
+        """Return CTC character vocabulary matching recognition probability columns."""
+        return list(self._ctc_decode.character)
+
+    def det_batch_size_for_bucket(self, bucket_h: int, bucket_w: int) -> int:
+        """Return static detection batch size for ``(bucket_h, bucket_w)``."""
+        if self._explicit_batch_size is not None:
+            return self._explicit_batch_size
+        if self.force_cpu_providers:
+            return 1
+        return DET_BATCH_BY_BUCKET.get((bucket_h, bucket_w), self.batch_size)
+
+    def rec_batch_size_for_bucket(self, bucket_w: int) -> int:
+        """Return static recognition batch size for ``bucket_w``."""
+        if self._explicit_batch_size is not None:
+            return self._explicit_batch_size
+        if self.force_cpu_providers:
+            return 1
+        return REC_BATCH_BY_BUCKET.get(bucket_w, self.batch_size)
+
+    def _get_db_post(self) -> DBPostProcess:
+        db_post = getattr(self._db_local, "db_post", None)
+        if db_post is None:
+            db_post = create_db_postprocess()
+            self._db_local.db_post = db_post
+        return db_post
 
     def _build_session(
         self,
@@ -347,83 +608,211 @@ class StaticCoreMLRunner:
                 )
         return sess
 
-    def _get_det_session(self, bucket_h: int, bucket_w: int) -> ort.InferenceSession:
-        key = (bucket_h, bucket_w)
+    def _get_det_session_with_lock(
+        self, bucket_h: int, bucket_w: int, worker_idx: int = 0
+    ) -> tuple[ort.InferenceSession, threading.Lock]:
+        wid = int(worker_idx) % self.num_gpu_workers
+        key = (bucket_h, bucket_w, wid)
         sess = self._det_sessions.get(key)
-        if sess is not None:
-            return sess
+        lock = self._det_session_locks.get(key)
+        if sess is not None and lock is not None:
+            return sess, lock
         with self._det_lock:
             sess = self._det_sessions.get(key)
-            if sess is None:
+            lock = self._det_session_locks.get(key)
+            if sess is None or lock is None:
+                bs = self.det_batch_size_for_bucket(bucket_h, bucket_w)
                 sess = self._build_session(
                     self.det_path,
                     self._det_shape_template,
-                    (self.batch_size, 3, bucket_h, bucket_w),
-                    f"{self.model_variant}_det_b{self.batch_size}_{bucket_h}x{bucket_w}",
+                    (bs, 3, bucket_h, bucket_w),
+                    f"v2_{self.model_variant}_det_b{bs}_{bucket_h}x{bucket_w}",
                 )
+                lock = threading.Lock()
                 self._det_sessions[key] = sess
-            return sess
+                self._det_session_locks[key] = lock
+            return sess, lock
 
-    def _get_rec_session(self, bucket_w: int) -> ort.InferenceSession:
-        sess = self._rec_sessions.get(bucket_w)
-        if sess is not None:
-            return sess
+    def _get_det_session(
+        self, bucket_h: int, bucket_w: int, worker_idx: int = 0
+    ) -> ort.InferenceSession:
+        sess, _ = self._get_det_session_with_lock(bucket_h, bucket_w, worker_idx=worker_idx)
+        return sess
+
+    def _get_rec_session_with_lock(
+        self, bucket_w: int, worker_idx: int = 0
+    ) -> tuple[ort.InferenceSession, threading.Lock]:
+        wid = int(worker_idx) % self.num_gpu_workers
+        key = (bucket_w, wid)
+        sess = self._rec_sessions.get(key)
+        lock = self._rec_session_locks.get(key)
+        if sess is not None and lock is not None:
+            return sess, lock
         with self._rec_lock:
-            sess = self._rec_sessions.get(bucket_w)
-            if sess is None:
+            sess = self._rec_sessions.get(key)
+            lock = self._rec_session_locks.get(key)
+            if sess is None or lock is None:
+                bs = self.rec_batch_size_for_bucket(bucket_w)
                 sess = self._build_session(
                     self.rec_path,
                     self._rec_shape_template,
-                    (self.batch_size, 3, REC_IMG_HEIGHT, bucket_w),
-                    f"{self.model_variant}_rec_b{self.batch_size}_{REC_IMG_HEIGHT}x{bucket_w}",
+                    (bs, 3, REC_IMG_HEIGHT, bucket_w),
+                    f"v2_{self.model_variant}_rec_b{bs}_{REC_IMG_HEIGHT}x{bucket_w}",
                 )
-                self._rec_sessions[bucket_w] = sess
-            return sess
+                lock = threading.Lock()
+                self._rec_sessions[key] = sess
+                self._rec_session_locks[key] = lock
+            return sess, lock
+
+    def _get_rec_session(self, bucket_w: int, worker_idx: int = 0) -> ort.InferenceSession:
+        sess, _ = self._get_rec_session_with_lock(bucket_w, worker_idx=worker_idx)
+        return sess
 
     def _warmup(self) -> None:
         det_h, det_w = DET_BUCKETS[0]
-        det_sess = self._get_det_session(det_h, det_w)
-        det_dummy = np.zeros((self.batch_size, 3, det_h, det_w), dtype=np.float32)
-        det_sess.run(None, {self._det_input_name: det_dummy})
+        det_bs = self.det_batch_size_for_bucket(det_h, det_w)
+        det_dummy = np.zeros((det_bs, 3, det_h, det_w), dtype=np.float32)
+        for wid in range(self.num_gpu_workers):
+            det_sess = self._get_det_session(det_h, det_w, worker_idx=wid)
+            det_sess.run(None, {self._det_input_name: det_dummy})
 
         rec_w = REC_WIDTH_BUCKETS[0]
-        rec_sess = self._get_rec_session(rec_w)
-        rec_dummy = np.zeros((self.batch_size, 3, REC_IMG_HEIGHT, rec_w), dtype=np.float32)
-        rec_sess.run(None, {self._rec_input_name: rec_dummy})
+        rec_bs = self.rec_batch_size_for_bucket(rec_w)
+        rec_dummy = np.zeros((rec_bs, 3, REC_IMG_HEIGHT, rec_w), dtype=np.float32)
+        for wid in range(self.num_gpu_workers):
+            rec_sess = self._get_rec_session(rec_w, worker_idx=wid)
+            rec_sess.run(None, {self._rec_input_name: rec_dummy})
 
     def prepare_det_item(self, image_bgr: np.ndarray) -> PreparedDetItem | None:
         """Prepare a single BGR ROI frame for batched detection inference."""
-        if image_bgr is None or image_bgr.size == 0:
-            return None
+        return prepare_det_item(image_bgr)
 
-        ori_h, ori_w = image_bgr.shape[:2]
-        pad_top = 0
-        work_img = image_bgr
+    def run_det_tensor(
+        self,
+        bucket_h: int,
+        bucket_w: int,
+        batch_tensor: np.ndarray,
+        worker_idx: int = 0,
+    ) -> np.ndarray:
+        """Execute pure CoreML/ORT detection inference without CPU postprocessing."""
+        if batch_tensor is None or len(batch_tensor) == 0:
+            return np.zeros((0, 1, bucket_h, bucket_w), dtype=np.float32)
 
-        # Give very thin single-line strips comfortable vertical padding so DBNet preserves text
-        if ori_h <= 30 or (ori_w / max(1, ori_h)) > 10.0:
-            pad_each = max(16, (48 - ori_h) // 2)
-            work_img = cv2.copyMakeBorder(
-                image_bgr, pad_each, pad_each, 0, 0, cv2.BORDER_REPLICATE
-            )
-            pad_top = pad_each
-
-        work_h, work_w = work_img.shape[:2]
-        bucket_h, bucket_w = select_det_bucket(work_h, work_w)
-        tensor_chw, new_h, new_w = preprocess_det_chw(work_img, bucket_h, bucket_w)
-        return PreparedDetItem(
-            work_img=work_img,
-            tensor_chw=tensor_chw,
-            ori_h=ori_h,
-            ori_w=ori_w,
-            work_h=work_h,
-            work_w=work_w,
-            new_h=new_h,
-            new_w=new_w,
-            pad_top=pad_top,
-            bucket_h=bucket_h,
-            bucket_w=bucket_w,
+        expected_bs = self.det_batch_size_for_bucket(bucket_h, bucket_w)
+        det_sess, sess_lock = self._get_det_session_with_lock(
+            bucket_h, bucket_w, worker_idx=worker_idx
         )
+        arr = np.ascontiguousarray(batch_tensor, dtype=np.float32)
+        n = int(arr.shape[0])
+        if n == expected_bs:
+            with sess_lock:
+                out = det_sess.run(None, {self._det_input_name: arr})[0]
+            return np.asarray(out, dtype=np.float32)
+
+        outputs: list[np.ndarray] = []
+        for start in range(0, n, expected_bs):
+            chunk = arr[start : start + expected_bs]
+            valid_n = int(chunk.shape[0])
+            if valid_n == expected_bs:
+                inp = chunk
+            else:
+                inp = np.zeros((expected_bs, 3, bucket_h, bucket_w), dtype=np.float32)
+                inp[:valid_n] = chunk
+            with sess_lock:
+                pred = det_sess.run(None, {self._det_input_name: inp})[0]
+            outputs.append(np.asarray(pred[:valid_n], dtype=np.float32))
+        return np.concatenate(outputs, axis=0) if len(outputs) > 1 else outputs[0]
+
+    def postprocess_det_map(
+        self,
+        pred_single: np.ndarray,
+        item: PreparedDetItem,
+        prob_map_size: tuple[int, int] = (32, 192),
+    ) -> DetPostResult:
+        """Run thread-safe DBNet postprocessing and probability downsampling on CPU."""
+        return postprocess_det_map(
+            self._get_db_post(),
+            pred_single,
+            item,
+            prob_map_size=prob_map_size,
+        )
+
+    def run_rec_probs_batch(self, crops_bgr: list[np.ndarray]) -> list[RecProbOutput]:
+        """Run bucketed batched recognition and return per-crop CTC probability matrices."""
+        if not crops_bgr:
+            return []
+
+        vocab_size = len(self._ctc_decode.character)
+        outputs: list[RecProbOutput | None] = [None] * len(crops_bgr)
+        by_bucket: dict[int, list[tuple[int, np.ndarray, int]]] = {}
+
+        for idx, crop in enumerate(crops_bgr):
+            norm_crop = normalize_rec_crop_bgr(crop)
+            if norm_crop is None:
+                outputs[idx] = _empty_rec_prob_output(vocab_size)
+                continue
+            ch, cw = norm_crop.shape[:2]
+            resized_w = max(1, int(math.ceil(REC_IMG_HEIGHT * (cw / float(ch)))))
+            bucket_w = select_rec_width_bucket(resized_w)
+            rec_chw, actual_rw = preprocess_rec_chw(norm_crop, bucket_w, REC_IMG_HEIGHT)
+            by_bucket.setdefault(bucket_w, []).append((idx, rec_chw, actual_rw))
+
+        jobs: list[tuple[int, int, list[tuple[int, np.ndarray, int]]]] = []
+        for bucket_w, items in by_bucket.items():
+            bs = self.rec_batch_size_for_bucket(bucket_w)
+            for start in range(0, len(items), bs):
+                jobs.append((bucket_w, bs, items[start : start + bs]))
+
+        def _execute_job(
+            bucket_w: int,
+            bs: int,
+            chunk: list[tuple[int, np.ndarray, int]],
+            worker_idx: int,
+        ) -> None:
+            rec_sess, sess_lock = self._get_rec_session_with_lock(
+                bucket_w, worker_idx=worker_idx
+            )
+            batch_tensor = np.zeros((bs, 3, REC_IMG_HEIGHT, bucket_w), dtype=np.float32)
+            for local_i, (_, rec_chw, _) in enumerate(chunk):
+                batch_tensor[local_i] = rec_chw
+            with sess_lock:
+                full_probs = rec_sess.run(None, {self._rec_input_name: batch_tensor})[0]
+            probs_arr = np.asarray(full_probs, dtype=np.float32)
+            max_t = int(probs_arr.shape[1])
+            for local_i, (orig_idx, _, actual_rw) in enumerate(chunk):
+                vt = max(1, min(max_t, int(math.ceil(max_t * (actual_rw / float(bucket_w))))))
+                item_probs = np.ascontiguousarray(probs_arr[local_i, :vt], dtype=np.float32)
+                outputs[orig_idx] = RecProbOutput(
+                    probs=item_probs,
+                    valid_steps=vt,
+                    resized_w=actual_rw,
+                    bucket_w=bucket_w,
+                )
+
+        if len(jobs) <= 1 or self.num_gpu_workers <= 1:
+            for bucket_w, bs, chunk in jobs:
+                _execute_job(bucket_w, bs, chunk, worker_idx=0)
+        else:
+            worker_queue: queue.Queue[int] = queue.Queue()
+            for wid in range(self.num_gpu_workers):
+                worker_queue.put(wid)
+
+            def _worker_task(job: tuple[int, int, list[tuple[int, np.ndarray, int]]]) -> None:
+                wid = worker_queue.get()
+                try:
+                    _execute_job(job[0], job[1], job[2], worker_idx=wid)
+                finally:
+                    worker_queue.put(wid)
+
+            with ThreadPoolExecutor(max_workers=self.num_gpu_workers) as pool:
+                futures = [pool.submit(_worker_task, job) for job in jobs]
+                for fut in futures:
+                    fut.result()
+
+        return [
+            out if out is not None else _empty_rec_prob_output(vocab_size)
+            for out in outputs
+        ]
 
     def run_det_stage(
         self, bucket_h: int, bucket_w: int, items: list[PreparedDetItem]
@@ -436,8 +825,11 @@ class StaticCoreMLRunner:
         if not items:
             return det_out
 
-        det_sess = self._get_det_session(bucket_h, bucket_w)
-        bs = self.batch_size
+        det_sess, sess_lock = self._get_det_session_with_lock(
+            bucket_h, bucket_w, worker_idx=0
+        )
+        bs = self.det_batch_size_for_bucket(bucket_h, bucket_w)
+        db_post = self._get_db_post()
 
         for start in range(0, len(items), bs):
             chunk = items[start : start + bs]
@@ -445,13 +837,13 @@ class StaticCoreMLRunner:
             for i, item in enumerate(chunk):
                 batch_tensor[i] = item.tensor_chw
 
-            det_pred = det_sess.run(None, {self._det_input_name: batch_tensor})[0]
+            with sess_lock:
+                det_pred = det_sess.run(None, {self._det_input_name: batch_tensor})[0]
 
             for local_i, item in enumerate(chunk):
                 frame_idx = start + local_i
                 pred_single = det_pred[local_i : local_i + 1, :, : item.new_h, : item.new_w]
-                with self._db_lock:
-                    raw_boxes, _ = self._db_post(pred_single, (item.work_h, item.work_w))
+                raw_boxes, _ = db_post(pred_single, (item.work_h, item.work_w))
                 if raw_boxes is None or len(raw_boxes) == 0:
                     continue
 
@@ -506,13 +898,15 @@ class StaticCoreMLRunner:
         per_frame_hits: list[list[tuple[int, np.ndarray, str, float, BoxVisualStats]]] = [
             [] for _ in range(n)
         ]
-        bs = self.batch_size
         chars = self._ctc_decode.character
 
         for rec_bucket_w, crop_items in det_out.rec_batches_by_bucket.items():
             if not crop_items:
                 continue
-            rec_sess = self._get_rec_session(rec_bucket_w)
+            bs = self.rec_batch_size_for_bucket(rec_bucket_w)
+            rec_sess, sess_lock = self._get_rec_session_with_lock(
+                rec_bucket_w, worker_idx=0
+            )
 
             for start in range(0, len(crop_items), bs):
                 chunk = crop_items[start : start + bs]
@@ -523,7 +917,8 @@ class StaticCoreMLRunner:
                 for i, citem in enumerate(chunk):
                     batch_tensor[i] = citem.tensor_chw
 
-                full_logits = rec_sess.run(None, {self._rec_input_name: batch_tensor})[0]
+                with sess_lock:
+                    full_logits = rec_sess.run(None, {self._rec_input_name: batch_tensor})[0]
                 logits = full_logits[:valid_n]
                 max_t = logits.shape[1]
                 valid_steps = [

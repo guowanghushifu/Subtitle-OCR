@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -14,10 +15,13 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import cv2
 import numpy as np
 
 from ..constants import MACOS_FALLBACK_BIN_DIRS
 from ..models import RoiRole, VideoMeta
+
+_HDR_TRANSFERS = frozenset({"smpte2084", "arib-std-b67"})
 
 _DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
 _RES_FPS_RE = re.compile(
@@ -160,7 +164,7 @@ def _probe_with_ffprobe(video_path: Path, ffprobe_path: Path) -> VideoMeta | Non
         "-select_streams",
         "v:0",
         "-show_entries",
-        "stream=width,height,r_frame_rate,avg_frame_rate,duration:stream_tags=rotate:stream_side_data=rotation:format=duration",
+        "stream=width,height,r_frame_rate,avg_frame_rate,duration,pix_fmt,color_transfer,color_primaries:stream_tags=rotate:stream_side_data=rotation:format=duration",
         "-of",
         "json",
         str(video_path),
@@ -216,12 +220,28 @@ def _probe_with_ffprobe(video_path: Path, ffprobe_path: Path) -> VideoMeta | Non
     except (TypeError, ValueError):
         duration_sec = 0.0
 
+    pix_fmt_raw = stream.get("pix_fmt")
+    pix_fmt = str(pix_fmt_raw).strip() if pix_fmt_raw not in (None, "N/A") else ""
+    color_transfer_raw = stream.get("color_transfer")
+    color_transfer = (
+        str(color_transfer_raw).strip() if color_transfer_raw not in (None, "N/A") else ""
+    )
+    color_primaries_raw = stream.get("color_primaries")
+    color_primaries = (
+        str(color_primaries_raw).strip() if color_primaries_raw not in (None, "N/A") else ""
+    )
+    is_hdr = color_transfer.lower() in _HDR_TRANSFERS
+
     return VideoMeta(
         path=video_path,
         width=width,
         height=height,
         fps=fps,
         duration_sec=max(0.0, duration_sec),
+        pix_fmt=pix_fmt,
+        color_transfer=color_transfer,
+        color_primaries=color_primaries,
+        is_hdr=is_hdr,
     )
 
 
@@ -262,12 +282,23 @@ def _probe_with_ffmpeg_stderr(video_path: Path, ffmpeg_path: Path) -> VideoMeta:
         h, m, s = int(dur_match.group(1)), int(dur_match.group(2)), float(dur_match.group(3))
         duration_sec = h * 3600 + m * 60 + s
 
+    video_line_match = re.search(r"Video:.*$", text, re.MULTILINE)
+    video_line = video_line_match.group(0).lower() if video_line_match else ""
+    color_transfer = ""
+    if "smpte2084" in video_line:
+        color_transfer = "smpte2084"
+    elif "arib-std-b67" in video_line:
+        color_transfer = "arib-std-b67"
+    is_hdr = color_transfer in _HDR_TRANSFERS
+
     return VideoMeta(
         path=video_path,
         width=width,
         height=height,
         fps=fps,
         duration_sec=duration_sec,
+        color_transfer=color_transfer,
+        is_hdr=is_hdr,
     )
 
 
@@ -327,6 +358,65 @@ def _terminate_process(proc: subprocess.Popen[bytes]) -> None:
                     pass
 
 
+def build_hdr_to_sdr_lut(
+    color_transfer: str,
+    ref_white_nits: float = 203.0,
+) -> np.ndarray | None:
+    """Build a 256-entry uint8 LUT mapping HDR PQ/HLG values to SDR sRGB.
+
+    Returns ``None`` for SDR or unrecognized transfer functions.
+    """
+    ct = (color_transfer or "").strip().lower()
+    if ct not in _HDR_TRANSFERS:
+        return None
+
+    ref_white = max(1e-6, float(ref_white_nits))
+    v = np.arange(256, dtype=np.float64) / 255.0
+
+    if ct == "smpte2084":
+        # SMPTE ST 2084 PQ EOTF -> nits -> gentle highlight rolloff
+        m1 = 2610.0 / 16384.0
+        m2 = (2523.0 / 4096.0) * 128.0
+        c1 = 3424.0 / 4096.0
+        c2 = (2413.0 / 4096.0) * 32.0
+        c3 = (2392.0 / 4096.0) * 32.0
+
+        vp = np.power(v, 1.0 / m2)
+        num = np.maximum(vp - c1, 0.0)
+        den = np.maximum(c2 - c3 * vp, 1e-12)
+        nits = 10000.0 * np.power(num / den, 1.0 / m1)
+        x = nits / ref_white
+        y_lin = np.clip(x / (1.0 + 0.15 * x), 0.0, 1.0)
+    else:
+        # ARIB STD-B67 (HLG) inverse OETF -> normalized gentle highlight rolloff
+        a = 0.17883277
+        b = 0.28466892
+        c = 0.55991073
+        e_lin = np.where(
+            v <= 0.5,
+            (v * v) / 3.0,
+            (np.exp((v - c) / a) + b) / 12.0,
+        )
+        nits = 1000.0 * np.power(np.clip(e_lin, 0.0, 1.0), 1.2)
+        x = nits / ref_white
+        y_lin = np.clip(x / (1.0 + 0.15 * x), 0.0, 1.0)
+
+    # IEC 61966-2-1 sRGB OETF
+    srgb = np.where(
+        y_lin <= 0.0031308,
+        12.92 * y_lin,
+        1.055 * np.power(np.maximum(y_lin, 0.0), 1.0 / 2.4) - 0.055,
+    )
+    return np.clip(np.round(srgb * 255.0), 0, 255).astype(np.uint8)
+
+
+def apply_hdr_lut(image_bgr: np.ndarray, lut: np.ndarray | None) -> np.ndarray:
+    """Apply a 256-entry uint8 HDR-to-SDR LUT to a BGR image when ``lut`` is set."""
+    if lut is None or image_bgr.size == 0:
+        return image_bgr
+    return cv2.LUT(image_bgr, lut)
+
+
 def _hwaccel_args(use_hwaccel: bool) -> list[str]:
     if use_hwaccel and sys.platform == "darwin":
         return ["-hwaccel", "videotoolbox"]
@@ -342,6 +432,7 @@ def _stream_roi_frames_once(
     end_sec: float | None = None,
     cancel_event: threading.Event | None = None,
     use_hwaccel: bool = False,
+    hdr_lut: np.ndarray | None = None,
 ) -> Iterator[tuple[float, dict[RoiRole, np.ndarray]]]:
     roles = list(roi_pixel_rects.keys())
     cmd: list[str] = [str(ffmpeg_path), "-hide_banner", "-v", "error"]
@@ -349,12 +440,12 @@ def _stream_roi_frames_once(
 
     safe_start = max(0.0, float(start_sec))
     if safe_start > 0.0:
-        cmd.extend(["-ss", f"{safe_start:.3f}"])
+        cmd.extend(["-ss", f"{safe_start:.6f}"])
 
     cmd.extend(["-i", str(video_path)])
 
     if end_sec is not None and end_sec > safe_start:
-        cmd.extend(["-t", f"{end_sec - safe_start:.3f}"])
+        cmd.extend(["-t", f"{end_sec - safe_start:.6f}"])
 
     fps_val = max(0.2, float(sample_fps))
 
@@ -406,14 +497,21 @@ def _stream_roi_frames_once(
 
             stacked = np.frombuffer(raw, dtype=np.uint8).reshape((out_h, out_w, 3))
             if len(roles) == 1:
-                yield timestamp, {roles[0]: stacked.copy()}
+                roi_img = (
+                    apply_hdr_lut(stacked, hdr_lut)
+                    if hdr_lut is not None
+                    else stacked.copy()
+                )
+                yield timestamp, {roles[0]: roi_img}
             else:
                 r0, r1 = roles[0], roles[1]
                 _, _, w0, h0 = roi_pixel_rects[r0]
                 _, _, w1, h1 = roi_pixel_rects[r1]
+                s0 = stacked[:h0, :w0]
+                s1 = stacked[h0 : h0 + h1, :w1]
                 yield timestamp, {
-                    r0: stacked[:h0, :w0].copy(),
-                    r1: stacked[h0 : h0 + h1, :w1].copy(),
+                    r0: apply_hdr_lut(s0, hdr_lut) if hdr_lut is not None else s0.copy(),
+                    r1: apply_hdr_lut(s1, hdr_lut) if hdr_lut is not None else s1.copy(),
                 }
 
         if cancel_event is None or not cancel_event.is_set():
@@ -436,6 +534,7 @@ def stream_roi_frames(
     end_sec: float | None = None,
     cancel_event: threading.Event | None = None,
     use_hwaccel: bool = True,
+    hdr_lut: np.ndarray | None = None,
 ) -> Iterator[tuple[float, dict[RoiRole, np.ndarray]]]:
     """Stream cropped ROI frames at ``sample_fps`` using a single FFmpeg decode pass.
 
@@ -456,6 +555,7 @@ def stream_roi_frames(
             end_sec=end_sec,
             cancel_event=cancel_event,
             use_hwaccel=False,
+            hdr_lut=hdr_lut,
         )
         return
 
@@ -470,6 +570,7 @@ def stream_roi_frames(
             end_sec=end_sec,
             cancel_event=cancel_event,
             use_hwaccel=True,
+            hdr_lut=hdr_lut,
         ):
             yielded_any = True
             yield item
@@ -485,7 +586,281 @@ def stream_roi_frames(
             end_sec=end_sec,
             cancel_event=cancel_event,
             use_hwaccel=False,
+            hdr_lut=hdr_lut,
         )
+
+
+class _CombinedCancelEvent:
+    """Thread-safe cancel signal merging an internal stop event with an external event."""
+
+    def __init__(
+        self,
+        local_event: threading.Event,
+        external_event: threading.Event | None = None,
+    ) -> None:
+        self._local = local_event
+        self._external = external_event
+
+    def is_set(self) -> bool:
+        return self._local.is_set() or (
+            self._external is not None and self._external.is_set()
+        )
+
+
+def _put_queue_item(
+    q: queue.Queue[Any],
+    item: Any,
+    cancel_signal: _CombinedCancelEvent,
+) -> bool:
+    while not cancel_signal.is_set():
+        try:
+            q.put(item, timeout=0.05)
+            return True
+        except queue.Full:
+            continue
+    return False
+
+
+_DEFAULT_SHARD_BUFFER_BYTES = 192 * 1024 * 1024
+
+
+def _compute_shard_queue_maxsize(
+    roi_pixel_rects: dict[RoiRole, tuple[int, int, int, int]],
+    n_shards: int,
+    ordered: bool,
+    max_buffer_bytes: int = _DEFAULT_SHARD_BUFFER_BYTES,
+) -> int:
+    frame_bytes = max(
+        1,
+        sum(
+            max(1, int(w)) * max(1, int(h)) * 3
+            for _x, _y, w, h in roi_pixel_rects.values()
+        ),
+    )
+    budget = max(1, int(max_buffer_bytes))
+    if ordered:
+        per_shard = budget // (frame_bytes * max(1, int(n_shards)))
+        return max(4, min(64, per_shard))
+    return max(8, min(64, budget // frame_bytes))
+
+
+def stream_roi_frames_sharded(
+    video_path: Path,
+    roi_pixel_rects: dict[RoiRole, tuple[int, int, int, int]],
+    sample_fps: float,
+    ffmpeg_path: Path,
+    start_sec: float = 0.0,
+    end_sec: float | None = None,
+    duration_sec: float = 0.0,
+    cancel_event: threading.Event | None = None,
+    use_hwaccel: bool = True,
+    hdr_lut: np.ndarray | None = None,
+    max_shards: int = 4,
+    ordered: bool = True,
+    min_shard_span_sec: float = 60.0,
+    max_buffer_bytes: int = _DEFAULT_SHARD_BUFFER_BYTES,
+) -> Iterator[tuple[int, float, dict[RoiRole, np.ndarray]]]:
+    """Stream cropped ROI frames concurrently across time-aligned shards on macOS.
+
+    Falls back to single-stream ``stream_roi_frames`` when span is below
+    ``min_shard_span_sec``, ``max_shards <= 1``, or not running on macOS.
+    Note that ``ordered=True`` only overlaps decode within that lookahead
+    (head-of-line blocking is inherent), so callers such as Stage 1 should
+    prefer ``ordered=False`` and sort by ``global_idx``.
+    """
+    if not roi_pixel_rects:
+        raise ValueError("roi_pixel_rects must not be empty")
+
+    fps_val = max(0.2, float(sample_fps))
+    step = 1.0 / fps_val
+    safe_start = max(0.0, float(start_sec))
+
+    if end_sec is not None and float(end_sec) > safe_start:
+        eff_end: float | None = (
+            min(float(duration_sec), float(end_sec))
+            if duration_sec > 0.0
+            else float(end_sec)
+        )
+    elif duration_sec > 0.0:
+        eff_end = float(duration_sec)
+    else:
+        eff_end = None
+
+    if eff_end is not None and eff_end <= safe_start:
+        return
+
+    span_sec = (eff_end - safe_start) if eff_end is not None else 0.0
+    total_steps = int(round(span_sec / step)) if eff_end is not None else 0
+
+    if (
+        eff_end is None
+        or span_sec < min_shard_span_sec
+        or max_shards <= 1
+        or sys.platform != "darwin"
+        or total_steps < 2
+    ):
+        for idx, (ts, role_frames) in enumerate(
+            stream_roi_frames(
+                video_path=video_path,
+                roi_pixel_rects=roi_pixel_rects,
+                sample_fps=fps_val,
+                ffmpeg_path=ffmpeg_path,
+                start_sec=safe_start,
+                end_sec=eff_end,
+                cancel_event=cancel_event,
+                use_hwaccel=use_hwaccel,
+                hdr_lut=hdr_lut,
+            )
+        ):
+            yield idx, ts, role_frames
+        return
+
+    n_shards = min(
+        max_shards,
+        max(2, int(span_sec // max(1.0, float(min_shard_span_sec)))),
+        total_steps,
+    )
+    bounds = [round(i * total_steps / n_shards) for i in range(n_shards + 1)]
+
+    local_cancel = threading.Event()
+    shard_cancel = _CombinedCancelEvent(local_cancel, cancel_event)
+    err_lock = threading.Lock()
+    errors: list[BaseException] = []
+
+    def _external_cancelled() -> bool:
+        return cancel_event is not None and cancel_event.is_set()
+
+    q_maxsize = _compute_shard_queue_maxsize(
+        roi_pixel_rects=roi_pixel_rects,
+        n_shards=n_shards,
+        ordered=ordered,
+        max_buffer_bytes=max_buffer_bytes,
+    )
+    if ordered:
+        shard_queues: list[
+            queue.Queue[tuple[int, float, dict[RoiRole, np.ndarray]] | None]
+        ] = [queue.Queue(maxsize=q_maxsize) for _ in range(n_shards)]
+    else:
+        shared_q: queue.Queue[tuple[int, float, dict[RoiRole, np.ndarray]] | None] = (
+            queue.Queue(maxsize=q_maxsize)
+        )
+
+    def _run_shard(shard_idx: int, k_start: int, k_next: int | None) -> None:
+        target_q = shard_queues[shard_idx] if ordered else shared_q
+        shard_start = safe_start + k_start * step
+        shard_end = (safe_start + k_next * step) if k_next is not None else eff_end
+        try:
+            for j, (_ts_local, role_frames) in enumerate(
+                stream_roi_frames(
+                    video_path=video_path,
+                    roi_pixel_rects=roi_pixel_rects,
+                    sample_fps=fps_val,
+                    ffmpeg_path=ffmpeg_path,
+                    start_sec=shard_start,
+                    end_sec=shard_end,
+                    cancel_event=shard_cancel,  # type: ignore[arg-type]
+                    use_hwaccel=use_hwaccel,
+                    hdr_lut=hdr_lut,
+                )
+            ):
+                if shard_cancel.is_set():
+                    break
+                global_idx = k_start + j
+                if k_next is not None and global_idx >= k_next:
+                    break
+                ts = safe_start + (global_idx + 0.5) * step
+                if not _put_queue_item(target_q, (global_idx, ts, role_frames), shard_cancel):
+                    break
+        except BaseException as exc:
+            if not _external_cancelled() and not local_cancel.is_set():
+                with err_lock:
+                    errors.append(exc)
+                local_cancel.set()
+        finally:
+            if not shard_cancel.is_set():
+                _put_queue_item(target_q, None, shard_cancel)
+
+    threads: list[threading.Thread] = []
+    for s in range(n_shards):
+        k_s = bounds[s]
+        k_next = bounds[s + 1] if s < n_shards - 1 else None
+        t = threading.Thread(
+            target=_run_shard,
+            args=(s, k_s, k_next),
+            name=f"FfmpegShard-{s}",
+            daemon=True,
+        )
+        t.start()
+        threads.append(t)
+
+    try:
+        if ordered:
+            for s in range(n_shards):
+                q = shard_queues[s]
+                t = threads[s]
+                while True:
+                    if _external_cancelled():
+                        local_cancel.set()
+                        return
+                    with err_lock:
+                        if errors:
+                            raise errors[0]
+                    try:
+                        item = q.get(timeout=0.05)
+                    except queue.Empty:
+                        if not t.is_alive() and q.empty():
+                            with err_lock:
+                                if errors:
+                                    raise errors[0]
+                            break
+                        continue
+                    if item is None:
+                        break
+                    if _external_cancelled():
+                        local_cancel.set()
+                        return
+                    with err_lock:
+                        if errors:
+                            raise errors[0]
+                    yield item
+                    if _external_cancelled():
+                        local_cancel.set()
+                        return
+        else:
+            done_shards = 0
+            while done_shards < n_shards:
+                if _external_cancelled():
+                    local_cancel.set()
+                    return
+                with err_lock:
+                    if errors:
+                        raise errors[0]
+                try:
+                    item = shared_q.get(timeout=0.05)
+                except queue.Empty:
+                    if all(not t.is_alive() for t in threads) and shared_q.empty():
+                        break
+                    continue
+                if item is None:
+                    done_shards += 1
+                    continue
+                if _external_cancelled():
+                    local_cancel.set()
+                    return
+                with err_lock:
+                    if errors:
+                        raise errors[0]
+                yield item
+                if _external_cancelled():
+                    local_cancel.set()
+                    return
+        with err_lock:
+            if errors:
+                raise errors[0]
+    finally:
+        local_cancel.set()
+        for t in threads:
+            t.join(timeout=5.0)
 
 
 def extract_single_frame(
@@ -494,6 +869,7 @@ def extract_single_frame(
     ffmpeg_path: Path,
     frame_size: tuple[int, int] | None = None,
     crop_rect: tuple[int, int, int, int] | None = None,
+    hdr_lut: np.ndarray | None = None,
 ) -> np.ndarray | None:
     """Extract one BGR24 frame (full frame or cropped ROI) at ``timestamp_sec``."""
     if crop_rect is not None:
@@ -540,11 +916,12 @@ def extract_single_frame(
             **_subprocess_kwargs(),
         )
         if proc.returncode == 0 and len(proc.stdout) >= expected:
-            return (
+            frame = (
                 np.frombuffer(proc.stdout[:expected], dtype=np.uint8)
                 .reshape((out_h, out_w, 3))
                 .copy()
             )
+            return apply_hdr_lut(frame, hdr_lut)
     return None
 
 
@@ -557,6 +934,7 @@ def _extract_window_frames_once(
     ffmpeg_path: Path,
     cancel_event: threading.Event | None = None,
     use_hwaccel: bool = False,
+    hdr_lut: np.ndarray | None = None,
 ) -> tuple[list[tuple[float, np.ndarray]], int]:
     x, y, w, h = crop_rect
     cmd = [
@@ -605,7 +983,12 @@ def _extract_window_frames_once(
                 break
             ts = safe_start + (idx / target_fps)
             idx += 1
-            arr = np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 3)).copy()
+            raw_view = np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 3))
+            arr = (
+                apply_hdr_lut(raw_view, hdr_lut)
+                if hdr_lut is not None
+                else raw_view.copy()
+            )
             frames.append((ts, arr))
         if cancel_event is None or not cancel_event.is_set():
             rc = proc.wait(timeout=5)
@@ -624,6 +1007,7 @@ def extract_window_frames(
     ffmpeg_path: Path,
     cancel_event: threading.Event | None = None,
     max_fps: float = 25.0,
+    hdr_lut: np.ndarray | None = None,
 ) -> list[tuple[float, np.ndarray]]:
     """Extract cropped frames at native (clamped 15–``max_fps``) FPS over a transition window."""
     safe_start = max(0.0, float(start_sec))
@@ -647,6 +1031,7 @@ def extract_window_frames(
             ffmpeg_path=ffmpeg_path,
             cancel_event=cancel_event,
             use_hwaccel=True,
+            hdr_lut=hdr_lut,
         )
         if frames or rc == 0 or (cancel_event is not None and cancel_event.is_set()):
             return frames
@@ -660,5 +1045,6 @@ def extract_window_frames(
         ffmpeg_path=ffmpeg_path,
         cancel_event=cancel_event,
         use_hwaccel=False,
+        hdr_lut=hdr_lut,
     )
     return frames

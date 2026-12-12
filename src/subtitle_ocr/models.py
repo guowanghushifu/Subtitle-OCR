@@ -121,6 +121,10 @@ class VideoMeta:
     height: int
     fps: float
     duration_sec: float
+    pix_fmt: str = ""
+    color_transfer: str = ""
+    color_primaries: str = ""
+    is_hdr: bool = False
 
 
 @dataclass(slots=True)

@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import sys
 import threading
 from pathlib import Path
 from typing import Any
 
+import cv2
 import numpy as np
 from rapidocr import EngineType, LangDet, LangRec, ModelType, OCRVersion, RapidOCR
+from rapidocr.ch_ppocr_det.main import TextDetector
 from rapidocr.utils.process_img import map_boxes_to_original
 
 from ..config import get_bundled_model_dir
@@ -23,12 +26,31 @@ from ..constants import (
 from ..models import resolve_cpu_threads
 from .box_filter import (
     BoxFeature,
+    BoxVisualStats,
     extract_box_features,
+    extract_box_visual_stats,
     group_items_into_lines,
     is_cjk_char,
     join_same_line_segments,
 )
-from .coreml_static import StaticCoreMLRunner, decode_ctc_with_spaces, is_metal_gpu_available
+from .coreml_static import (
+    REC_IMG_HEIGHT,
+    REC_WIDTH_BUCKETS,
+    DetPostResult,
+    PreparedDetItem,
+    RecProbOutput,
+    StaticCoreMLRunner,
+    create_db_postprocess,
+    decode_ctc_with_spaces,
+    is_metal_gpu_available,
+    normalize_rec_crop_bgr,
+    postprocess_det_map as _postprocess_det_map,
+    prepare_det_item as _prepare_det_item,
+    preprocess_rec_chw,
+    select_rec_width_bucket,
+)
+
+_logger = logging.getLogger(__name__)
 
 _is_cjk_char = is_cjk_char
 _join_same_line_segments = join_same_line_segments
@@ -105,6 +127,7 @@ class OcrEngine:
         self._static_coreml: StaticCoreMLRunner | None = None
         self._engine: RapidOCR | None = None
         self._cpu_lock = threading.Lock()
+        self._db_local = threading.local()
         self._init_backend()
 
     @property
@@ -113,11 +136,239 @@ class OcrEngine:
         return self._static_coreml is not None
 
     @property
+    def supports_v2_pipeline(self) -> bool:
+        """Return True for V2 decoupled detection + probability-fusion pipeline support."""
+        return True
+
+    @property
+    def det_gpu_workers(self) -> int:
+        """Return number of concurrent detection workers for active backend."""
+        if self._static_coreml is not None:
+            return self._static_coreml.num_gpu_workers
+        return 1
+
+    @property
+    def character_list(self) -> list[str]:
+        """Return CTC character vocabulary for active OCR backend."""
+        if self._static_coreml is not None:
+            return self._static_coreml.character_list
+        assert self._engine is not None
+        return list(self._engine._load_rec_model().postprocess_op.character)
+
+    @property
     def preferred_batch_size(self) -> int:
         """Return preferred OCR frame batch size for current backend."""
         if self._static_coreml is not None:
             return self._static_coreml.batch_size
         return 1
+
+    def _get_cpu_db_post(self) -> Any:
+        db_post = getattr(self._db_local, "db_post", None)
+        if db_post is None:
+            db_post = create_db_postprocess()
+            self._db_local.db_post = db_post
+        return db_post
+
+    def prepare_det_item(self, image_bgr: np.ndarray) -> PreparedDetItem | None:
+        """Prepare a BGR ROI image for batched static detection inference."""
+        if self._static_coreml is not None:
+            return self._static_coreml.prepare_det_item(image_bgr)
+        return _prepare_det_item(image_bgr)
+
+    def det_batch_size_for_bucket(self, bucket_h: int, bucket_w: int) -> int:
+        """Return detection batch size for a given ``(bucket_h, bucket_w)``."""
+        if self._static_coreml is not None:
+            return self._static_coreml.det_batch_size_for_bucket(bucket_h, bucket_w)
+        return 1
+
+    def run_det_tensor(
+        self,
+        bucket_h: int,
+        bucket_w: int,
+        batch_tensor: np.ndarray,
+        worker_idx: int = 0,
+    ) -> np.ndarray:
+        """Run detection model forward pass on a BCHW float32 tensor without CPU postprocessing."""
+        if self._static_coreml is not None:
+            return self._static_coreml.run_det_tensor(
+                bucket_h, bucket_w, batch_tensor, worker_idx=worker_idx
+            )
+        if batch_tensor is None or len(batch_tensor) == 0:
+            return np.zeros((0, 1, bucket_h, bucket_w), dtype=np.float32)
+        assert self._engine is not None
+        det_model = self._engine._load_det_model()
+        inp = np.ascontiguousarray(batch_tensor, dtype=np.float32)
+        with self._cpu_lock:
+            pred = det_model.session(inp)
+        return np.asarray(pred, dtype=np.float32)
+
+    def postprocess_det_map(
+        self,
+        pred_single: np.ndarray,
+        item: PreparedDetItem,
+        prob_map_size: tuple[int, int] = (32, 192),
+    ) -> DetPostResult:
+        """Run thread-safe DBNet postprocessing and downsampled prob-map generation."""
+        if self._static_coreml is not None:
+            return self._static_coreml.postprocess_det_map(
+                pred_single, item, prob_map_size=prob_map_size
+            )
+        return _postprocess_det_map(
+            self._get_cpu_db_post(), pred_single, item, prob_map_size=prob_map_size
+        )
+
+    def detect_frame_raw(
+        self,
+        image_bgr: np.ndarray,
+        prob_map_size: tuple[int, int] = (32, 192),
+    ) -> DetPostResult:
+        """Detect text boxes, visual stats, and downsampled prob map for one BGR ROI."""
+        pm_h = max(1, int(prob_map_size[0]))
+        pm_w = max(1, int(prob_map_size[1]))
+        if image_bgr is None or image_bgr.size == 0:
+            return DetPostResult(
+                ori_h=0,
+                ori_w=0,
+                boxes=[],
+                visuals=[],
+                prob_map_u8=np.zeros((pm_h, pm_w), dtype=np.uint8),
+            )
+
+        ori_h, ori_w = image_bgr.shape[:2]
+        item = self.prepare_det_item(image_bgr)
+        if item is None:
+            return DetPostResult(
+                ori_h=ori_h,
+                ori_w=ori_w,
+                boxes=[],
+                visuals=[],
+                prob_map_u8=np.zeros((pm_h, pm_w), dtype=np.uint8),
+            )
+
+        if self._static_coreml is not None:
+            bs = self.det_batch_size_for_bucket(item.bucket_h, item.bucket_w)
+            bt = np.zeros((bs, 3, item.bucket_h, item.bucket_w), dtype=np.float32)
+            bt[0] = item.tensor_chw
+            pred = self.run_det_tensor(item.bucket_h, item.bucket_w, bt, worker_idx=0)
+            return self.postprocess_det_map(pred[0:1], item, prob_map_size=(pm_h, pm_w))
+
+        try:
+            pred = self.run_det_tensor(
+                item.bucket_h,
+                item.bucket_w,
+                item.tensor_chw[np.newaxis, ...],
+                worker_idx=0,
+            )
+            return self.postprocess_det_map(pred[0:1], item, prob_map_size=(pm_h, pm_w))
+        except Exception:
+            _logger.exception("CPU run_det_tensor fallback triggered in detect_frame_raw")
+            assert self._engine is not None
+            with self._cpu_lock:
+                ori_img = self._engine.load_img(image_bgr)
+                img, op_record = self._engine.preprocess_img(ori_img)
+                _, det_res = self._engine.detect_and_crop(img, op_record)
+            if det_res.boxes is None or len(det_res.boxes) == 0:
+                return DetPostResult(
+                    ori_h=ori_h,
+                    ori_w=ori_w,
+                    boxes=[],
+                    visuals=[],
+                    prob_map_u8=np.zeros((pm_h, pm_w), dtype=np.uint8),
+                )
+            mapped = map_boxes_to_original(det_res.boxes, op_record, ori_h, ori_w)
+            sorted_boxes = TextDetector.sorted_boxes(mapped)
+            boxes: list[np.ndarray] = []
+            visuals: list[BoxVisualStats] = []
+            mask = np.zeros((ori_h, ori_w), dtype=np.uint8)
+            for box in sorted_boxes:
+                pts = np.asarray(box, dtype=np.float32).copy()
+                pts[:, 0] = np.clip(pts[:, 0], 0.0, float(ori_w))
+                pts[:, 1] = np.clip(pts[:, 1], 0.0, float(ori_h))
+                bx1 = float(np.min(pts[:, 0]))
+                bx2 = float(np.max(pts[:, 0]))
+                by1 = float(np.min(pts[:, 1]))
+                by2 = float(np.max(pts[:, 1]))
+                if (bx2 - bx1) < 1.0 or (by2 - by1) < 1.0:
+                    continue
+                boxes.append(pts)
+                visuals.append(extract_box_visual_stats(image_bgr, bx1, by1, bx2, by2))
+                cv2.fillPoly(mask, [np.rint(pts).astype(np.int32)], 255)
+            interp = (
+                cv2.INTER_AREA if (ori_h >= pm_h and ori_w >= pm_w) else cv2.INTER_LINEAR
+            )
+            prob_map_u8 = cv2.resize(mask, (pm_w, pm_h), interpolation=interp).astype(
+                np.uint8
+            )
+            return DetPostResult(
+                ori_h=ori_h,
+                ori_w=ori_w,
+                boxes=boxes,
+                visuals=visuals,
+                prob_map_u8=prob_map_u8,
+            )
+
+    def run_rec_probs_batch(self, crops_bgr: list[np.ndarray]) -> list[RecProbOutput]:
+        """Run bucketed batched recognition and return per-crop CTC probability matrices."""
+        if not crops_bgr:
+            return []
+
+        if self._static_coreml is not None:
+            return self._static_coreml.run_rec_probs_batch(crops_bgr)
+
+        assert self._engine is not None
+        rec_model = self._engine._load_rec_model()
+        vocab_size = len(rec_model.postprocess_op.character)
+
+        def _empty_out() -> RecProbOutput:
+            probs = np.zeros((1, max(1, vocab_size)), dtype=np.float32)
+            probs[0, 0] = 1.0
+            return RecProbOutput(
+                probs=probs,
+                valid_steps=1,
+                resized_w=1,
+                bucket_w=REC_WIDTH_BUCKETS[0],
+            )
+
+        outputs: list[RecProbOutput | None] = [None] * len(crops_bgr)
+        by_bucket: dict[int, list[tuple[int, np.ndarray, int]]] = {}
+        for idx, crop in enumerate(crops_bgr):
+            norm_crop = normalize_rec_crop_bgr(crop)
+            if norm_crop is None:
+                outputs[idx] = _empty_out()
+                continue
+            ch, cw = norm_crop.shape[:2]
+            resized_w = max(1, int(math.ceil(REC_IMG_HEIGHT * (cw / float(ch)))))
+            bucket_w = select_rec_width_bucket(resized_w)
+            rec_chw, actual_rw = preprocess_rec_chw(norm_crop, bucket_w, REC_IMG_HEIGHT)
+            by_bucket.setdefault(bucket_w, []).append((idx, rec_chw, actual_rw))
+
+        batch_num = max(1, int(rec_model.rec_batch_num))
+        for bucket_w, items in by_bucket.items():
+            for start in range(0, len(items), batch_num):
+                chunk = items[start : start + batch_num]
+                batch_tensor = np.stack([item[1] for item in chunk], axis=0).astype(
+                    np.float32
+                )
+                with self._cpu_lock:
+                    full_probs = rec_model.session(batch_tensor)
+                probs_arr = np.asarray(full_probs, dtype=np.float32)
+                max_t = int(probs_arr.shape[1])
+                for local_i, (orig_idx, _, actual_rw) in enumerate(chunk):
+                    vt = max(
+                        1,
+                        min(max_t, int(math.ceil(max_t * (actual_rw / float(bucket_w))))),
+                    )
+                    item_probs = np.ascontiguousarray(
+                        probs_arr[local_i, :vt], dtype=np.float32
+                    )
+                    outputs[orig_idx] = RecProbOutput(
+                        probs=item_probs,
+                        valid_steps=vt,
+                        resized_w=actual_rw,
+                        bucket_w=bucket_w,
+                    )
+
+        return [out if out is not None else _empty_out() for out in outputs]
 
     def _resolve_model_files(self) -> tuple[Path, Path, Path | None]:
         manifest_path = self.model_dir / "manifest.json"

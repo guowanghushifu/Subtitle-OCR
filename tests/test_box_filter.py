@@ -2,15 +2,29 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+import time
+
+import cv2
 import numpy as np
+from PIL import Image, ImageDraw, ImageFont
 
 from subtitle_ocr.core.box_filter import (
     BoxFeature,
     BoxVisualStats,
+    DetBox,
     SubtitleProfile,
     VerticalBand,
+    apply_watermark_zones,
+    build_det_box,
+    detect_static_watermark_zones,
+    edge_hash_distance,
     extract_box_visual_stats,
+    filter_moving_scene_boxes,
+    filter_post_rec_watermarks,
     fit_subtitle_profile,
+    fit_visual_subtitle_profile,
+    join_same_line_segments,
     profile_matched_min_confidence,
 )
 from subtitle_ocr.models import RoiRole
@@ -641,3 +655,601 @@ def test_symmetric_wrap_four_line_bilingual_tilt_dark_polarity_and_highlight_rej
     )
     assert dark_prof.filter_frame_boxes(dark_frames[0], 0.60)[0] == "黑字台词0"
     assert dark_prof.filter_frame_boxes([white_on_dark_noise], 0.60) == ("", 0.0)
+
+
+def _distinct_edge_hash(idx: int) -> int:
+    """Generate deterministic 64-bit edge hashes with >= 24-bit pairwise Hamming distance."""
+    # Walsh-like 8-bit spread across 8 bytes guarantees large separation across indices
+    patterns = (
+        0x0F0F0F0F0F0F0F0F,
+        0xF0F0F0F00F0F0F0F,
+        0x33333333CCCCCCCC,
+        0xCCCCCCCC33333333,
+        0x5555AAAA5555AAAA,
+        0xAAAA5555AAAA5555,
+        0x00FF00FF00FF00FF,
+        0xFF00FF00FF00FF00,
+        0x0000FFFFFFFF0000,
+        0xFFFF00000000FFFF,
+        0x0F0FF0F00F0FF0F0,
+        0xF0F00F0FF0F00F0F,
+        0x33CC33CC33CC33CC,
+        0xCC33CC33CC33CC33,
+        0x5A5A5A5AA5A5A5A5,
+        0xA5A5A5A55A5A5A5A,
+        0x123456789ABCDEF0,
+        0xFEDCBA9876543210,
+        0x0123456789ABCDEF,
+        0x1122334455667788,
+    )
+    if idx < len(patterns):
+        return patterns[idx]
+    val = ((idx + 1) * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+    return val
+
+
+def _make_det(
+    x1: float,
+    x2: float,
+    y1: float,
+    y2: float,
+    edge_hash: int = 0,
+    angle_deg: float = 0.0,
+    p95: float = 148.0,
+    p05: float = 6.0,
+    p50: float = 40.0,
+    grad95: float = 430.0,
+    fg_bgr: tuple[float, float, float] = (140.0, 141.0, 140.0),
+    sample_bgr: tuple[float, float, float] | None = None,
+    match_ratio: float = 0.25,
+    outline_score: float = 0.75,
+    roi_w: int = 1000,
+    roi_h: int = 200,
+) -> DetBox:
+    px1, px2 = x1 * roi_w, x2 * roi_w
+    py1, py2 = y1 * roi_h, y2 * roi_h
+    pts = np.array([[px1, py1], [px2, py1], [px2, py2], [px1, py2]], dtype=np.float32)
+
+    fg_arr = np.array(fg_bgr, dtype=np.float32)
+    other_arr = np.array(
+        sample_bgr if sample_bgr is not None else (20.0, 20.0, 20.0), dtype=np.float32
+    )
+    n_tot = 64
+    n_match = max(0, min(n_tot, int(round(n_tot * match_ratio))))
+    samples = np.empty((n_tot, 3), dtype=np.uint8)
+    if n_match > 0:
+        samples[:n_match] = np.clip(fg_arr, 0, 255).astype(np.uint8)
+    if n_match < n_tot:
+        samples[n_match:] = np.clip(other_arr, 0, 255).astype(np.uint8)
+
+    vis = BoxVisualStats(
+        p95=p95,
+        p05=p05,
+        p50=p50,
+        contrast=max(0.0, p95 - p05),
+        grad95=grad95,
+        light_fg_bgr=fg_arr,
+        dark_fg_bgr=np.array([15.0, 15.0, 15.0], dtype=np.float32),
+        pixel_samples=samples,
+        outline_score=outline_score,
+        edge_hash=edge_hash,
+    )
+    return DetBox(
+        box=pts,
+        x1=x1,
+        y1=y1,
+        x2=x2,
+        y2=y2,
+        cx=0.5 * (x1 + x2),
+        cy=0.5 * (y1 + y2),
+        bh=max(1e-4, y2 - y1),
+        bw=max(1e-4, x2 - x1),
+        angle_deg=angle_deg,
+        visual=vis,
+    )
+
+
+def _render_tight_text(text: str, bg: int = 20, fg: int = 240, outline: bool = True) -> np.ndarray:
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont = ImageFont.load_default()
+    for p in (
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/System/Library/Fonts/Helvetica.ttc",
+    ):
+        if Path(p).exists():
+            font = ImageFont.truetype(p, 40)
+            break
+    canvas = Image.new("RGB", (900, 120), (bg, bg, bg))
+    draw = ImageDraw.Draw(canvas)
+    sw = 3 if outline else 0
+    x1, y1, x2, y2 = draw.textbbox((24, 24), text, font=font, stroke_width=sw)
+    draw.text(
+        (24, 24),
+        text,
+        font=font,
+        fill=(fg, fg, fg),
+        stroke_width=sw,
+        stroke_fill=(0, 0, 0),
+    )
+    arr = cv2.cvtColor(np.array(canvas), cv2.COLOR_RGB2BGR)
+    return arr[max(0, y1) : y2, max(0, x1) : x2]
+
+
+def test_box_visual_stats_outline_edge_hash_and_det_box() -> None:
+    crop_a = _render_tight_text("今天天气真好", bg=20, fg=245, outline=True)
+    crop_a_bg = _render_tight_text("今天天气真好", bg=90, fg=245, outline=True)
+    crop_b = _render_tight_text("コーヒーを飲みます", bg=20, fg=245, outline=True)
+    blurred = cv2.GaussianBlur(crop_a, (11, 11), 3.5)
+    flat = np.full((48, 200, 3), 120, dtype=np.uint8)
+
+    vis_a = extract_box_visual_stats(crop_a, 0, 0, crop_a.shape[1], crop_a.shape[0])
+    vis_a_bg = extract_box_visual_stats(crop_a_bg, 0, 0, crop_a_bg.shape[1], crop_a_bg.shape[0])
+    vis_b = extract_box_visual_stats(crop_b, 0, 0, crop_b.shape[1], crop_b.shape[0])
+    vis_blur = extract_box_visual_stats(blurred, 0, 0, blurred.shape[1], blurred.shape[0])
+    vis_flat = extract_box_visual_stats(flat, 0, 0, flat.shape[1], flat.shape[0])
+
+    assert vis_a.outline_score > vis_blur.outline_score > vis_flat.outline_score == 0.0
+    assert 0 <= vis_a.edge_hash < (1 << 64)
+    assert vis_flat.edge_hash == 0
+    assert edge_hash_distance(vis_a.edge_hash, vis_a_bg.edge_hash) <= 8
+    assert edge_hash_distance(vis_a.edge_hash, vis_b.edge_hash) > 10
+
+    quad = np.array([[100, 20], [500, 20], [500, 100], [100, 100]], dtype=np.float32)
+    det = build_det_box(quad, roi_width=1000, roi_height=200, visual=vis_a)
+    assert det is not None
+    assert abs(det.cx - 0.30) < 1e-5
+    assert abs(det.cy - 0.30) < 1e-5
+    assert abs(det.bw - 0.40) < 1e-5
+    assert abs(det.bh - 0.40) < 1e-5
+    assert build_det_box(np.zeros((2, 2), dtype=np.float32), 1000, 200, vis_a) is None
+
+
+def test_dim1_filter_moving_scene_boxes_drops_panning_preserves_stationary() -> None:
+    # 5 frames at 5fps:
+    # - panning horizontal street sign (0.20 -> 0.28 across 5 frames)
+    # - vertically scrolling T-shirt text (0.15 -> 0.31 across 5 frames)
+    # - stationary burnt-in subtitle with tiny +/-0.001 jitter (frames 0..4)
+    # - brief 1-frame stationary subtitle on frame 2
+    # - oscillating stationary sign (+0.008 / -0.008)
+    frames: list[list[DetBox]] = []
+    timestamps = [0.0, 0.2, 0.4, 0.6, 0.8]
+    for i in range(5):
+        jitter = 0.001 if i % 2 == 0 else -0.001
+        osc = 0.008 if i % 2 == 0 else 0.0
+        row = [
+            # Panning street sign
+            _make_det(0.15 + 0.02 * i, 0.25 + 0.02 * i, 0.15, 0.40, edge_hash=_distinct_edge_hash(0)),
+            # Scrolling vertical sign
+            _make_det(0.75, 0.88, 0.10 + 0.04 * i, 0.22 + 0.04 * i, edge_hash=_distinct_edge_hash(1)),
+            # Stationary burnt-in subtitle
+            _make_det(0.35 + jitter, 0.65 + jitter, 0.62, 0.90, edge_hash=_distinct_edge_hash(2)),
+            # Non-monotonic jittering sign (not monotonic drift)
+            _make_det(0.05 + osc, 0.12 + osc, 0.50, 0.65, edge_hash=_distinct_edge_hash(3)),
+        ]
+        if i == 2:
+            # Brief 1-frame stationary subtitle must NEVER be dropped
+            row.append(_make_det(0.42, 0.58, 0.30, 0.55, edge_hash=_distinct_edge_hash(4)))
+        frames.append(row)
+
+    filtered = filter_moving_scene_boxes(frames, timestamps)
+    assert len(filtered) == 5
+    for i in range(5):
+        kept_hashes = {b.visual.edge_hash for b in filtered[i]}
+        assert _distinct_edge_hash(0) not in kept_hashes
+        assert _distinct_edge_hash(1) not in kept_hashes
+        assert _distinct_edge_hash(2) in kept_hashes
+        assert _distinct_edge_hash(3) in kept_hashes
+        if i == 2:
+            assert _distinct_edge_hash(4) in kept_hashes
+
+    # Left-aligned changing dialogue expanding right edge (x1 pinned) must NOT be dropped
+    left_expand = [
+        [_make_det(0.10, 0.16, 0.55, 0.85, edge_hash=_distinct_edge_hash(5))],
+        [_make_det(0.10, 0.30, 0.55, 0.85, edge_hash=_distinct_edge_hash(6))],
+        [_make_det(0.10, 0.48, 0.55, 0.85, edge_hash=_distinct_edge_hash(7))],
+    ]
+    kept_expand = filter_moving_scene_boxes(left_expand, [0.0, 0.2, 0.4])
+    assert [len(fb) for fb in kept_expand] == [1, 1, 1]
+
+
+def test_dim2_detect_and_apply_static_watermark_zones() -> None:
+    # 50 frames at 0.5s step = 25s total:
+    # - Top-right corner watermark at (0.78..0.95, 0.08..0.28) with constant edge_hash (dist <= 2)
+    # - Fixed subtitle region at (0.30..0.70, 0.55..0.88) cycling through 5 distinct edge_hash clusters
+    frames: list[list[DetBox]] = []
+    timestamps = [0.5 * i for i in range(50)]
+    wm_base = _distinct_edge_hash(0)
+    for i in range(50):
+        wm_hash = wm_base ^ (0b11 if i % 2 else 0)  # Hamming dist <= 2
+        dlg_hash = _distinct_edge_hash(1 + (i // 10))  # 5 distinct clusters
+        jx = 0.002 if i % 2 else 0.0
+        frames.append(
+            [
+                _make_det(0.78 + jx, 0.95 + jx, 0.08, 0.28, edge_hash=wm_hash),
+                _make_det(0.30, 0.70, 0.55, 0.88, edge_hash=dlg_hash),
+            ]
+        )
+
+    zones = detect_static_watermark_zones(frames, timestamps)
+    assert len(zones) == 1
+    zx1, zy1, zx2, zy2 = zones[0]
+    assert 0.75 <= zx1 <= 0.81 and 0.92 <= zx2 <= 0.98
+
+    cleaned = apply_watermark_zones(frames, zones)
+    assert all(len(fb) == 1 for fb in cleaned)
+    assert all(fb[0].cx < 0.60 for fb in cleaned)
+
+    # Short cue (< 20s and < 40 frames) must NOT be flagged even at 100% coverage
+    short_frames = [
+        [_make_det(0.30, 0.70, 0.55, 0.88, edge_hash=wm_base)] for _ in range(20)
+    ]
+    assert detect_static_watermark_zones(short_frames, [0.2 * i for i in range(20)]) == []
+
+    # High-coverage (>= 0.35) with >= 40 frames AND covered_dur >= 20s IS flagged even with flicker
+    cov_frames: list[list[DetBox]] = []
+    for i in range(130):
+        row = [_make_det(0.30, 0.70, 0.55, 0.88, edge_hash=_distinct_edge_hash(1 + (i // 13)))]
+        if i % 5 != 0:  # 104 frames (20.8s >= 20s), coverage = 0.80 >= 0.35, max unbroken run = 0.8s
+            row.append(_make_det(0.04, 0.18, 0.08, 0.25, edge_hash=wm_base))
+        cov_frames.append(row)
+    cov_zones = detect_static_watermark_zones(cov_frames, [0.2 * i for i in range(130)])
+    assert len(cov_zones) == 1
+    assert cov_zones[0][2] < 0.25
+
+    # Repro cases from Dim 2 audit:
+    # (1) 9s wide cue (bw=0.62) + 4x 3s short centered replies (bw=0.16..0.22) in 25s -> 0 removed
+    # (2) 12s wide cue + 4x 4s short centered replies in 28s -> 0 removed
+    for long_sec, reply_sec in ((9.0, 3.0), (12.0, 4.0)):
+        n_long = int(round(long_sec * 5))
+        n_rep = int(round(reply_sec * 5))
+        seq: list[list[DetBox]] = []
+        for _ in range(n_long):
+            seq.append([_make_det(0.19, 0.81, 0.58, 0.88, edge_hash=_distinct_edge_hash(0))])
+        for r_idx in range(4):
+            bw = 0.16 + 0.02 * r_idx
+            x1 = 0.50 - 0.5 * bw
+            x2 = 0.50 + 0.5 * bw
+            for _ in range(n_rep):
+                seq.append([_make_det(x1, x2, 0.58, 0.88, edge_hash=_distinct_edge_hash(1 + r_idx))])
+        ts_seq = [0.2 * i for i in range(len(seq))]
+        z_seq = detect_static_watermark_zones(seq, ts_seq)
+        assert z_seq == []
+        out_seq = apply_watermark_zones(seq, z_seq)
+        assert sum(len(fb) for fb in out_seq) == len(seq)
+
+    # (3) 22s wide cue (bw=0.62) + 4x 4s short centered replies in 38s:
+    # wide cue may flag its own wide zone, but mutual match MUST keep all 80 short replies
+    seq_22: list[list[DetBox]] = []
+    for _ in range(110):
+        seq_22.append([_make_det(0.19, 0.81, 0.58, 0.88, edge_hash=_distinct_edge_hash(0))])
+    for r_idx in range(4):
+        bw = 0.16 + 0.02 * r_idx
+        x1 = 0.50 - 0.5 * bw
+        x2 = 0.50 + 0.5 * bw
+        for _ in range(20):
+            seq_22.append([_make_det(x1, x2, 0.58, 0.88, edge_hash=_distinct_edge_hash(1 + r_idx))])
+    ts_22 = [0.2 * i for i in range(len(seq_22))]
+    z_22 = detect_static_watermark_zones(seq_22, ts_22)
+    out_22 = apply_watermark_zones(seq_22, z_22)
+    assert sum(len(fb) for fb in out_22[110:]) == 80
+
+
+def test_dim3_visual_profile_cn_en_cn_jp_furigana_and_det_filtering() -> None:
+    white_bgr = (245.0, 245.0, 245.0)
+    gold_bgr = (10.0, 155.0, 225.0)
+
+    # 1) CN (white) + EN (warm yellow) bilingual + 40-frame constant corner watermark
+    bi_frames: list[list[DetBox]] = []
+    for i in range(40):
+        row = [
+            _make_det(0.78, 0.96, 0.08, 0.30, edge_hash=_distinct_edge_hash(0), p95=245.0, p05=10.0, grad95=540.0, fg_bgr=white_bgr)
+        ]
+        if i < 8:
+            row.extend(
+                [
+                    _make_det(0.30, 0.70, 0.14, 0.44, edge_hash=_distinct_edge_hash(1 + i), p95=245.0, p05=10.0, grad95=520.0, fg_bgr=white_bgr),
+                    _make_det(0.26, 0.74, 0.56, 0.84, edge_hash=_distinct_edge_hash(10 + i), p95=158.0, p05=12.0, grad95=450.0, fg_bgr=gold_bgr),
+                ]
+            )
+        bi_frames.append(row)
+
+    prof = fit_visual_subtitle_profile(RoiRole.MAIN, bi_frames, [0.2 * i for i in range(40)])
+    assert prof is not None
+    assert len(prof.bands) == 2
+    assert prof.align_mode == "center"
+
+    # match_band_index works on DetBox and respects near-square 1-2 char angle relaxation
+    cn_box = _make_det(0.32, 0.68, 0.14, 0.44, edge_hash=_distinct_edge_hash(1), p95=245.0, p05=10.0, grad95=520.0, fg_bgr=white_bgr)
+    en_box = _make_det(0.28, 0.72, 0.56, 0.84, edge_hash=_distinct_edge_hash(10), p95=158.0, p05=12.0, grad95=450.0, fg_bgr=gold_bgr)
+    tilted_one_char = _make_det(0.48, 0.52, 0.14, 0.44, angle_deg=14.0, p95=245.0, p05=10.0, grad95=520.0, fg_bgr=white_bgr)
+    tilted_prop = _make_det(0.35, 0.65, 0.14, 0.44, angle_deg=14.0, p95=245.0, p05=10.0, grad95=520.0, fg_bgr=white_bgr)
+    offcolor_noise = _make_det(
+        0.30, 0.70, 0.56, 0.84, p95=105.0, p05=35.0, grad95=200.0, fg_bgr=(210.0, 100.0, 30.0), sample_bgr=(210.0, 100.0, 30.0), match_ratio=0.0
+    )
+
+    assert prof.match_band_index(cn_box) == 0
+    assert prof.match_band_index(en_box) == 1
+    assert prof.match_band_index(tilted_one_char) == 0
+    assert prof.match_band_index(tilted_prop) is None
+    assert prof.match_band_index(offcolor_noise) is None
+
+    # filter_det_boxes keeps bilingual bands, drops off-center watermark, rescues wide-spaced centered cue
+    grouped = prof.filter_det_boxes([cn_box, en_box, bi_frames[0][0], offcolor_noise])
+    assert list(grouped.keys()) == [0, 1]
+    assert grouped[0] == [cn_box]
+    assert grouped[1] == [en_box]
+
+    wide_left = _make_det(0.20, 0.40, 0.14, 0.44, p95=245.0, p05=10.0, grad95=520.0, fg_bgr=white_bgr)
+    wide_right = _make_det(0.60, 0.80, 0.14, 0.44, p95=245.0, p05=10.0, grad95=520.0, fg_bgr=white_bgr)
+    rescued = prof.filter_det_boxes([wide_left, wide_right])
+    assert len(rescued[0]) == 2
+
+    # 2) CN + JP bilingual with tiny furigana above JP (bh = 0.10 < 0.35 * 0.40) -> furigana rejected
+    jp_frames: list[list[DetBox]] = []
+    for i in range(8):
+        jp_frames.append(
+            [
+                # Tiny furigana boxes (2 per frame, bh=0.10)
+                _make_det(0.32, 0.40, 0.04, 0.14, edge_hash=_distinct_edge_hash(20 + i), p95=240.0, p05=10.0, grad95=500.0, fg_bgr=white_bgr),
+                _make_det(0.54, 0.62, 0.04, 0.14, edge_hash=_distinct_edge_hash(30 + i), p95=240.0, p05=10.0, grad95=500.0, fg_bgr=white_bgr),
+                # Main Japanese band (bh=0.40)
+                _make_det(0.28, 0.72, 0.18, 0.58, edge_hash=_distinct_edge_hash(i), p95=245.0, p05=10.0, grad95=520.0, fg_bgr=white_bgr),
+                # Secondary Chinese/English band (bh=0.28)
+                _make_det(0.32, 0.68, 0.64, 0.92, edge_hash=_distinct_edge_hash(10 + i), p95=245.0, p05=10.0, grad95=500.0, fg_bgr=white_bgr),
+            ]
+        )
+
+    jp_prof = fit_visual_subtitle_profile(RoiRole.MAIN, jp_frames)
+    assert jp_prof is not None
+    assert len(jp_prof.bands) == 2
+    assert all(b.bh >= 0.25 for b in jp_prof.bands)
+    kept_jp = jp_prof.filter_det_boxes(jp_frames[0])
+    assert len(kept_jp) == 2
+    assert sum(len(v) for v in kept_jp.values()) == 2  # Both furigana boxes dropped
+
+    # Realistic 0.45x furigana ruby sitting directly above main JP kanji (bh=0.18 vs 0.40)
+    ruby_frames: list[list[DetBox]] = []
+    for i in range(8):
+        ruby_frames.append(
+            [
+                _make_det(0.34, 0.48, 0.14, 0.32, edge_hash=_distinct_edge_hash(20 + i), p95=240.0, p05=10.0, grad95=500.0, fg_bgr=white_bgr),
+                _make_det(0.28, 0.72, 0.36, 0.76, edge_hash=_distinct_edge_hash(i), p95=245.0, p05=10.0, grad95=520.0, fg_bgr=white_bgr),
+            ]
+        )
+    ruby_prof = fit_visual_subtitle_profile(RoiRole.MAIN, ruby_frames)
+    assert ruby_prof is not None
+    assert len(ruby_prof.bands) == 1
+    kept_ruby = ruby_prof.filter_det_boxes(ruby_frames[0])
+    assert sum(len(v) for v in kept_ruby.values()) == 1
+
+    # Single-cluster static data returns None
+    static_only = [[_make_det(0.30, 0.70, 0.20, 0.80, edge_hash=_distinct_edge_hash(0))] for _ in range(15)]
+    assert fit_visual_subtitle_profile(RoiRole.MAIN, static_only) is None
+
+    # 3) JP + EN where smaller EN dominates primary (10 frames) and JP (6 frames) + furigana (6 frames) co-occur
+    jp_en_frames: list[list[DetBox]] = []
+    for i in range(10):
+        row = [
+            _make_det(0.26, 0.74, 0.62, 0.88, edge_hash=_distinct_edge_hash(i), p95=245.0, p05=10.0, grad95=520.0, fg_bgr=white_bgr)
+        ]
+        if i < 6:
+            row.extend(
+                [
+                    _make_det(0.30, 0.70, 0.16, 0.56, edge_hash=_distinct_edge_hash(12 + i), p95=245.0, p05=10.0, grad95=520.0, fg_bgr=white_bgr),
+                    _make_det(0.35, 0.45, 0.03, 0.13, edge_hash=_distinct_edge_hash(20 + i), p95=240.0, p05=10.0, grad95=500.0, fg_bgr=white_bgr),
+                ]
+            )
+        jp_en_frames.append(row)
+    jp_en_prof = fit_visual_subtitle_profile(RoiRole.MAIN, jp_en_frames)
+    assert jp_en_prof is not None
+    assert len(jp_en_prof.bands) == 2
+    assert len(jp_en_prof.filter_det_boxes(jp_en_frames[0])) == 2
+
+    # 4) Symmetric 1/2-line wrap via DetBox
+    sym_det: list[list[DetBox]] = []
+    for i in range(6):
+        sym_det.append([_make_det(0.30, 0.70, 0.35, 0.65, edge_hash=_distinct_edge_hash(i))])
+    for i in range(4):
+        sym_det.append(
+            [
+                _make_det(0.28, 0.72, 0.14, 0.42, edge_hash=_distinct_edge_hash(10 + 2 * i)),
+                _make_det(0.28, 0.72, 0.58, 0.86, edge_hash=_distinct_edge_hash(11 + 2 * i)),
+            ]
+        )
+    sym_det_prof = fit_visual_subtitle_profile(RoiRole.MAIN, sym_det)
+    assert sym_det_prof is not None
+    assert len(sym_det_prof.bands) == 3
+
+    # 5) Dark-on-light polarity via DetBox
+    dark_det: list[list[DetBox]] = []
+    for i in range(8):
+        d = _make_det(
+            0.30,
+            0.70,
+            0.20,
+            0.80,
+            edge_hash=_distinct_edge_hash(i),
+            p95=185.0,
+            p05=15.0,
+            p50=170.0,
+            grad95=450.0,
+            fg_bgr=(175.0, 175.0, 175.0),
+            sample_bgr=(170.0, 170.0, 170.0),
+            match_ratio=0.0,
+        )
+        d.visual.dark_fg_bgr = np.array([15.0, 15.0, 15.0], dtype=np.float32)
+        d.visual.pixel_samples[:16] = np.array([15, 15, 15], dtype=np.uint8)
+        dark_det.append([d])
+    dark_det_prof = fit_visual_subtitle_profile(RoiRole.MAIN, dark_det)
+    assert dark_det_prof is not None
+    assert dark_det_prof.polarity == "dark"
+
+
+def test_dim4_filter_post_rec_watermarks() -> None:
+    prof = SubtitleProfile(
+        role=RoiRole.MAIN,
+        bands=[VerticalBand(cy=0.50, bh=0.35, count=10)],
+        align_mode="center",
+        align_anchor=0.50,
+        align_tol=0.10,
+        polarity="light",
+        med_p95=240.0,
+        med_p05=10.0,
+        med_con=230.0,
+        med_grad95=500.0,
+    )
+
+    events: list[tuple[tuple[float, float, float, float], str]] = []
+    for i in range(8):
+        events.append(((0.30, 0.20, 0.70, 0.80), f"第{i}句正常台词"))
+    for i in range(6):
+        events.append(((0.78, 0.05, 0.96, 0.22), "CCTV-6"))
+
+    dropped_with_prof = filter_post_rec_watermarks(events, profile=prof)
+    dropped_no_prof = filter_post_rec_watermarks(events, profile=None)
+    assert dropped_with_prof == set(range(8, 14))
+    assert dropped_no_prof == set(range(8, 14))
+
+    # Centered repeated subtitle on anchor is NEVER flagged
+    centered_repeats = [((0.30, 0.20, 0.70, 0.80), f"台词{i}") for i in range(8)] + [
+        ((0.44, 0.20, 0.56, 0.80), "谢谢") for _ in range(6)
+    ]
+    assert filter_post_rec_watermarks(centered_repeats, profile=prof) == set()
+    assert filter_post_rec_watermarks(centered_repeats, profile=None) == set()
+
+    # Fewer than 5 repeats -> not flagged; < 35% (5 of 20) -> not flagged
+    few_corner = events[:8] + events[8:12]
+    assert filter_post_rec_watermarks(few_corner, profile=prof) == set()
+    low_ratio = [((0.30, 0.20, 0.70, 0.80), f"台词{i}") for i in range(15)] + [
+        ((0.78, 0.05, 0.96, 0.22), "CCTV-6") for _ in range(5)
+    ]
+    assert filter_post_rec_watermarks(low_ratio, profile=prof) == set()
+
+    # Left-aligned short repeated cue with profile=None must NOT be misclassified as corner watermark
+    left_dialogue = [((0.10, 0.20, 0.45 + 0.03 * i, 0.80), f"左对齐台词{i}") for i in range(8)] + [
+        ((0.10, 0.20, 0.18, 0.80), "是的") for _ in range(6)
+    ]
+    assert filter_post_rec_watermarks(left_dialogue, profile=None) == set()
+
+
+def test_join_same_line_segments_japanese_chinese_english() -> None:
+    # Compact Japanese Hiragana + Katakana + Kanji when gap < 0.22 * avg_h (e.g. 0.18 * 40 = 7.2)
+    assert join_same_line_segments([(0.0, 120.0, 40.0, "コーヒーを"), (127.0, 240.0, 40.0, "飲みます")]) == "コーヒーを飲みます"
+    assert join_same_line_segments([(0.0, 80.0, 40.0, "減塩"), (87.0, 200.0, 40.0, "しょうゆ")]) == "減塩しょうゆ"
+    assert join_same_line_segments([(0.0, 30.0, 40.0, "「"), (36.0, 90.0, 40.0, "はい"), (96.0, 120.0, 40.0, "」")]) == "「はい」"
+
+    # Wide speaker space preserved when gap >= 0.22 * avg_h (e.g. 0.30 * 40 = 12.0)
+    assert join_same_line_segments([(0.0, 140.0, 40.0, "こんにちは"), (152.0, 220.0, 40.0, "世界")]) == "こんにちは 世界"
+    assert join_same_line_segments([(0.0, 80.0, 40.0, "你好"), (92.0, 172.0, 40.0, "世界")]) == "你好 世界"
+
+    # English & mixed JP/CN + ASCII
+    assert join_same_line_segments([(0.0, 80.0, 32.0, "Hello"), (92.0, 180.0, 32.0, "World")]) == "Hello World"
+    assert join_same_line_segments([(0.0, 80.0, 32.0, "すごい"), (81.0, 95.0, 32.0, "!")]) == "すごい!"
+    assert join_same_line_segments([(0.0, 60.0, 40.0, "100"), (62.0, 95.0, 40.0, "円")]) == "100円"
+    assert join_same_line_segments([(0.0, 120.0, 40.0, "你好世界"), (135.0, 210.0, 40.0, "Hello")]) == "你好世界 Hello"
+
+
+def test_4d_filters_scale_linearly_on_13500_frames() -> None:
+    rng = np.random.default_rng(42)
+    n_frames = 13500
+    sub_hashes_top = [int(v) for v in rng.integers(1, (1 << 63) - 1, size=n_frames // 20, dtype=np.uint64)]
+    sub_hashes_bot = [int(v) for v in rng.integers(1, (1 << 63) - 1, size=n_frames // 20, dtype=np.uint64)]
+    wm_hash = int(rng.integers(1, (1 << 63) - 1, size=1, dtype=np.uint64)[0])
+    noise_cys = rng.uniform(0.05, 0.95, size=(n_frames, 4))
+    noise_cxs = rng.uniform(0.08, 0.92, size=(n_frames, 4))
+    noise_hashes = rng.integers(1, (1 << 63) - 1, size=(n_frames, 4), dtype=np.uint64)
+
+    sub_top = [
+        _make_det(0.30, 0.70, 0.18, 0.44, edge_hash=h) for h in sub_hashes_top
+    ]
+    sub_bot = [
+        _make_det(0.28, 0.72, 0.58, 0.84, edge_hash=h) for h in sub_hashes_bot
+    ]
+    wm_box = _make_det(0.82, 0.96, 0.05, 0.22, edge_hash=wm_hash)
+
+    scene_fg = np.array([60.0, 80.0, 140.0], dtype=np.float32)
+    dark_fg = np.array([15.0, 15.0, 15.0], dtype=np.float32)
+    scene_samples = np.full((64, 3), 60, dtype=np.uint8)
+    white_vis = _make_det(0.10, 0.20, 0.10, 0.20, edge_hash=1).visual
+
+    def _noise_det(cx: float, cy: float, h: int, *, crisp_white: bool = False) -> DetBox:
+        x1 = max(0.0, cx - 0.06)
+        x2 = min(1.0, cx + 0.06)
+        y1 = max(0.0, cy - 0.08)
+        y2 = min(1.0, cy + 0.08)
+        pts = np.array([[x1 * 1000, y1 * 200], [x2 * 1000, y1 * 200], [x2 * 1000, y2 * 200], [x1 * 1000, y2 * 200]], dtype=np.float32)
+        if crisp_white:
+            vis = BoxVisualStats(
+                p95=white_vis.p95,
+                p05=white_vis.p05,
+                p50=white_vis.p50,
+                contrast=white_vis.contrast,
+                grad95=white_vis.grad95,
+                light_fg_bgr=white_vis.light_fg_bgr,
+                dark_fg_bgr=dark_fg,
+                pixel_samples=white_vis.pixel_samples,
+                v_p95=white_vis.v_p95,
+                outline_score=white_vis.outline_score,
+                edge_hash=h,
+            )
+        else:
+            vis = BoxVisualStats(
+                p95=72.0,
+                p05=36.0,
+                p50=52.0,
+                contrast=36.0,
+                grad95=120.0,
+                light_fg_bgr=scene_fg,
+                dark_fg_bgr=dark_fg,
+                pixel_samples=scene_samples,
+                v_p95=80.0,
+                outline_score=0.15,
+                edge_hash=h,
+            )
+        return DetBox(box=pts, x1=x1, y1=y1, x2=x2, y2=y2, cx=cx, cy=cy, bh=y2 - y1, bw=x2 - x1, angle_deg=0.0, visual=vis)
+
+    frames_scene = [
+        [
+            sub_top[i // 20],
+            sub_bot[i // 20],
+            _noise_det(float(noise_cxs[i, 0]), float(noise_cys[i, 0]), int(noise_hashes[i, 0])),
+            _noise_det(float(noise_cxs[i, 1]), float(noise_cys[i, 1]), int(noise_hashes[i, 1])),
+            _noise_det(float(noise_cxs[i, 2]), float(noise_cys[i, 2]), int(noise_hashes[i, 2])),
+            _noise_det(float(noise_cxs[i, 3]), float(noise_cys[i, 3]), int(noise_hashes[i, 3])),
+        ]
+        for i in range(n_frames)
+    ]
+    for i in range(125):
+        frames_scene[i].append(wm_box)
+    timestamps = [0.2 * i for i in range(n_frames)]
+
+    t0 = time.perf_counter()
+    f1 = filter_moving_scene_boxes(frames_scene, timestamps)
+    zones = detect_static_watermark_zones(f1, timestamps)
+    f2 = apply_watermark_zones(f1, zones)
+    prof = fit_visual_subtitle_profile(RoiRole.MAIN, f2, timestamps)
+    elapsed_scene = time.perf_counter() - t0
+
+    assert len(zones) == 1
+    assert prof is not None
+    assert len(prof.bands) == 2
+    assert elapsed_scene < 2.0, f"13500-frame 4D pipeline took too long: {elapsed_scene:.2f}s"
+
+    # Stress Pass A + alignment clustering with 54,000 high-contrast unique-hash noise boxes
+    frames_hard = [
+        [
+            sub_top[i // 20],
+            sub_bot[i // 20],
+            _noise_det(float(noise_cxs[i, 0]), float(noise_cys[i, 0]), int(noise_hashes[i, 0]), crisp_white=True),
+            _noise_det(float(noise_cxs[i, 1]), float(noise_cys[i, 1]), int(noise_hashes[i, 1]), crisp_white=True),
+            _noise_det(float(noise_cxs[i, 2]), float(noise_cys[i, 2]), int(noise_hashes[i, 2]), crisp_white=True),
+            _noise_det(float(noise_cxs[i, 3]), float(noise_cys[i, 3]), int(noise_hashes[i, 3]), crisp_white=True),
+        ]
+        for i in range(n_frames)
+    ]
+    t1 = time.perf_counter()
+    prof_hard = fit_visual_subtitle_profile(RoiRole.MAIN, frames_hard, timestamps)
+    elapsed_hard = time.perf_counter() - t1
+    assert prof_hard is not None
+    assert len(prof_hard.bands) >= 2
+    assert elapsed_hard < 2.0, f"13500-frame fit_visual_subtitle_profile took too long: {elapsed_hard:.2f}s"

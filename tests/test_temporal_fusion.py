@@ -1,0 +1,366 @@
+"""Unit tests for consensus line boxes, temporal background suppression, and CTC fusion."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import time
+
+import cv2
+import numpy as np
+
+from subtitle_ocr.core.temporal_fusion import (
+    AlignedLineViews,
+    ConsensusLineBox,
+    compute_consensus_line_boxes,
+    fuse_aligned_ctc_probs,
+    synthesize_aligned_line_views,
+)
+
+
+@dataclass(slots=True)
+class _FakeDetBox:
+    box: np.ndarray
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    cx: float
+    cy: float
+    bh: float
+    bw: float
+
+
+@dataclass(slots=True)
+class _FakeRecProbOutput:
+    probs: np.ndarray
+    valid_steps: int
+    resized_w: int
+    bucket_w: int
+
+
+def _make_det_box(px1: float, py1: float, px2: float, py2: float, rw: int, rh: int) -> _FakeDetBox:
+    quad = np.array(
+        [[px1, py1], [px2, py1], [px2, py2], [px1, py2]],
+        dtype=np.float32,
+    )
+    nx1 = px1 / float(rw)
+    ny1 = py1 / float(rh)
+    nx2 = px2 / float(rw)
+    ny2 = py2 / float(rh)
+    return _FakeDetBox(
+        box=quad,
+        x1=nx1,
+        y1=ny1,
+        x2=nx2,
+        y2=ny2,
+        cx=0.5 * (nx1 + nx2),
+        cy=0.5 * (ny1 + ny2),
+        bh=ny2 - ny1,
+        bw=nx2 - nx1,
+    )
+
+
+def test_compute_consensus_line_boxes_clustering_padding_clamping_and_order() -> None:
+    rw, rh = 1000, 200
+    # Band 1 (top, e.g. Chinese line) split into 2 tight sub-boxes (gap 0.03 <= 0.08)
+    # Band 0 (bottom, e.g. dual speaker) split by wide gap (0.35 > 0.08)
+    frames = [
+        {
+            0: [
+                _make_det_box(50, 140, 250, 178, rw, rh),
+                _make_det_box(600, 142, 900, 180, rw, rh),
+            ],
+            1: [
+                _make_det_box(300, 30, 480, 70, rw, rh),
+                _make_det_box(510, 32, 700, 72, rw, rh),  # gap = 0.03 <= 0.08 -> same cluster
+            ],
+        },
+        {
+            0: [
+                _make_det_box(52, 142, 252, 180, rw, rh),
+                _make_det_box(598, 140, 898, 178, rw, rh),
+            ],
+            1: [
+                _make_det_box(302, 28, 702, 70, rw, rh),
+            ],
+        },
+        {
+            0: [
+                _make_det_box(48, 138, 248, 176, rw, rh),
+                _make_det_box(602, 144, 902, 182, rw, rh),
+            ],
+            1: [
+                _make_det_box(298, 30, 698, 70, rw, rh),
+            ],
+        },
+    ]
+
+    consensus = compute_consensus_line_boxes(
+        frames,
+        roi_width=rw,
+        roi_height=rh,
+        band_polarities={0: "light", 1: "dark"},
+    )
+    assert len(consensus) == 3
+    # Top line (band 1) comes first
+    assert consensus[0] == ConsensusLineBox(
+        band_idx=1, line_order=0, x1=296, y1=28, x2=704, y2=72, polarity="dark"
+    )
+    # Bottom dual-speaker row ordered left-to-right
+    assert consensus[1] == ConsensusLineBox(
+        band_idx=0, line_order=1, x1=46, y1=138, x2=254, y2=180, polarity="light"
+    )
+    assert consensus[2] == ConsensusLineBox(
+        band_idx=0, line_order=2, x1=596, y1=140, x2=904, y2=182, polarity="light"
+    )
+
+    # Edge clamping + min 4px size near top-left and bottom-right boundaries
+    tiny_frames = [
+        {
+            0: [
+                _make_det_box(0, 0, 1, 1, 100, 50),
+                _make_det_box(99, 49, 100, 50, 100, 50),
+            ]
+        }
+    ]
+    tiny_res = compute_consensus_line_boxes(tiny_frames, roi_width=100, roi_height=50)
+    assert len(tiny_res) == 2
+    for b in tiny_res:
+        assert 0 <= b.x1 < b.x2 <= 100
+        assert 0 <= b.y1 < b.y2 <= 50
+        assert (b.x2 - b.x1) >= 4
+        assert (b.y2 - b.y1) >= 4
+
+
+def test_compute_consensus_line_boxes_drops_minority_occlusion_fragment() -> None:
+    rw, rh = 1000, 120
+    frames = [
+        {0: [_make_det_box(200, 20, 800, 70, rw, rh)]},
+        {0: [_make_det_box(200, 20, 800, 70, rw, rh)]},
+        {0: [_make_det_box(200, 20, 800, 70, rw, rh)]},
+        # Single frame split by mid-sentence occlusion (gap 0.15 > 0.08)
+        {
+            0: [
+                _make_det_box(200, 20, 400, 70, rw, rh),
+                _make_det_box(550, 20, 800, 70, rw, rh),
+            ]
+        },
+    ]
+    res = compute_consensus_line_boxes(frames, roi_width=rw, roi_height=rh)
+    assert len(res) == 1
+    assert res[0].x1 == 196 and res[0].x2 == 804
+
+
+def test_compute_consensus_line_boxes_5000_frames_linear_perf() -> None:
+    rw, rh = 1920, 200
+    box = _make_det_box(400, 50, 1500, 100, rw, rh)
+    frames = [{0: [box]} for _ in range(5000)]
+
+    t0 = time.perf_counter()
+    res = compute_consensus_line_boxes(frames, roi_width=rw, roi_height=rh)
+    elapsed = time.perf_counter() - t0
+
+    assert len(res) == 1
+    assert res[0] == ConsensusLineBox(
+        band_idx=0, line_order=0, x1=396, y1=48, x2=1504, y2=102, polarity="light"
+    )
+    assert elapsed < 1.0
+
+
+def test_synthesize_aligned_line_views_k1_k2_moving_bg_and_static_bg() -> None:
+    line_box = ConsensusLineBox(band_idx=0, line_order=0, x1=20, y1=10, x2=180, y2=58, polarity="light")
+
+    # Build static bright subtitle stroke mask inside [10:58, 20:180]
+    base_roi = np.zeros((70, 200, 3), dtype=np.uint8)
+    cv2.putText(base_roi, "TEST 123", (30, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2)
+    text_mask = base_roi[10:58, 20:180, 0] > 180
+
+    # K == 1 and K == 2
+    v1 = synthesize_aligned_line_views([base_roi], line_box)
+    assert len(v1.views) == 1 and v1.weights == [1.0] and v1.has_cleaned_view is False
+    assert v1.views[0].shape == (48, 160, 3)
+
+    v2 = synthesize_aligned_line_views([base_roi, base_roi], line_box)
+    assert len(v2.views) == 2 and v2.weights == [0.5, 0.5] and v2.has_cleaned_view is False
+
+    # K == 7 with moving panning striped background -> clean_crop removes moving bg everywhere
+    moving_frames: list[np.ndarray] = []
+    yy, xx = np.mgrid[0:70, 0:200]
+    for k in range(7):
+        pattern = (((xx + k * 17) // 14) % 2) == 0
+        frame = np.where(pattern[..., None], np.uint8(210), np.uint8(40))
+        frame = np.repeat(frame, 3, axis=2)
+        # Re-stamp static white text with dark border so text pixels stay stationary
+        cv2.putText(frame, "TEST 123", (30, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (10, 10, 10), 4)
+        cv2.putText(frame, "TEST 123", (30, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (250, 250, 250), 2)
+        moving_frames.append(frame)
+
+    aligned_moving: AlignedLineViews = synthesize_aligned_line_views(moving_frames, line_box)
+    assert aligned_moving.has_cleaned_view is True
+    assert len(aligned_moving.views) == 5
+    assert abs(sum(aligned_moving.weights) - 1.0) < 1e-6
+    assert np.allclose(aligned_moving.weights, [0.30, 0.25, 0.18, 0.15, 0.12])
+    for view in aligned_moving.views:
+        assert view.shape == (48, 160, 3)
+
+    clean_crop = aligned_moving.views[0]
+    # Static bright text stays bright (> 200), while distant moving background collapses toward (28,28,28)
+    assert float(np.mean(clean_crop[text_mask])) > 200.0
+    bg_strip = clean_crop[:4, :]  # far from text baseline
+    assert float(np.max(np.abs(bg_strip.astype(np.float32) - 28.0))) < 5.0
+
+    # Dark polarity moves background toward (228, 228, 228)
+    dark_box = ConsensusLineBox(band_idx=0, line_order=0, x1=20, y1=10, x2=180, y2=58, polarity="dark")
+    dark_frames: list[np.ndarray] = []
+    for k in range(5):
+        pattern = (((xx + k * 6) // 14) % 2) == 0
+        frame = np.where(pattern[..., None], np.uint8(210), np.uint8(50))
+        frame = np.repeat(frame, 3, axis=2)
+        cv2.putText(frame, "DARK", (40, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (20, 20, 20), 2)
+        dark_frames.append(frame)
+    aligned_dark = synthesize_aligned_line_views(dark_frames, dark_box)
+    assert aligned_dark.has_cleaned_view is True
+    assert float(np.max(np.abs(aligned_dark.views[0][:4, :].astype(np.float32) - 228.0))) < 5.0
+
+    # Static-camera protection: low spread (< 12) preserves original background & skips clean_crop
+    static_frames: list[np.ndarray] = []
+    for k in range(6):
+        frame = np.full((70, 200, 3), 90 + (k % 2), dtype=np.uint8)
+        cv2.putText(frame, "STATIC", (30, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (245, 245, 245), 2)
+        static_frames.append(frame)
+    aligned_static = synthesize_aligned_line_views(static_frames, line_box)
+    assert aligned_static.has_cleaned_view is False
+    assert len(aligned_static.views) == 4
+    assert np.allclose(aligned_static.weights, [0.40, 0.25, 0.20, 0.15])
+    # Background stays around original 90 (NOT replaced with 28)
+    assert float(np.mean(aligned_static.views[0][:4, :40])) > 80.0
+
+    # Uniform subsampling when len > max_frames
+    many = [static_frames[0]] * 20
+    sub_res = synthesize_aligned_line_views(many, line_box, max_frames=5)
+    assert sub_res.has_cleaned_view is False
+    assert len(sub_res.views) == 4
+
+
+def _build_ctc_probs(
+    char_to_idx: dict[str, int],
+    vocab_size: int,
+    seq_tokens: list[tuple[str, dict[str, float]]],
+    pad_steps: int = 24,
+) -> np.ndarray:
+    """Build (T, V) probability matrix where each step specifies distribution overrides."""
+    probs = np.zeros((pad_steps, vocab_size), dtype=np.float32)
+    probs[:, 0] = 0.99
+    for t, (primary, overrides) in enumerate(seq_tokens):
+        row = np.zeros(vocab_size, dtype=np.float32)
+        for ch, p in overrides.items():
+            row[char_to_idx[ch]] = p
+        if primary not in overrides:
+            rem = max(0.0, 1.0 - float(row.sum()))
+            row[char_to_idx[primary]] = rem
+        probs[t] = row
+    return probs
+
+
+def test_fuse_aligned_ctc_probs_flips_misread_and_truncates_valid_steps() -> None:
+    # Vocab: blank + "哪个是减減盐的酱油啊" + space
+    chars = ["blank", "哪", "个", "是", "减", "減", "盐", "的", "酱", "油", "啊", " "]
+    c2i = {c: i for i, c in enumerate(chars)}
+    vocab_size = len(chars)
+
+    # Construct 9-char cue "哪个是减盐的酱油啊" over 18 timesteps (alternating blank to avoid collapse)
+    base_chars = list("哪个是减盐的酱油啊")
+    seq_good: list[tuple[str, dict[str, float]]] = []
+    seq_noisy: list[tuple[str, dict[str, float]]] = []
+    for ch in base_chars:
+        if ch == "减":
+            seq_good.append(("减", {"减": 0.90, "減": 0.10}))
+            # Noisy single frame flips 减 -> 減 at 0.73 vs 0.27
+            seq_noisy.append(("減", {"減": 0.73, "减": 0.27}))
+        else:
+            seq_good.append((ch, {ch: 0.98}))
+            seq_noisy.append((ch, {ch: 0.96}))
+        seq_good.append(("blank", {"blank": 0.99}))
+        seq_noisy.append(("blank", {"blank": 0.99}))
+
+    # Make clean_crop slightly lean 减 (0.52) while 2 frames lean 減 and 2 lean 减 -> fusion wins 减!
+    seq_mild_clean: list[tuple[str, dict[str, float]]] = []
+    for ch in base_chars:
+        if ch == "减":
+            seq_mild_clean.append(("减", {"减": 0.75, "減": 0.25}))
+        else:
+            seq_mild_clean.append((ch, {ch: 0.98}))
+        seq_mild_clean.append(("blank", {"blank": 0.99}))
+
+    outputs = [
+        _FakeRecProbOutput(_build_ctc_probs(c2i, vocab_size, seq_mild_clean, 24), 18, 120, 192),
+        _FakeRecProbOutput(_build_ctc_probs(c2i, vocab_size, seq_good, 24), 18, 120, 192),
+        _FakeRecProbOutput(_build_ctc_probs(c2i, vocab_size, seq_noisy, 24), 18, 120, 192),
+        _FakeRecProbOutput(_build_ctc_probs(c2i, vocab_size, seq_noisy, 24), 18, 120, 192),
+        _FakeRecProbOutput(_build_ctc_probs(c2i, vocab_size, seq_good, 24), 17, 120, 192),
+    ]
+    weights = [0.30, 0.25, 0.18, 0.15, 0.12]
+    text, conf = fuse_aligned_ctc_probs(outputs, weights, chars, has_cleaned_view=True)
+    assert text == "哪个是减盐的酱油啊"
+    assert conf > 0.85
+
+    # Exact 50/50 single-frame ambiguity (0.49 减 vs 0.51 減) flipped by aligned fusion + 3D probs
+    seq_fifty_fifty: list[tuple[str, dict[str, float]]] = []
+    for ch in base_chars:
+        if ch == "减":
+            seq_fifty_fifty.append(("減", {"減": 0.51, "减": 0.49}))
+        else:
+            seq_fifty_fifty.append((ch, {ch: 0.96}))
+        seq_fifty_fifty.append(("blank", {"blank": 0.99}))
+
+    ff_outputs = [
+        _FakeRecProbOutput(_build_ctc_probs(c2i, vocab_size, seq_good, 20)[None, ...], 18, 120, 192),
+        _FakeRecProbOutput(_build_ctc_probs(c2i, vocab_size, seq_fifty_fifty, 20), 18, 120, 192),
+        _FakeRecProbOutput(_build_ctc_probs(c2i, vocab_size, seq_fifty_fifty, 20), 18, 120, 192),
+    ]
+    ff_text, ff_conf = fuse_aligned_ctc_probs(
+        ff_outputs, [0.30, 0.35, 0.35], chars, has_cleaned_view=True
+    )
+    assert ff_text == "哪个是减盐的酱油啊"
+    assert ff_conf > 0.85
+    assert fuse_aligned_ctc_probs([], [], chars) == ("", 0.0)
+
+
+def test_fuse_aligned_ctc_probs_clean_view_safety_guard_fallback() -> None:
+    chars = ["blank", "哪", "个", "是", "减", "盐", "的", "酱", "油", "啊", " "]
+    c2i = {c: i for i, c in enumerate(chars)}
+    vocab_size = len(chars)
+
+    # Clean view got over-erased and only preserves "哪个" (len 2 < 0.75 * 9)
+    clean_seq = [("哪", {"哪": 0.95}), ("blank", {"blank": 0.99}), ("个", {"个": 0.95})] + [
+        ("blank", {"blank": 0.99})
+    ] * 15
+    full_seq: list[tuple[str, dict[str, float]]] = []
+    for ch in "哪个是减盐的酱油啊":
+        full_seq.append((ch, {ch: 0.96}))
+        full_seq.append(("blank", {"blank": 0.99}))
+
+    outputs = [
+        _FakeRecProbOutput(_build_ctc_probs(c2i, vocab_size, clean_seq, 20), 18, 120, 192),
+        _FakeRecProbOutput(_build_ctc_probs(c2i, vocab_size, full_seq, 20), 18, 120, 192),
+        _FakeRecProbOutput(_build_ctc_probs(c2i, vocab_size, full_seq, 20), 18, 120, 192),
+    ]
+    text, conf = fuse_aligned_ctc_probs(
+        outputs, [0.50, 0.30, 0.20], chars, has_cleaned_view=True
+    )
+    assert text == "哪个是减盐的酱油啊"
+    assert conf >= 0.95
+
+    # If non_clean_conf < 0.85, guard does NOT fall back
+    low_seq: list[tuple[str, dict[str, float]]] = []
+    for ch in "哪个是减盐的酱油啊":
+        low_seq.append((ch, {ch: 0.70, "blank": 0.30}))
+        low_seq.append(("blank", {"blank": 0.99}))
+    low_outputs = [
+        _FakeRecProbOutput(_build_ctc_probs(c2i, vocab_size, clean_seq, 20), 18, 120, 192),
+        _FakeRecProbOutput(_build_ctc_probs(c2i, vocab_size, low_seq, 20), 18, 120, 192),
+    ]
+    guarded_off_txt, _ = fuse_aligned_ctc_probs(
+        low_outputs, [0.70, 0.30], chars, has_cleaned_view=True
+    )
+    assert len(guarded_off_txt) < 9
