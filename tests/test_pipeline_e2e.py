@@ -342,3 +342,116 @@ def test_pipeline_filters_high_confidence_background_sign_text(tmp_path: Path) -
     )
     assert len(live_out) == 1
     assert live_out[0].text == "你敢"
+
+
+def test_pipeline_bilingual_white_cn_yellow_en_filters_background_signs(tmp_path: Path) -> None:
+    import subprocess
+
+    ff = find_ffmpeg()
+    assert ff is not None
+
+    font_path = "/System/Library/Fonts/STHeiti Medium.ttc"
+    cn_font = (
+        ImageFont.truetype(font_path, 36)
+        if Path(font_path).exists()
+        else ImageFont.load_default()
+    )
+    en_font = (
+        ImageFont.truetype(font_path, 26)
+        if Path(font_path).exists()
+        else ImageFont.load_default()
+    )
+    sign_font = (
+        ImageFont.truetype(font_path, 22)
+        if Path(font_path).exists()
+        else ImageFont.load_default()
+    )
+
+    cues = [
+        (0.40, 1.40, "今天天气不错", "Nice weather today"),
+        (1.60, 2.50, "我们一起去散步", "Let us take a walk"),
+        (2.70, 3.60, "前面有家咖啡店", "Coffee shop ahead"),
+        (3.80, 4.70, "顺便买两杯美式", "Get two iced coffees"),
+        (4.90, 5.80, "一会儿再继续聊", "Talk again in a bit"),
+    ]
+
+    mp4_path = tmp_path / "bilingual_white_cn_yellow_en.mp4"
+    width, height, fps, total_sec = 1280, 720, 25, 6.4
+    cmd = [
+        str(ff),
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        f"{width}x{height}",
+        "-r",
+        str(fps),
+        "-i",
+        "-",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        str(mp4_path),
+    ]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    assert proc.stdin is not None
+    for fi in range(int(total_sec * fps)):
+        t = fi / float(fps)
+        img = Image.new("RGB", (width, height), color=(24, 30, 40))
+        draw = ImageDraw.Draw(img)
+
+        if 0.40 <= t < 3.40:
+            draw.rectangle((144, 554, 286, 588), fill=(52, 58, 68))
+            draw.text((152, 560), "EXIT 2026", font=sign_font, fill=(140, 145, 152))
+        if 3.60 <= t < 6.20:
+            draw.text((985, 560), "STORE 88", font=sign_font, fill=(135, 140, 148))
+
+        for cs, ce, cn_txt, en_txt in cues:
+            if cs <= t < ce:
+                cn_bb = draw.textbbox((0, 0), cn_txt, font=cn_font, stroke_width=2)
+                cn_w = cn_bb[2] - cn_bb[0]
+                draw.text(
+                    ((width - cn_w) // 2, 580),
+                    cn_txt,
+                    font=cn_font,
+                    fill=(255, 255, 255),
+                    stroke_width=2,
+                    stroke_fill=(0, 0, 0),
+                )
+                en_bb = draw.textbbox((0, 0), en_txt, font=en_font, stroke_width=2)
+                en_w = en_bb[2] - en_bb[0]
+                draw.text(
+                    ((width - en_w) // 2, 636),
+                    en_txt,
+                    font=en_font,
+                    fill=(235, 170, 15),
+                    stroke_width=2,
+                    stroke_fill=(0, 0, 0),
+                )
+                break
+        proc.stdin.write(img.tobytes())
+    proc.stdin.close()
+    assert proc.wait() == 0
+
+    engine = OcrEngine(use_gpu=True, model_variant="small")
+    pipeline = SubtitleOcrPipeline(ocr_engine=engine, ffmpeg_path=ff)
+    roi = {RoiRole.MAIN: NormalizedRect(0.10, 0.76, 0.80, 0.21)}
+
+    entries = pipeline.run(
+        video_path=mp4_path,
+        rois=roi,
+        settings=OcrSettings(sample_fps=5.0, min_confidence=0.60, filter_background_text=True),
+    )
+    assert len(entries) == len(cues), f"Got entries: {entries}"
+    for got, (_, _, exp_cn, exp_en) in zip(entries, cues):
+        assert "EXIT" not in got.text
+        assert "STORE" not in got.text
+        lines = got.text.splitlines()
+        assert len(lines) == 2, f"Expected 2 lines (CN + yellow EN), got: {got.text!r}"
+        assert text_similarity(lines[0], exp_cn) >= 0.85
+        assert text_similarity(lines[1], exp_en) >= 0.85

@@ -305,3 +305,339 @@ def test_profile_matched_confidence_margin_recovers_short_subtitle_rejects_noise
         ),
     ]
     assert prof.filter_frame_boxes(noise, min_confidence=0.95) == ("", 0.0)
+
+
+def test_bilingual_white_cn_and_warm_yellow_en_both_orders() -> None:
+    # White Chinese top line + warm golden-yellow English bottom line (#E6A500 -> BGR ~(10, 165, 230))
+    white_bgr = (245.0, 245.0, 245.0)
+    gold_bgr = (10.0, 155.0, 225.0)
+
+    frames_cn_primary: list[list[BoxFeature]] = []
+    for i in range(8):
+        frames_cn_primary.append(
+            [
+                _make_feat(
+                    f"第{i}句中文台词",
+                    0.30,
+                    0.70,
+                    0.12,
+                    0.46,
+                    p95=245.0,
+                    p05=10.0,
+                    grad95=520.0,
+                    fg_bgr=white_bgr,
+                ),
+                _make_feat(
+                    f"Golden line {i}",
+                    0.26,
+                    0.74,
+                    0.56,
+                    0.82,
+                    p95=158.0,
+                    p05=12.0,
+                    grad95=440.0,
+                    fg_bgr=gold_bgr,
+                ),
+            ]
+        )
+
+    prof = fit_subtitle_profile(RoiRole.MAIN, frames_cn_primary)
+    assert prof is not None
+    assert len(prof.bands) == 2
+
+    # Bilingual frame, CN-only frame, EN-only frame, and yellow over bright wall (m45 >= 0.08)
+    cn_only = [
+        _make_feat("仅中文台词", 0.34, 0.66, 0.12, 0.46, p95=245.0, p05=10.0, grad95=520.0, fg_bgr=white_bgr)
+    ]
+    en_only = [
+        _make_feat("Only yellow English", 0.28, 0.72, 0.56, 0.82, p95=158.0, p05=12.0, grad95=440.0, fg_bgr=gold_bgr)
+    ]
+    # Note: make sample_bgr white wall and fg_bgr gold with 12% gold pixels in samples
+    yellow_wall_samples = _make_feat(
+        "Bright wall",
+        0.30,
+        0.70,
+        0.56,
+        0.82,
+        p95=240.0,
+        p05=20.0,
+        grad95=430.0,
+        fg_bgr=gold_bgr,
+        sample_bgr=(240.0, 240.0, 240.0),
+        match_ratio=0.12,
+    )
+    # Force light_fg_bgr shifted by bright wall so color_match relies on m45 >= 0.08
+    yellow_wall_samples.visual.light_fg_bgr = np.array([230.0, 235.0, 240.0], dtype=np.float32)
+
+    offcolor_at_en_band = [
+        _make_feat(
+            "BLUE SIGN",
+            0.30,
+            0.70,
+            0.56,
+            0.82,
+            p95=115.0,
+            p05=35.0,
+            grad95=220.0,
+            fg_bgr=(210.0, 110.0, 40.0),
+            sample_bgr=(210.0, 110.0, 40.0),
+            match_ratio=0.0,
+        )
+    ]
+    dim_at_cn_band = [
+        _make_feat(
+            "背景牌匾",
+            0.34,
+            0.66,
+            0.12,
+            0.46,
+            p95=120.0,
+            p05=30.0,
+            grad95=210.0,
+            fg_bgr=(120.0, 120.0, 120.0),
+            sample_bgr=(120.0, 120.0, 120.0),
+            match_ratio=0.0,
+        )
+    ]
+
+    assert prof.filter_frame_boxes(frames_cn_primary[0], 0.60)[0] == "第0句中文台词\nGolden line 0"
+    assert prof.filter_frame_boxes(cn_only, 0.60)[0] == "仅中文台词"
+    assert prof.filter_frame_boxes(en_only, 0.60)[0] == "Only yellow English"
+    assert prof.filter_frame_boxes([yellow_wall_samples], 0.60)[0] == "Bright wall"
+    assert prof.filter_frame_boxes(offcolor_at_en_band, 0.60) == ("", 0.0)
+    assert prof.filter_frame_boxes(dim_at_cn_band, 0.60) == ("", 0.0)
+
+    # Reverse order: golden-yellow EN dominates primary band, white CN is secondary band
+    frames_en_primary: list[list[BoxFeature]] = []
+    for i in range(10):
+        row = [
+            _make_feat(
+                f"Primary EN {i}",
+                0.26,
+                0.74,
+                0.56,
+                0.82,
+                p95=158.0,
+                p05=12.0,
+                grad95=500.0,
+                fg_bgr=gold_bgr,
+            )
+        ]
+        if i < 6:
+            row.append(
+                _make_feat(
+                    f"副带中文{i}",
+                    0.32,
+                    0.68,
+                    0.12,
+                    0.46,
+                    p95=245.0,
+                    p05=10.0,
+                    grad95=450.0,
+                    fg_bgr=white_bgr,
+                )
+            )
+        frames_en_primary.append(row)
+
+    rev_prof = fit_subtitle_profile(RoiRole.MAIN, frames_en_primary)
+    assert rev_prof is not None
+    assert len(rev_prof.bands) == 2
+    assert rev_prof.filter_frame_boxes(frames_en_primary[0], 0.60)[0] == "副带中文0\nPrimary EN 0"
+    assert rev_prof.filter_frame_boxes(cn_only, 0.60)[0] == "仅中文台词"
+
+
+def test_alignment_selection_right_align_wide_spacing_and_row_watermark() -> None:
+    # 1) Narrow-width left-aligned cues centered near 0.48 -> must pick "left", NOT "center"
+    left_near_mid: list[list[BoxFeature]] = []
+    widths = [0.12, 0.16, 0.20, 0.24, 0.28, 0.14, 0.18, 0.22, 0.26, 0.12]
+    for i, w in enumerate(widths):
+        left_near_mid.append([_make_feat(f"左行{i}", 0.38, 0.38 + w, 0.20, 0.85)])
+    left_prof = fit_subtitle_profile(RoiRole.MAIN, left_near_mid)
+    assert left_prof is not None
+    assert left_prof.align_mode == "left"
+
+    # 2) Right-aligned cues drop left corner watermark
+    right_frames: list[list[BoxFeature]] = []
+    for i, w in enumerate(widths):
+        row = [_make_feat(f"右对齐{i}", 0.90 - w, 0.90, 0.20, 0.85)]
+        if i < 6:
+            # Persistent left-side watermark on the exact same row
+            row.insert(0, _make_feat("TV LOGO", 0.06, 0.18, 0.20, 0.85))
+        right_frames.append(row)
+    right_prof = fit_subtitle_profile(RoiRole.MAIN, right_frames)
+    assert right_prof is not None
+    assert right_prof.align_mode == "right"
+    assert right_prof.filter_frame_boxes(right_frames[0], 0.60)[0] == "右对齐0"
+
+    # 3) Wide-spaced centered cue (gap = 0.20 > 0.08) rescued by whole-line center check,
+    #    while persistent same-row corner watermark is excluded during learning and dropped in filtering
+    center_frames: list[list[BoxFeature]] = []
+    for i in range(10):
+        w = 0.18 + 0.03 * (i % 4)
+        row = [_make_feat(f"居中台词{i}", 0.50 - 0.5 * w, 0.50 + 0.5 * w, 0.20, 0.85)]
+        if i < 6:
+            row.append(_make_feat("CORNER88", 0.84, 0.96, 0.20, 0.85))
+        center_frames.append(row)
+    c_prof = fit_subtitle_profile(RoiRole.MAIN, center_frames)
+    assert c_prof is not None
+    assert c_prof.align_mode == "center"
+    assert abs(c_prof.align_anchor - 0.50) <= 0.02
+    assert c_prof.filter_frame_boxes(center_frames[0], 0.60)[0] == "居中台词0"
+
+    wide_spaced = [
+        _make_feat("你好", 0.20, 0.40, 0.20, 0.85),
+        _make_feat("世界", 0.60, 0.80, 0.20, 0.85),
+    ]
+    assert c_prof.filter_frame_boxes(wide_spaced, 0.60)[0] == "你好 世界"
+
+
+def test_static_dedup_and_watermark_immunity() -> None:
+    # Single cue repeated 20 times (distinct objects or identical list refs) -> must return None
+    single_cue_frames = [[_make_feat("唯一台词", 0.35, 0.65, 0.20, 0.85)] for _ in range(20)]
+    assert fit_subtitle_profile(RoiRole.MAIN, single_cue_frames) is None
+
+    shared_frame = [_make_feat("唯一台词", 0.35, 0.65, 0.20, 0.85)]
+    assert fit_subtitle_profile(RoiRole.MAIN, [shared_frame] * 20) is None
+
+    # 40-frame constant static watermark at cy=0.20 cannot outvote 6 distinct dialogue cues at cy=0.75
+    # and cannot become a secondary band either
+    frames: list[list[BoxFeature]] = []
+    for i in range(40):
+        row = [
+            _make_feat(
+                "CCTV-6",
+                0.76,
+                0.94,
+                0.08,
+                0.32,
+                p95=245.0,
+                p05=10.0,
+                grad95=560.0,
+            )
+        ]
+        if i < 6:
+            row.append(
+                _make_feat(
+                    f"第{i}句真正台词",
+                    0.30,
+                    0.70,
+                    0.62,
+                    0.88,
+                    p95=240.0,
+                    p05=10.0,
+                    grad95=480.0,
+                )
+            )
+        frames.append(row)
+
+    prof = fit_subtitle_profile(RoiRole.MAIN, frames)
+    assert prof is not None
+    assert len(prof.bands) == 1
+    assert abs(prof.bands[0].cy - 0.75) <= 0.05
+    assert prof.filter_frame_boxes(frames[0], 0.60)[0] == "第0句真正台词"
+    assert prof.filter_frame_boxes(frames[10], 0.60) == ("", 0.0)
+
+
+def test_symmetric_wrap_four_line_bilingual_tilt_dark_polarity_and_highlight_rejection() -> None:
+    # 1) Symmetric 2-line wrap (1-line cues at cy=0.50, 2-line wrapped cues at cy=0.28 and cy=0.72)
+    sym_frames: list[list[BoxFeature]] = []
+    for i in range(6):
+        sym_frames.append([_make_feat(f"单行台词{i}", 0.30, 0.70, 0.35, 0.65)])
+    for i in range(4):
+        sym_frames.append(
+            [
+                _make_feat(f"双行上半句{i}", 0.28, 0.72, 0.14, 0.42),
+                _make_feat(f"双行下半句{i}", 0.28, 0.72, 0.58, 0.86),
+            ]
+        )
+    # Standalone 1-frame title card should NOT become a band
+    sym_frames.append([_make_feat("地点：上海", 0.38, 0.62, 0.20, 0.50)])
+    sym_prof = fit_subtitle_profile(RoiRole.MAIN, sym_frames)
+    assert sym_prof is not None
+    assert len(sym_prof.bands) == 3
+    assert sym_prof.filter_frame_boxes(sym_frames[6], 0.60)[0] == "双行上半句0\n双行下半句0"
+
+    # Single-char tilt tolerance (px_aspect < 1.8, len <= 2, angle=14 deg kept; multi-char tilted rejected)
+    tilted_one_char = [_make_feat("好", 0.48, 0.52, 0.35, 0.65, angle_deg=14.0, roi_w=1000, roi_h=200)]
+    tilted_two_char_too_steep = [_make_feat("嗯啊", 0.46, 0.54, 0.35, 0.65, angle_deg=25.0, roi_w=1000, roi_h=200)]
+    tilted_prop = [_make_feat("Store03", 0.40, 0.60, 0.35, 0.65, angle_deg=14.0, roi_w=1000, roi_h=200)]
+    assert sym_prof.filter_frame_boxes(tilted_one_char, 0.60)[0] == "好"
+    assert sym_prof.filter_frame_boxes(tilted_two_char_too_steep, 0.60) == ("", 0.0)
+    assert sym_prof.filter_frame_boxes(tilted_prop, 0.60) == ("", 0.0)
+
+    # Stray 5% white highlight on off-color blurry sign must be rejected (requires m45 >= 0.08 if fg_dist > 65)
+    stray_white_sign = [
+        _make_feat(
+            "EXIT",
+            0.40,
+            0.60,
+            0.35,
+            0.65,
+            p95=150.0,
+            p05=30.0,
+            grad95=200.0,
+            fg_bgr=(40.0, 50.0, 120.0),
+            sample_bgr=(40.0, 50.0, 120.0),
+            match_ratio=0.05,
+        )
+    ]
+    assert sym_prof.filter_frame_boxes(stray_white_sign, 0.60) == ("", 0.0)
+
+    # 2) 4-line bilingual wrap (2 CN bands + 2 EN bands = 4 bands total)
+    four_line_frames: list[list[BoxFeature]] = []
+    for i in range(6):
+        four_line_frames.append(
+            [
+                _make_feat(f"中文第一行{i}", 0.28, 0.72, 0.04, 0.24),
+                _make_feat(f"中文第二行{i}", 0.28, 0.72, 0.28, 0.48),
+                _make_feat(f"English line A {i}", 0.24, 0.76, 0.54, 0.72, p95=162.0, fg_bgr=(10.0, 160.0, 230.0)),
+                _make_feat(f"English line B {i}", 0.24, 0.76, 0.76, 0.94, p95=162.0, fg_bgr=(10.0, 160.0, 230.0)),
+            ]
+        )
+    four_prof = fit_subtitle_profile(RoiRole.MAIN, four_line_frames)
+    assert four_prof is not None
+    assert len(four_prof.bands) == 4
+    assert four_prof.filter_frame_boxes(four_line_frames[0], 0.60)[0] == (
+        "中文第一行0\n中文第二行0\nEnglish line A 0\nEnglish line B 0"
+    )
+
+    # 3) Light-gray-bar dark polarity (p50=170, p95=185, p05=15)
+    dark_frames: list[list[BoxFeature]] = []
+    for i in range(8):
+        feat = _make_feat(
+            f"黑字台词{i}",
+            0.30,
+            0.70,
+            0.20,
+            0.80,
+            p95=185.0,
+            p05=15.0,
+            p50=170.0,
+            grad95=450.0,
+            fg_bgr=(175.0, 175.0, 175.0),
+            sample_bgr=(170.0, 170.0, 170.0),
+            match_ratio=0.0,
+        )
+        feat.visual.dark_fg_bgr = np.array([15.0, 15.0, 15.0], dtype=np.float32)
+        feat.visual.pixel_samples[:16] = np.array([15, 15, 15], dtype=np.uint8)
+        dark_frames.append([feat])
+
+    dark_prof = fit_subtitle_profile(RoiRole.MAIN, dark_frames)
+    assert dark_prof is not None
+    assert dark_prof.polarity == "dark"
+    white_on_dark_noise = _make_feat(
+        "WHITE SIGN",
+        0.30,
+        0.70,
+        0.20,
+        0.80,
+        p95=240.0,
+        p05=115.0,
+        p50=140.0,
+        grad95=220.0,
+        fg_bgr=(240.0, 240.0, 240.0),
+        sample_bgr=(140.0, 140.0, 140.0),
+        match_ratio=0.0,
+    )
+    assert dark_prof.filter_frame_boxes(dark_frames[0], 0.60)[0] == "黑字台词0"
+    assert dark_prof.filter_frame_boxes([white_on_dark_noise], 0.60) == ("", 0.0)

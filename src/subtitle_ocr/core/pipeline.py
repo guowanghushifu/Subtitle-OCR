@@ -167,6 +167,9 @@ class SubtitleOcrPipeline:
         frame_boxes_by_role: dict[RoiRole, list[list[BoxFeature]]] = {
             role: [] for role in pixel_rects
         }
+        ocr_frame_boxes_by_role: dict[RoiRole, list[list[BoxFeature]]] = {
+            role: [] for role in pixel_rects
+        }
         live_active_text: dict[RoiRole, str] = {}
         live_active_start: dict[RoiRole, float] = {}
         live_active_conf: dict[RoiRole, list[float]] = {}
@@ -185,6 +188,7 @@ class SubtitleOcrPipeline:
                 stage1_weight=stage1_weight,
                 samples_by_role=samples_by_role,
                 frame_boxes_by_role=frame_boxes_by_role,
+                ocr_frame_boxes_by_role=ocr_frame_boxes_by_role,
                 live_active_text=live_active_text,
                 live_active_start=live_active_start,
                 live_active_conf=live_active_conf,
@@ -203,6 +207,7 @@ class SubtitleOcrPipeline:
                 stage1_weight=stage1_weight,
                 samples_by_role=samples_by_role,
                 frame_boxes_by_role=frame_boxes_by_role,
+                ocr_frame_boxes_by_role=ocr_frame_boxes_by_role,
                 live_active_text=live_active_text,
                 live_active_start=live_active_start,
                 live_active_conf=live_active_conf,
@@ -242,19 +247,22 @@ class SubtitleOcrPipeline:
             role: None for role in pixel_rects
         }
         if settings.filter_background_text:
-            for role, feat_frames in frame_boxes_by_role.items():
+            for role, ocr_feat_frames in ocr_frame_boxes_by_role.items():
                 strict_feat_frames = [
                     [b for b in fb if b.confidence >= settings.min_confidence]
-                    for fb in feat_frames
+                    for fb in ocr_feat_frames
                 ]
                 profile = fit_subtitle_profile(role, strict_feat_frames)
                 profiles_by_role[role] = profile
                 if profile is not None:
+                    feat_frames = frame_boxes_by_role[role]
                     samples = samples_by_role[role]
+                    filter_cache: dict[int, tuple[str, float]] = {}
                     for i, sample in enumerate(samples):
                         if i >= len(feat_frames):
                             continue
-                        if not feat_frames[i]:
+                        feats = feat_frames[i]
+                        if not feats:
                             if sample.text:
                                 samples[i] = FrameOcrSample(
                                     timestamp_sec=sample.timestamp_sec,
@@ -262,9 +270,14 @@ class SubtitleOcrPipeline:
                                     confidence=0.0,
                                 )
                             continue
-                        f_txt, f_conf = profile.filter_frame_boxes(
-                            feat_frames[i], settings.min_confidence
-                        )
+                        cache_key = id(feats)
+                        cached = filter_cache.get(cache_key)
+                        if cached is None:
+                            cached = profile.filter_frame_boxes(
+                                feats, settings.min_confidence
+                            )
+                            filter_cache[cache_key] = cached
+                        f_txt, f_conf = cached
                         samples[i] = FrameOcrSample(
                             timestamp_sec=sample.timestamp_sec,
                             text=f_txt,
@@ -355,9 +368,14 @@ class SubtitleOcrPipeline:
         live_active_start: dict[RoiRole, float],
         live_active_conf: dict[RoiRole, list[float]],
         on_live_entry: LiveEntryCallback | None,
+        ocr_frame_boxes_by_role: dict[RoiRole, list[list[BoxFeature]]] | None = None,
+        is_fresh_ocr: bool = True,
     ) -> None:
+        resolved_feats = feats if feats is not None else []
         samples_by_role[role].append(FrameOcrSample(timestamp_sec=ts, text=text, confidence=conf))
-        frame_boxes_by_role[role].append(feats if feats is not None else [])
+        frame_boxes_by_role[role].append(resolved_feats)
+        if is_fresh_ocr and ocr_frame_boxes_by_role is not None and resolved_feats:
+            ocr_frame_boxes_by_role[role].append(resolved_feats)
         if on_live_entry is not None:
             self._update_live_stream(
                 role=role,
@@ -388,6 +406,7 @@ class SubtitleOcrPipeline:
         cancel_event: threading.Event | None,
         on_progress: ProgressCallback | None,
         on_live_entry: LiveEntryCallback | None,
+        ocr_frame_boxes_by_role: dict[RoiRole, list[list[BoxFeature]]] | None = None,
     ) -> bool:
         last_gray: dict[RoiRole, np.ndarray] = {}
         last_ocr_t: dict[RoiRole, float] = {}
@@ -456,6 +475,8 @@ class SubtitleOcrPipeline:
                     live_active_start=live_active_start,
                     live_active_conf=live_active_conf,
                     on_live_entry=on_live_entry,
+                    ocr_frame_boxes_by_role=ocr_frame_boxes_by_role,
+                    is_fresh_ocr=(img_idx is not None),
                 )
                 last_ts = ts
             timeline.clear()
@@ -527,6 +548,7 @@ class SubtitleOcrPipeline:
         cancel_event: threading.Event | None,
         on_progress: ProgressCallback | None,
         on_live_entry: LiveEntryCallback | None,
+        ocr_frame_boxes_by_role: dict[RoiRole, list[list[BoxFeature]]] | None = None,
     ) -> bool:
         runner = self.ocr_engine._static_coreml
         assert runner is not None
@@ -735,6 +757,8 @@ class SubtitleOcrPipeline:
                     live_active_start=live_active_start,
                     live_active_conf=live_active_conf,
                     on_live_entry=on_live_entry,
+                    ocr_frame_boxes_by_role=ocr_frame_boxes_by_role,
+                    is_fresh_ocr=(jid is not None and jid != -1),
                 )
                 latest_ts = ts
 
