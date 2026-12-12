@@ -10,6 +10,7 @@ __pycache__/
 dist/
 build/
 assets/models/
+assets/ocr_test_video
 *.dmg
 *.zip
 *.app/
