@@ -828,3 +828,257 @@ def test_v2_pipeline_cpu_fallback_e2e(tmp_path: Path) -> None:
     assert abs(entries[0].end_sec - 1.60) <= 0.10
 
 
+def test_stage3_intra_event_conflict_split_and_transient_guard(monkeypatch) -> None:
+    from dataclasses import dataclass
+
+    import subtitle_ocr.core.pipeline as pipeline_mod
+    from subtitle_ocr.core.box_filter import BoxVisualStats, build_det_box
+    from subtitle_ocr.core.temporal_fusion import synthesize_aligned_line_views
+    from subtitle_ocr.core.visual_tracker import VisualSubtitleEvent
+    from subtitle_ocr.models import VideoMeta
+
+    chars = ["blank", "我", "七", "十", "一", "五", " "]
+    c2i = {c: i for i, c in enumerate(chars)}
+
+    def _probs_for(seq: str, conf: float = 0.99) -> np.ndarray:
+        arr = np.zeros((16, len(chars)), dtype=np.float32)
+        arr[:, 0] = 0.995
+        for k, ch in enumerate(seq):
+            t = 2 + k * 3
+            arr[t] = 0.0
+            arr[t, c2i[ch]] = conf
+            arr[t, 0] = max(0.0, 1.0 - conf)
+        return arr
+
+    @dataclass(slots=True)
+    class _FakeProb:
+        probs: np.ndarray
+        valid_steps: int
+        resized_w: int = 120
+        bucket_w: int = 192
+
+    class _FakeConflictEngine:
+        character_list = chars
+
+        def run_rec_probs_batch(self, crops_bgr: list[np.ndarray]) -> list[_FakeProb]:
+            out: list[_FakeProb] = []
+            for c in crops_bgr:
+                # Blue channel value distinguishes Cue 71 (<= 110) vs Cue 75 (> 110)
+                val = float(np.mean(c[:, :, 0]))
+                seq = "我七十一" if val <= 110.0 else "我七十五"
+                out.append(_FakeProb(probs=_probs_for(seq), valid_steps=16))
+            return out
+
+    # Synthetic 25fps ROI frames: 0.00..1.00 = Cue 71 (blue ~40), 1.00..2.00 = Cue 75 (blue ~220)
+    rw, rh = 240, 80
+    native_split: list[tuple[float, np.ndarray]] = []
+    for fi in range(55):
+        ts = fi * 0.04
+        b_val = 40 if ts < 0.999 else 220
+        native_split.append((ts, np.full((rh, rw, 3), (b_val, 80, 80), dtype=np.uint8)))
+
+    quad = np.array([[20, 10], [220, 10], [220, 60], [20, 60]], dtype=np.float32)
+    vis = BoxVisualStats(
+        p95=200.0,
+        p05=20.0,
+        p50=40.0,
+        contrast=180.0,
+        grad95=90.0,
+        light_fg_bgr=np.array([220.0, 220.0, 220.0], dtype=np.float32),
+        dark_fg_bgr=np.array([20.0, 20.0, 20.0], dtype=np.float32),
+        pixel_samples=np.zeros((4, 3), dtype=np.uint8),
+        v_p95=200.0,
+        outline_score=0.5,
+        edge_hash=1,
+    )
+    det_box = build_det_box(quad, rw, rh, vis)
+    assert det_box is not None
+
+    coarse_ts = [round(0.1 + 0.2 * i, 3) for i in range(10)]  # 0.1 .. 1.9
+    ev_split = VisualSubtitleEvent(
+        role=RoiRole.MAIN,
+        event_idx=0,
+        start_sec=0.0,
+        end_sec=2.0,
+        first_seen_t=0.1,
+        last_seen_t=1.9,
+        prev_diff_t=None,
+        next_diff_t=None,
+        abut_prev=False,
+        abut_next=False,
+        frame_indices=list(range(10)),
+        timestamps=coarse_ts,
+        band_boxes_per_frame=[{0: [det_box]} for _ in coarse_ts],
+        band_polarities={0: "light"},
+        interior_timestamps=coarse_ts[1:-1],
+    )
+    lb = ConsensusLineBox(band_idx=0, line_order=0, x1=16, y1=8, x2=224, y2=62)
+    inner_frames = [
+        min(native_split, key=lambda p: abs(p[0] - t))[1]
+        for t in ev_split.interior_timestamps
+    ]
+    alv_split = synthesize_aligned_line_views(inner_frames, lb, max_frames=11)
+
+    # Also construct a second event with ONLY a 1-frame glitch at t=0.9 (index 4) -> must NOT split!
+    native_glitch: list[tuple[float, np.ndarray]] = []
+    for fi in range(55):
+        ts = fi * 0.04
+        b_val = 220 if abs(ts - 0.90) <= 0.025 else 40
+        native_glitch.append((ts, np.full((rh, rw, 3), (b_val, 80, 80), dtype=np.uint8)))
+
+    def _fake_extract_window(**kwargs):
+        vpath = Path(kwargs["video_path"])
+        return native_split if vpath.name == "split.mkv" else native_glitch
+
+    monkeypatch.setattr(pipeline_mod, "extract_window_frames", _fake_extract_window)
+
+    pipe = SubtitleOcrPipeline(ocr_engine=_FakeConflictEngine(), ffmpeg_path=Path("/usr/bin/true"))  # type: ignore[arg-type]
+    meta = VideoMeta(path=Path("split.mkv"), width=rw, height=rh, fps=25.0, duration_sec=2.2)
+
+    out_split = pipe._run_v2_stage3(
+        meta=meta,
+        pixel_rects={RoiRole.MAIN: (0, 0, rw, rh)},
+        events_by_role={RoiRole.MAIN: [ev_split]},
+        line_views_by_role={RoiRole.MAIN: {0: [alv_split]}},
+        ambiguous_boundaries=[],
+        profiles_by_role={RoiRole.MAIN: None},
+        settings=OcrSettings(sample_fps=5.0, min_confidence=0.95, min_duration_sec=0.20, filter_background_text=False),
+        cancel_event=None,
+        on_progress=None,
+        video_path=Path("split.mkv"),
+    )
+    assert len(out_split) == 2
+    assert out_split[0].text == "我七十一" and out_split[1].text == "我七十五"
+    assert abs(out_split[0].start_sec - 0.0) <= 0.05
+    assert abs(out_split[0].end_sec - 1.00) <= 0.05
+    assert abs(out_split[1].start_sec - 1.00) <= 0.05
+    assert abs(out_split[1].end_sec - 2.00) <= 0.05
+
+    # Now test transient 1-frame glitch: force-calling _resolve_intra_event_conflict must return None
+    ev_glitch = VisualSubtitleEvent(
+        role=RoiRole.MAIN,
+        event_idx=0,
+        start_sec=0.0,
+        end_sec=2.0,
+        first_seen_t=0.1,
+        last_seen_t=1.9,
+        prev_diff_t=None,
+        next_diff_t=None,
+        abut_prev=False,
+        abut_next=False,
+        frame_indices=list(range(10)),
+        timestamps=coarse_ts,
+        band_boxes_per_frame=[{0: [det_box]} for _ in coarse_ts],
+        band_polarities={0: "light"},
+        interior_timestamps=coarse_ts[1:-1],
+    )
+    assert (
+        pipe._resolve_intra_event_conflict(
+            video_path=Path("glitch.mkv"),
+            meta=meta,
+            ev=ev_glitch,
+            crop_rect=(0, 0, rw, rh),
+            base_lboxes=[lb],
+            settings=OcrSettings(sample_fps=5.0, min_duration_sec=0.20),
+            hdr_lut=None,
+            cancel_event=None,
+            character=chars,
+        )
+        is None
+    )
+
+
+def test_pipeline_seamless_single_char_bilingual_and_long_numeric_switch_e2e(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+
+    ff = find_ffmpeg()
+    assert ff is not None
+
+    font_path = "/System/Library/Fonts/STHeiti Medium.ttc"
+    font = (
+        ImageFont.truetype(font_path, 36)
+        if Path(font_path).exists()
+        else ImageFont.load_default()
+    )
+
+    cues = [
+        (0.40, 1.60, ["我七十一", "I'm 71."]),
+        (1.60, 2.80, ["我七十五", "I'm 75."]),
+        (3.10, 3.90, ["第1次警告，不要再让我看到你"]),
+        (3.90, 4.70, ["第2次警告，不要再让我看到你"]),
+    ]
+    mp4_path = tmp_path / "seamless_single_char_switch.mp4"
+    width, height, fps, total_sec = 1280, 720, 25, 5.0
+    cmd = [
+        str(ff),
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        f"{width}x{height}",
+        "-r",
+        str(fps),
+        "-i",
+        "-",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        str(mp4_path),
+    ]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    assert proc.stdin is not None
+    for fi in range(int(round(total_sec * fps))):
+        t = fi / float(fps)
+        img = Image.new("RGB", (width, height), color=(20, 24, 30))
+        draw = ImageDraw.Draw(img)
+        for cs, ce, lines in cues:
+            if cs <= t < ce:
+                y = 556 if len(lines) == 2 else 592
+                for ln in lines:
+                    bb = draw.textbbox((0, 0), ln, font=font, stroke_width=2)
+                    tw = bb[2] - bb[0]
+                    draw.text(
+                        ((width - tw) // 2, y),
+                        ln,
+                        font=font,
+                        fill=(255, 255, 255),
+                        stroke_width=2,
+                        stroke_fill=(0, 0, 0),
+                    )
+                    y += 52
+                break
+        proc.stdin.write(img.tobytes())
+    proc.stdin.close()
+    assert proc.wait() == 0
+
+    engine = OcrEngine(use_gpu=True, model_variant="medium")
+    pipeline = SubtitleOcrPipeline(ocr_engine=engine, ffmpeg_path=ff)
+    entries = pipeline.run(
+        video_path=mp4_path,
+        rois={RoiRole.MAIN: NormalizedRect(0.05, 0.72, 0.90, 0.25)},
+        settings=OcrSettings(sample_fps=5.0, min_confidence=0.80, filter_background_text=False),
+    )
+
+    assert len(entries) == 4, f"Expected 4 distinct cues, got: {entries}"
+    expected_texts = [
+        "我七十一\nI'm 71.",
+        "我七十五\nI'm 75.",
+        "第1次警告，不要再让我看到你",
+        "第2次警告，不要再让我看到你",
+    ]
+    for got, (exp_s, exp_e, _), exp_t in zip(entries, cues, expected_texts):
+        assert text_similarity(got.text, exp_t) >= 0.95 or got.text == exp_t, (
+            f"Unexpected text {got.text!r} vs {exp_t!r}"
+        )
+        assert abs(got.start_sec - exp_s) <= 0.12, f"Start drift: {got.start_sec} vs {exp_s}"
+        assert abs(got.end_sec - exp_e) <= 0.12, f"End drift: {got.end_sec} vs {exp_e}"
+
+
+

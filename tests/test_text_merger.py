@@ -399,3 +399,26 @@ def test_consolidate_final_entries_bridges_gaps_and_preserves_distinct_cues() ->
         6.05,
         "第一行\n第二行",
     )
+
+    # 8) High-confidence sustained cues differing by a numeral must NOT re-merge; low-conf/short noise still merges
+    numeric_entries = [
+        SubtitleEntry(RoiRole.MAIN, 1.00, 2.00, "第1次警告，不要再让我看到你", 0.99),
+        SubtitleEntry(RoiRole.MAIN, 2.00, 3.00, "第2次警告，不要再让我看到你", 0.99),
+        SubtitleEntry(RoiRole.MAIN, 4.00, 5.00, "我七十一\nI'm 71.", 0.99),
+        SubtitleEntry(RoiRole.MAIN, 5.10, 6.20, "我七十五\nI'm 75.", 0.99),
+    ]
+    numeric_out = consolidate_final_entries(numeric_entries, similarity_threshold=0.90, max_gap_sec=0.35)
+    assert [e.text for e in numeric_out] == [
+        "第1次警告，不要再让我看到你",
+        "第2次警告，不要再让我看到你",
+        "我七十一\nI'm 71.",
+        "我七十五\nI'm 75.",
+    ]
+
+    low_conf_jitter = [
+        SubtitleEntry(RoiRole.MAIN, 1.00, 2.00, "第1次警告，不要再让我看到你", 0.99),
+        SubtitleEntry(RoiRole.MAIN, 2.05, 2.35, "第2次警告，不要再让我看到你", 0.88),
+    ]
+    jitter_out = consolidate_final_entries(low_conf_jitter, similarity_threshold=0.90, max_gap_sec=0.35)
+    assert len(jitter_out) == 1
+    assert jitter_out[0].text == "第1次警告，不要再让我看到你"

@@ -11,6 +11,7 @@ import numpy as np
 
 from .box_filter import group_items_into_lines
 from .coreml_static import decode_ctc_with_spaces
+from .text_merger import normalize_for_compare
 
 
 class DetBoxLike(Protocol):
@@ -69,6 +70,8 @@ class AlignedLineViews:
     views: list[np.ndarray]
     weights: list[float]
     has_cleaned_view: bool
+    raw_view_offset: int = 0
+    raw_view_frame_indices: tuple[int, ...] = ()
 
 
 @dataclass(slots=True)
@@ -486,6 +489,8 @@ def synthesize_aligned_line_views(
             views=[crops[0]],
             weights=[1.0],
             has_cleaned_view=False,
+            raw_view_offset=0,
+            raw_view_frame_indices=(0,),
         )
     if k == 2:
         return AlignedLineViews(
@@ -493,6 +498,8 @@ def synthesize_aligned_line_views(
             views=[crops[0], crops[1]],
             weights=[0.5, 0.5],
             has_cleaned_view=False,
+            raw_view_offset=0,
+            raw_view_frame_indices=(0, 1),
         )
 
     stack = np.stack(crops, axis=0)
@@ -501,12 +508,14 @@ def synthesize_aligned_line_views(
     p20 = np.percentile(stack, 20, axis=0)
     spread = np.max(p80 - p20, axis=-1).astype(np.float32)
 
-    ranked_indices = sorted(
-        range(k),
-        key=lambda idx: _score_crop_quality(crops[idx]),
+    qualities = [_score_crop_quality(c) for c in crops]
+    mid_idx = max(range(1, k - 1), key=lambda idx: qualities[idx])
+    selected_indices = sorted(
+        (0, mid_idx, k - 1),
+        key=lambda idx: qualities[idx],
         reverse=True,
     )
-    top_frames = [crops[idx] for idx in ranked_indices[: min(3, k)]]
+    top_frames = [crops[idx] for idx in selected_indices]
 
     if float(np.percentile(spread, 90)) >= _STATIC_SPREAD_P90_THRESH:
         alpha = np.clip((36.0 - spread) / 22.0, 0.0, 1.0).astype(np.float32)
@@ -527,6 +536,8 @@ def synthesize_aligned_line_views(
             views=views,
             weights=weights,
             has_cleaned_view=True,
+            raw_view_offset=2,
+            raw_view_frame_indices=tuple(selected_indices),
         )
 
     views = [med_crop, *top_frames]
@@ -536,6 +547,8 @@ def synthesize_aligned_line_views(
         views=views,
         weights=weights,
         has_cleaned_view=False,
+        raw_view_offset=1,
+        raw_view_frame_indices=tuple(selected_indices),
     )
 
 
@@ -670,3 +683,46 @@ def fuse_aligned_ctc_probs(
             return non_clean_txt, float(non_clean_conf)
 
     return fused_txt, float(fused_conf)
+
+
+def detect_raw_view_text_conflict(
+    prob_outputs: list[Any],
+    raw_view_offset: int,
+    raw_view_frame_indices: tuple[int, ...],
+    character: list[str],
+    min_conf: float = 0.90,
+) -> bool:
+    """Return True when chronologically ordered stratified raw views hold >=2 high-conf distinct texts."""
+    raw_outputs = prob_outputs[max(0, int(raw_view_offset)) :]
+    if len(raw_outputs) < 2:
+        return False
+
+    kept: list[tuple[int, str]] = []
+    for pos, out in enumerate(raw_outputs):
+        p2d = _extract_probs_2d(out)
+        vt = max(1, min(int(out.valid_steps), p2d.shape[0]))
+        txt, conf = decode_ctc_with_spaces(p2d[:vt][np.newaxis, ...], [vt], character)[0]
+        if float(conf) < float(min_conf):
+            continue
+        norm = normalize_for_compare(txt, fold_cjk_variants=True)
+        if not norm:
+            continue
+        chrono_idx = (
+            int(raw_view_frame_indices[pos])
+            if pos < len(raw_view_frame_indices)
+            else pos
+        )
+        kept.append((chrono_idx, norm))
+
+    if len(kept) < 2:
+        return False
+
+    kept.sort(key=lambda item: item[0])
+    if len({norm for _, norm in kept}) <= 1:
+        return False
+
+    # Ignore transient mid-event corruption/occlusion when early and late endpoints agree
+    if len(kept) == 3 and kept[0][1] == kept[2][1]:
+        return False
+
+    return True

@@ -45,6 +45,7 @@ from .temporal_fusion import (
     AlignedLineViews,
     ConsensusLineBox,
     compute_consensus_line_boxes,
+    detect_raw_view_text_conflict,
     fuse_aligned_ctc_probs,
     synthesize_aligned_line_views,
 )
@@ -57,6 +58,7 @@ from .text_merger import (
     is_strict_line_superset,
     matches_boundary_text,
     merge_role_entries,
+    normalize_for_compare,
     text_similarity,
 )
 from .visual_tracker import (
@@ -606,6 +608,8 @@ class SubtitleOcrPipeline:
             settings=settings,
             cancel_event=cancel_event,
             on_progress=on_progress,
+            video_path=video_path,
+            hdr_lut=hdr_lut,
         )
         if cancel_event is not None and cancel_event.is_set():
             return []
@@ -1536,6 +1540,416 @@ class SubtitleOcrPipeline:
 
         return line_views_by_role, ambiguous_boundaries
 
+    def _decode_frame_crops_joined(
+        self,
+        frames_bgr: list[np.ndarray],
+        line_boxes: list[ConsensusLineBox],
+        character: list[str],
+    ) -> list[tuple[str, str, float]]:
+        """Batch-recognize ``line_boxes`` across ``frames_bgr`` returning ``(raw, norm, conf)``."""
+        if not frames_bgr or not line_boxes:
+            return []
+        all_crops: list[np.ndarray] = []
+        for frame_bgr in frames_bgr:
+            all_crops.extend(_crop_frame_for_boxes(frame_bgr, line_boxes))
+        probs_batch = self.ocr_engine.run_rec_probs_batch(all_crops)
+        m = len(line_boxes)
+        results: list[tuple[str, str, float]] = []
+        for fi in range(len(frames_bgr)):
+            f_txts: list[str] = []
+            f_confs: list[float] = []
+            for po in probs_batch[fi * m : (fi + 1) * m]:
+                arr = np.asarray(po.probs, dtype=np.float32)
+                if arr.ndim == 3 and arr.shape[0] == 1:
+                    arr = arr[0]
+                vt = max(1, min(int(po.valid_steps), arr.shape[0]))
+                txt, conf = decode_ctc_with_spaces(
+                    arr[:vt][np.newaxis, ...], [vt], character
+                )[0]
+                f_txts.append(txt)
+                f_confs.append(conf)
+            joined, mean_conf = _join_line_boxes_and_texts(line_boxes, f_txts, f_confs)
+            norm = normalize_for_compare(joined, fold_cjk_variants=True) if joined else ""
+            results.append((joined, norm, float(mean_conf)))
+        return results
+
+    @staticmethod
+    def _build_probe_boxes_for_event(
+        ev: VisualSubtitleEvent,
+        roi_w: int,
+        roi_h: int,
+        base_lboxes: list[ConsensusLineBox],
+    ) -> list[ConsensusLineBox]:
+        """Build padded per-row union crop boxes covering all text shifts inside ``ev``."""
+        band_items: dict[int, list[tuple[float, float, float, float, int]]] = {}
+        for frame_map in ev.band_boxes_per_frame:
+            for band_idx, boxes in frame_map.items():
+                for box in boxes:
+                    raw_pts = getattr(box, "box", None)
+                    if raw_pts is not None:
+                        pts = np.asarray(raw_pts, dtype=np.float32)
+                        if pts.ndim == 2 and pts.shape[0] >= 2 and pts.shape[1] >= 2:
+                            px1 = float(np.min(pts[:, 0]))
+                            py1 = float(np.min(pts[:, 1]))
+                            px2 = float(np.max(pts[:, 0]))
+                            py2 = float(np.max(pts[:, 1]))
+                        else:
+                            px1, py1, px2, py2 = (
+                                float(box.x1) * roi_w,
+                                float(box.y1) * roi_h,
+                                float(box.x2) * roi_w,
+                                float(box.y2) * roi_h,
+                            )
+                    else:
+                        px1, py1, px2, py2 = (
+                            float(box.x1) * roi_w,
+                            float(box.y1) * roi_h,
+                            float(box.x2) * roi_w,
+                            float(box.y2) * roi_h,
+                        )
+                    band_items.setdefault(band_idx, []).append(
+                        (px1, py1, px2, py2, band_idx)
+                    )
+
+        if not band_items:
+            return list(base_lboxes)
+
+        probe_boxes: list[ConsensusLineBox] = []
+        for band_idx, items in band_items.items():
+            for row_items in group_items_into_lines(items):
+                bx1 = min(it[0] for it in row_items)
+                by1 = min(it[1] for it in row_items)
+                bx2 = max(it[2] for it in row_items)
+                by2 = max(it[3] for it in row_items)
+                x1 = max(0, min(roi_w - 1, int(np.floor(bx1)) - 4))
+                y1 = max(0, min(roi_h - 1, int(np.floor(by1)) - 2))
+                x2 = max(min(roi_w, x1 + 4), min(roi_w, int(np.ceil(bx2)) + 4))
+                y2 = max(min(roi_h, y1 + 4), min(roi_h, int(np.ceil(by2)) + 2))
+                if x2 > x1 and y2 > y1:
+                    probe_boxes.append(
+                        ConsensusLineBox(
+                            band_idx=band_idx,
+                            line_order=0,
+                            x1=x1,
+                            y1=y1,
+                            x2=x2,
+                            y2=y2,
+                            polarity=ev.band_polarities.get(band_idx, "light"),
+                        )
+                    )
+
+        if not probe_boxes:
+            return list(base_lboxes)
+
+        ordered: list[ConsensusLineBox] = []
+        order_idx = 0
+        for line in group_items_into_lines(
+            [(float(b.x1), float(b.y1), float(b.x2), float(b.y2), b) for b in probe_boxes]
+        ):
+            line.sort(key=lambda it: (it[0], 0.5 * (it[1] + it[3])))
+            for _, _, _, _, b in line:
+                ordered.append(
+                    ConsensusLineBox(
+                        band_idx=b.band_idx,
+                        line_order=order_idx,
+                        x1=b.x1,
+                        y1=b.y1,
+                        x2=b.x2,
+                        y2=b.y2,
+                        polarity=b.polarity,
+                    )
+                )
+                order_idx += 1
+        return ordered
+
+    def _resolve_intra_event_conflict(
+        self,
+        video_path: Path,
+        meta: VideoMeta,
+        ev: VisualSubtitleEvent,
+        crop_rect: tuple[int, int, int, int],
+        base_lboxes: list[ConsensusLineBox],
+        settings: OcrSettings,
+        hdr_lut: np.ndarray | None,
+        cancel_event: threading.Event | None,
+        character: list[str],
+    ) -> list[tuple[float, float, str, float, list[ConsensusLineBox]]] | None:
+        """Split a merged VisualSubtitleEvent when Stage 3 detects genuine internal cue switches."""
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+        if len(ev.timestamps) < 3:
+            return None
+
+        ev_start = max(0.0, float(ev.start_sec))
+        ev_end = (
+            min(meta.duration_sec, float(ev.end_sec))
+            if meta.duration_sec > 0.0
+            else float(ev.end_sec)
+        )
+        if ev_end <= ev_start + 0.05:
+            return None
+
+        win_frames = extract_window_frames(
+            video_path=video_path,
+            meta=meta,
+            crop_rect=crop_rect,
+            start_sec=max(0.0, ev_start - 0.04),
+            end_sec=(
+                min(meta.duration_sec, ev_end + 0.04)
+                if meta.duration_sec > 0.0
+                else (ev_end + 0.04)
+            ),
+            ffmpeg_path=self.ffmpeg_path,
+            cancel_event=cancel_event,
+            max_fps=_STAGE2_MAX_FPS,
+            hdr_lut=hdr_lut,
+        )
+        if len(win_frames) < 4:
+            return None
+        win_frames.sort(key=lambda pair: pair[0])
+        win_ts_arr = np.array([fts for fts, _ in win_frames], dtype=np.float64)
+
+        _, _, roi_w, roi_h = crop_rect
+        probe_boxes = self._build_probe_boxes_for_event(ev, roi_w, roi_h, base_lboxes)
+        if not probe_boxes:
+            return None
+
+        coarse_frames: list[np.ndarray] = []
+        for t in ev.timestamps:
+            pos = int(np.argmin(np.abs(win_ts_arr - float(t))))
+            coarse_frames.append(win_frames[pos][1])
+
+        coarse_decoded = self._decode_frame_crops_joined(
+            coarse_frames, probe_boxes, character
+        )
+        # Anchor tuple: (coarse_idx, ts, raw_txt, norm_txt, conf)
+        anchors: list[tuple[int, float, str, str, float]] = [
+            (ci, float(ev.timestamps[ci]), raw_t, norm_t, conf)
+            for ci, (raw_t, norm_t, conf) in enumerate(coarse_decoded)
+            if conf >= 0.85 and norm_t
+        ]
+        if len(anchors) < 2:
+            return None
+
+        # Compress consecutive identical norm_txt into runs
+        runs: list[list[tuple[int, float, str, str, float]]] = [[anchors[0]]]
+        for item in anchors[1:]:
+            if item[3] == runs[-1][0][3]:
+                runs[-1].append(item)
+            else:
+                runs.append([item])
+
+        # Bridge single-frame A, X(1 frame), A noise islands
+        changed = True
+        while changed and len(runs) >= 3:
+            changed = False
+            bridged: list[list[tuple[int, float, str, str, float]]] = []
+            ri = 0
+            while ri < len(runs):
+                if (
+                    bridged
+                    and ri + 1 < len(runs)
+                    and len(runs[ri]) == 1
+                    and bridged[-1][0][3] == runs[ri + 1][0][3]
+                ):
+                    bridged[-1].extend(runs[ri + 1])
+                    ri += 2
+                    changed = True
+                elif bridged and bridged[-1][0][3] == runs[ri][0][3]:
+                    bridged[-1].extend(runs[ri])
+                    ri += 1
+                    changed = True
+                else:
+                    bridged.append(runs[ri])
+                    ri += 1
+            runs = bridged
+
+        min_run_frames = 2 if settings.sample_fps > 2.5 else 1
+
+        def _filter_and_coalesce(
+            cand_runs: list[list[tuple[int, float, str, str, float]]],
+        ) -> list[list[tuple[int, float, str, str, float]]]:
+            out_runs: list[list[tuple[int, float, str, str, float]]] = []
+            for r in cand_runs:
+                if len(r) < min_run_frames:
+                    continue
+                if min_run_frames == 1 and max(it[4] for it in r) < 0.94:
+                    continue
+                if out_runs and out_runs[-1][0][3] == r[0][3]:
+                    out_runs[-1].extend(r)
+                else:
+                    out_runs.append(list(r))
+            return out_runs
+
+        kept_runs = _filter_and_coalesce(runs)
+        # Drop any ultra-short spurious runs shorter than min_duration_sec
+        while len(kept_runs) >= 2:
+            dur_ok: list[list[tuple[int, float, str, str, float]]] = []
+            n_k = len(kept_runs)
+            dropped_any = False
+            for r_i, run in enumerate(kept_runs):
+                approx_s = (
+                    ev_start
+                    if r_i == 0
+                    else 0.5 * (kept_runs[r_i - 1][-1][1] + run[0][1])
+                )
+                approx_e = (
+                    ev_end
+                    if r_i == n_k - 1
+                    else 0.5 * (run[-1][1] + kept_runs[r_i + 1][0][1])
+                )
+                if (approx_e - approx_s) + 1e-4 >= settings.min_duration_sec:
+                    dur_ok.append(run)
+                else:
+                    dropped_any = True
+            if not dropped_any:
+                break
+            kept_runs = _filter_and_coalesce(dur_ok)
+
+        if len(kept_runs) < 2:
+            return None
+
+        # Find exact native-FPS changepoint for each internal switch boundary
+        split_points: list[float] = []
+        for r_i in range(len(kept_runs) - 1):
+            left_run = kept_runs[r_i]
+            right_run = kept_runs[r_i + 1]
+            t_l = left_run[-1][1]
+            t_r = right_run[0][1]
+            mid_fallback = 0.5 * (t_l + t_r)
+            bnd_pairs = [
+                (fts, fimg)
+                for fts, fimg in win_frames
+                if (t_l - 0.04) <= fts <= (t_r + 0.04)
+            ]
+            split_ts = mid_fallback
+            if len(bnd_pairs) >= 2:
+                bnd_decoded = self._decode_frame_crops_joined(
+                    [fimg for _, fimg in bnd_pairs], probe_boxes, character
+                )
+                rep_l_raw = max(left_run, key=lambda it: it[4])[2]
+                rep_r_raw = max(right_run, key=lambda it: it[4])[2]
+                rep_l_norm = left_run[0][3]
+                rep_r_norm = right_run[0][3]
+                s_l = np.array(
+                    [
+                        1.0
+                        if nt == rep_l_norm
+                        else (
+                            text_similarity(rt, rep_l_raw, fold_cjk_variants=True)
+                            if rt
+                            else 0.0
+                        )
+                        for rt, nt, _ in bnd_decoded
+                    ],
+                    dtype=np.float32,
+                )
+                s_r = np.array(
+                    [
+                        1.0
+                        if nt == rep_r_norm
+                        else (
+                            text_similarity(rt, rep_r_raw, fold_cjk_variants=True)
+                            if rt
+                            else 0.0
+                        )
+                        for rt, nt, _ in bnd_decoded
+                    ],
+                    dtype=np.float32,
+                )
+                cand_ts, _ = refine_boundary_changepoint(
+                    [fts for fts, _ in bnd_pairs],
+                    s_l,
+                    s_r,
+                    mode="switch",
+                    thresh=0.52,
+                )
+                prev_bound = split_points[-1] if split_points else ev_start
+                if (prev_bound + 0.02) < cand_ts < (ev_end - 0.02):
+                    split_ts = float(cand_ts)
+            prev_bound = split_points[-1] if split_points else ev_start
+            if not (prev_bound < split_ts < ev_end):
+                split_ts = max(prev_bound + 0.01, min(ev_end - 0.01, mid_fallback))
+            split_points.append(split_ts)
+
+        # Build sub-intervals and re-synthesize multi-view aligned CTC fusion per sub-event
+        bounds = [ev_start, *split_points, ev_end]
+        sub_specs: list[tuple[float, float, list[ConsensusLineBox], list[AlignedLineViews]]] = []
+        sub_crops: list[np.ndarray] = []
+        sub_slices: list[tuple[int, int, int, AlignedLineViews]] = []
+
+        for r_i, run in enumerate(kept_runs):
+            sub_s = bounds[r_i]
+            sub_e = bounds[r_i + 1]
+            if sub_e <= sub_s + 0.01:
+                continue
+            sub_band_boxes = [
+                ev.band_boxes_per_frame[idx]
+                for idx, ts_val in enumerate(ev.timestamps)
+                if (sub_s - 0.02) <= ts_val <= (sub_e + 0.02)
+            ]
+            if not sub_band_boxes:
+                c_lo = run[0][0]
+                c_hi = run[-1][0]
+                sub_band_boxes = ev.band_boxes_per_frame[c_lo : c_hi + 1]
+            sub_lboxes = compute_consensus_line_boxes(
+                sub_band_boxes, roi_w, roi_h, ev.band_polarities
+            )
+            if not sub_lboxes:
+                sub_lboxes = list(base_lboxes)
+
+            sub_frames = [
+                fimg
+                for fts, fimg in win_frames
+                if (sub_s - 1e-4) <= fts < (sub_e - 1e-4)
+            ]
+            if len(sub_frames) >= 3:
+                sub_frames = sub_frames[1:-1]
+            elif not sub_frames:
+                mid_pos = int(np.argmin(np.abs(win_ts_arr - 0.5 * (sub_s + sub_e))))
+                sub_frames = [win_frames[mid_pos][1]]
+
+            sub_views = [
+                synthesize_aligned_line_views(sub_frames, lb, max_frames=11)
+                for lb in sub_lboxes
+            ]
+            spec_idx = len(sub_specs)
+            sub_specs.append((sub_s, sub_e, sub_lboxes, sub_views))
+            for alv in sub_views:
+                if not alv.views:
+                    continue
+                start_i = len(sub_crops)
+                sub_crops.extend(alv.views)
+                sub_slices.append((spec_idx, start_i, len(alv.views), alv))
+
+        if len(sub_specs) < 2 or not sub_crops:
+            return None
+
+        sub_probs = self.ocr_engine.run_rec_probs_batch(sub_crops)
+        decoded_per_spec: dict[int, list[tuple[ConsensusLineBox, str, float]]] = {}
+        for spec_idx, start_i, count, alv in sub_slices:
+            txt, conf = fuse_aligned_ctc_probs(
+                sub_probs[start_i : start_i + count],
+                alv.weights,
+                character,
+                has_cleaned_view=alv.has_cleaned_view,
+            )
+            decoded_per_spec.setdefault(spec_idx, []).append((alv.line_box, txt, conf))
+
+        resolved: list[tuple[float, float, str, float, list[ConsensusLineBox]]] = []
+        for spec_idx, (sub_s, sub_e, _, _) in enumerate(sub_specs):
+            parts = decoded_per_spec.get(spec_idx, [])
+            if not parts:
+                continue
+            lboxes = [p[0] for p in parts]
+            ltexts = [p[1] for p in parts]
+            lconfs = [p[2] for p in parts]
+            joined_txt, mean_conf = _join_line_boxes_and_texts(lboxes, ltexts, lconfs)
+            if joined_txt:
+                resolved.append((sub_s, sub_e, joined_txt, float(mean_conf), lboxes))
+
+        return resolved if len(resolved) >= 2 else None
+
     def _run_v2_stage3(
         self,
         meta: VideoMeta,
@@ -1547,6 +1961,8 @@ class SubtitleOcrPipeline:
         settings: OcrSettings,
         cancel_event: threading.Event | None,
         on_progress: ProgressCallback | None,
+        video_path: Path | None = None,
+        hdr_lut: np.ndarray | None = None,
     ) -> list[SubtitleEntry]:
         if on_progress:
             on_progress(0.75, "阶段3/3：去背景融合识别...")
@@ -1573,6 +1989,7 @@ class SubtitleOcrPipeline:
         decoded_lines: dict[
             tuple[RoiRole, int], list[tuple[ConsensusLineBox, str, float]]
         ] = {}
+        conflict_event_keys: set[tuple[RoiRole, int]] = set()
 
         def _flush_event_batch(
             chunk_crops: list[np.ndarray],
@@ -1585,8 +2002,9 @@ class SubtitleOcrPipeline:
                 return False
             chunk_probs = self.ocr_engine.run_rec_probs_batch(chunk_crops)
             for role, ev_idx, start_i, count, alv in chunk_slices:
+                slice_probs = chunk_probs[start_i : start_i + count]
                 txt, conf = fuse_aligned_ctc_probs(
-                    chunk_probs[start_i : start_i + count],
+                    slice_probs,
                     alv.weights,
                     character,
                     has_cleaned_view=alv.has_cleaned_view,
@@ -1594,6 +2012,17 @@ class SubtitleOcrPipeline:
                 decoded_lines.setdefault((role, ev_idx), []).append(
                     (alv.line_box, txt, conf)
                 )
+                if (
+                    video_path is not None
+                    and len(events_by_role[role][ev_idx].timestamps) >= 3
+                    and detect_raw_view_text_conflict(
+                        slice_probs,
+                        alv.raw_view_offset,
+                        alv.raw_view_frame_indices,
+                        character,
+                    )
+                ):
+                    conflict_event_keys.add((role, ev_idx))
             processed_crops += len(chunk_crops)
             del chunk_probs
             if on_progress:
@@ -1799,6 +2228,31 @@ class SubtitleOcrPipeline:
                         ev_l.end_sec = b_ts
                         ev_r.start_sec = b_ts
 
+        # Intra-event conflict resolution AFTER boundary refinement (so amb indices stay valid)
+        split_events_map: dict[
+            tuple[RoiRole, int],
+            list[tuple[float, float, str, float, list[ConsensusLineBox]]],
+        ] = {}
+        if video_path is not None and conflict_event_keys:
+            for role, ev_idx in sorted(conflict_event_keys, key=lambda it: (it[0].value, it[1])):
+                if cancel_event is not None and cancel_event.is_set():
+                    return []
+                et = event_texts.get((role, ev_idx))
+                base_lboxes = et[2] if et is not None else []
+                resolved_subs = self._resolve_intra_event_conflict(
+                    video_path=video_path,
+                    meta=meta,
+                    ev=events_by_role[role][ev_idx],
+                    crop_rect=pixel_rects[role],
+                    base_lboxes=base_lboxes,
+                    settings=settings,
+                    hdr_lut=hdr_lut,
+                    cancel_event=cancel_event,
+                    character=character,
+                )
+                if resolved_subs is not None:
+                    split_events_map[(role, ev_idx)] = resolved_subs
+
         # Dim 4 Post-Rec Watermark Check + Confidence/Duration Filtering
         raw_entries: list[SubtitleEntry] = []
         for role, events in events_by_role.items():
@@ -1812,20 +2266,31 @@ class SubtitleOcrPipeline:
                 else settings.min_confidence
             )
 
-            active_ev_indices: list[int] = []
-            event_specs: list[tuple[tuple[float, float, float, float], str]] = []
+            resolved_items: list[
+                tuple[float, float, str, float, list[ConsensusLineBox]]
+            ] = []
             for ev_idx in range(len(events)):
+                split_subs = split_events_map.get((role, ev_idx))
+                if split_subs is not None:
+                    resolved_items.extend(split_subs)
+                    continue
                 et = event_texts.get((role, ev_idx))
                 if et is None:
                     continue
-                txt, _, lboxes = et
+                txt, conf, lboxes = et
+                ev = events[ev_idx]
+                resolved_items.append(
+                    (float(ev.start_sec), float(ev.end_sec), txt, float(conf), lboxes)
+                )
+
+            event_specs: list[tuple[tuple[float, float, float, float], str]] = []
+            for _, _, txt, _, lboxes in resolved_items:
                 bbox = (
                     min(b.x1 for b in lboxes) / rw,
                     min(b.y1 for b in lboxes) / rh,
                     max(b.x2 for b in lboxes) / rw,
                     max(b.y2 for b in lboxes) / rh,
                 )
-                active_ev_indices.append(ev_idx)
                 event_specs.append((bbox, txt))
 
             dropped_local = (
@@ -1835,18 +2300,16 @@ class SubtitleOcrPipeline:
             )
 
             role_entries: list[SubtitleEntry] = []
-            for local_i, ev_idx in enumerate(active_ev_indices):
+            for local_i, (ev_start_s, ev_end_s, txt, conf, _) in enumerate(resolved_items):
                 if local_i in dropped_local:
                     continue
-                txt, conf, _ = event_texts[(role, ev_idx)]
                 if not txt or conf < role_min_conf:
                     continue
-                ev = events[ev_idx]
-                start_t = max(0.0, float(ev.start_sec))
+                start_t = max(0.0, float(ev_start_s))
                 end_t = (
-                    min(meta.duration_sec, float(ev.end_sec))
+                    min(meta.duration_sec, float(ev_end_s))
                     if meta.duration_sec > 0.0
-                    else float(ev.end_sec)
+                    else float(ev_end_s)
                 )
                 if end_t <= start_t:
                     continue

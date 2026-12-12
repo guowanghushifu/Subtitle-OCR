@@ -238,7 +238,10 @@ flowchart LR
     1. 计算 RGB 时序中值图 `med_crop` 与时间离散度 `spread = max_c(P80 - P20)`；
     2. **静止镜头保护**：若 `P90(spread) < 12.0`（背景本身未移动），直接保留原画质，不做背景替换；
     3. **柔化运动背景抑制**：`alpha = clip((36 - spread) / 22, 0, 1)` → `(5,5)` 椭圆膨胀保留抗锯齿描边光晕 → `(3,3)` 高斯羽化 → 将运动背景平滑混合至与字幕极性相反的纯色中性底（浅字配深灰 `28`，深字配浅灰 `228`），输出平滑 RGB **`clean_crop`**；
-    4. 挑选对比度与锐度最高的 **Top-3 干净单帧**，组装最多 5 张严格像素对齐的视图及权重：`[(clean_crop, 0.30), (med_crop, 0.25), (top1, 0.18), (top2, 0.15), (top3, 0.12)]`。
+    4. **分层时间采样 Top-3 干净单帧**：从事件内部候选帧 `[first=0, best_mid in 1..k-2, last=k-1]` 按首、最优中间与尾帧跨度取 3 帧（兼顾全段最大时间覆盖与清晰度权重排序），组装最多 5 张严格像素对齐的视图及权重：`[(clean_crop, 0.30), (med_crop, 0.25), (top1, 0.18), (top2, 0.15), (top3, 0.12)]`。
+- **事件内多视图语义冲突检测与内部精准拆分（Stage 2/3 闭环，避免像素背景误切）**：
+  - Stage 1.5 不在像素梯度域强行做局部窗口分割（因为动态人物/衣物轮廓穿过不变文字的局部梯度与极少字无缝替换完全同构，会引发过多误切），而是将极少字无缝切换延后至语义已完全解码的 Stage 2/3 处理：
+  - 零额外推理开销下利用 `[0, best_mid, k-1]` 3 张原生单帧解码文本，通过 `detect_raw_view_text_conflict` 检查是否存在单调异文冲突（屏蔽段中瞬时单帧误识与 CJK 异体/标点差异）；一旦命中，`_resolve_intra_event_conflict` 仅针对该事件按原生帧率拉窗执行粗扫确定稳定游程 → `refine_boundary_changepoint` 精准切点定位 → 按子事件重新执行多视图对齐 CTC 概率融合，同时配合 Stage 3 后收敛的高置信度数字差异守卫，彻底解决 `我七十一 / I'm 71.` → `我七十五 / I'm 75.` 及 `第1次...` → `第2次...` 类少字无缝替换吞句问题。
 - **像素对齐多视图 CTC 概率融合 (`fuse_aligned_ctc_probs`)**：
   - 因同一行所有视图裁剪尺寸 `(h, w)` 绝对一致，经 `PP-OCRv6_rec_medium` 输出的概率矩阵 `(T, V)` 与 `valid_steps` 逐列严格对齐。
   - 直接计算加权平均概率矩阵 `P_fused = Σ w_v · probs_v` 后送入 `decode_ctc_with_spaces` 解码。
@@ -253,6 +256,7 @@ flowchart LR
 - 新增 **CJK 简繁/异体等价折叠表 (`fold_cjk_variants_for_compare`)**（覆盖常见简繁/日文新字体形近异体对如 `减↔減`、`别↔別`、`么↔麼`、`国↔國`、`学↔學`、`体↔體`、`气↔氣` 等），**仅在相似度比较时使用，绝不改写最终输出字符**（保证简中/繁中/日文汉字原样保留）。
 - 新增 **`consolidate_final_entries(entries, similarity_threshold, max_gap_sec=0.35)`**：
   - 在 `min_duration_sec` 与 `min_confidence` 过滤**之后**运行，彻底修复“中间短误识段被删后，前后同文本字幕未被合并”的结构漏洞；对视觉层极端保守切分的紧邻同文本或双语掉行残片做无损合并。
+  - 含高置信度数字差异守卫：对于置信度均 `>= 0.96`、时长均 `>= 0.5s`、非截断关系且阿拉伯/中文数字序列不同的相邻条目（如 `第1次...` 与 `第2次...`、`我七十一` 与 `我七十五`），禁止误合并。
 
 #### [MODIFY] [pipeline.py](../src/subtitle_ocr/core/pipeline.py)
 - 保持 `SubtitleOcrPipeline.run(video_path, rois, settings, cancel_event, on_progress, on_live_entry) -> list[SubtitleEntry]` 签名与 `OcrSettings` 字段 100% 不变。

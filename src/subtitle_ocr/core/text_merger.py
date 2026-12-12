@@ -11,6 +11,7 @@ from ..models import RoiRole, SubtitleEntry
 _PUNCT_STRIP_RE = re.compile(r"[\s\u3000.,!?;:'\"`~·•，。！？；：、‘’“”（）()【】\[\]<>《》—\-_]+")
 _CJK_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
 _ASCII_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
+_NUMERIC_TOKEN_RE = re.compile(r"[0-9]+|[〇零一二三四五六七八九十百千万两兩]+")
 
 # Curated Traditional/Simplified/Shinjitai equivalence map used strictly for comparison.
 _CJK_VARIANT_MAP: dict[str, str] = {
@@ -552,6 +553,11 @@ def _choose_consolidated_text_and_conf(
     return prev.text, merged_conf
 
 
+def _extract_numeric_tokens(text: str) -> tuple[str, ...]:
+    folded = fold_cjk_variants_for_compare(text)
+    return tuple(_NUMERIC_TOKEN_RE.findall(folded))
+
+
 def _should_consolidate_entries(
     prev: SubtitleEntry,
     cur: SubtitleEntry,
@@ -564,6 +570,19 @@ def _should_consolidate_entries(
         return False
 
     if text_similarity(prev.text, cur.text, fold_cjk_variants=True) >= similarity_threshold:
+        prev_norm = normalize_for_compare(prev.text, fold_cjk_variants=True)
+        cur_norm = normalize_for_compare(cur.text, fold_cjk_variants=True)
+        if prev_norm != cur_norm and prev_norm not in cur_norm and cur_norm not in prev_norm:
+            prev_dur = max(0.0, float(prev.end_sec) - float(prev.start_sec))
+            cur_dur = max(0.0, float(cur.end_sec) - float(cur.start_sec))
+            if (
+                float(prev.confidence) >= 0.96
+                and float(cur.confidence) >= 0.96
+                and prev_dur >= 0.5
+                and cur_dur >= 0.5
+                and _extract_numeric_tokens(prev.text) != _extract_numeric_tokens(cur.text)
+            ):
+                return False
         return True
 
     if is_strict_line_superset(prev.text, cur.text, fold_cjk_variants=True):
