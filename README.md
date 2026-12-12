@@ -2,6 +2,16 @@
 
 面向中文、英文与日文（横排）硬字幕及双语字幕的视频桌面提取工具，基于 **PySide6 (Qt6)**、**RapidOCR (`PP-OCRv6 small / medium`)** 与 **FFmpeg**。
 
+## 界面截图
+
+### SDR 1080p 双语字幕识别结果
+
+![SDR 1080p双语字幕识别结果](docs/screenshots/sdr_1080p_bilingual.png)
+
+### HDR 2160p 简体中文识别结果
+
+![HDR 2160p简体中文识别结果](docs/screenshots/hdr_2160p_zh_cn.png)
+
 ## 核心特性
 
 - **内置双规格离线 OCR 模型（`small` / `medium` 可切换）**：安装包同时内置 RapidOCR **PP-OCRv6 medium**（精度更高，默认）与 **PP-OCRv6 small**（速度更快）统一中英混排模型，可在顶部工具栏或「设置」中随时切换，完全离线使用。
@@ -71,7 +81,7 @@ bash scripts/build_macos.sh
 
 构建完成后产出：
 - `dist/SubtitleOCR.app`
-- `dist/SubtitleOCR-v<version>-macOS-arm64.dmg`（例如 `dist/SubtitleOCR-v0.1.2-macOS-arm64.dmg`）
+- `dist/SubtitleOCR-v<version>-macOS-arm64.dmg`（例如 `dist/SubtitleOCR-v0.1.3-macOS-arm64.dmg`）
 
 可通过以下命令验证打包产物在完全离线环境下的模型加载与推理状态：
 

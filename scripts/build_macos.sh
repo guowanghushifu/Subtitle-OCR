@@ -57,10 +57,9 @@ if [[ "$CREATE_DMG" == "false" ]]; then
 fi
 
 WORK_DIR="$(mktemp -d)"
-STAGING_DIR="$WORK_DIR/staging"
 RW_DMG="$WORK_DIR/SubtitleOCR-rw.dmg"
 MOUNT_DIR="$WORK_DIR/mnt"
-mkdir -p "$STAGING_DIR" "$MOUNT_DIR"
+mkdir -p "$MOUNT_DIR"
 
 cleanup() {
   if mount | grep -Fq " on $MOUNT_DIR "; then
@@ -70,38 +69,32 @@ cleanup() {
 }
 trap cleanup EXIT
 
-cp -R "$APP_PATH" "$STAGING_DIR/"
-ln -s /Applications "$STAGING_DIR/Applications"
-
-rm -f "$DMG_PATH"
-echo "[INFO] Creating DMG image: $DMG_PATH"
-
 run_hdiutil() {
+  local subcmd="${1:-hdiutil}"
   local attempt=1
-  local max_attempts=3
+  local max_attempts=5
+  local out=""
+  local rc=0
   while true; do
-    if hdiutil "$@"; then
+    set +e
+    out="$(hdiutil "$@" 2>&1)"
+    rc=$?
+    set -e
+    if (( rc == 0 )); then
       return 0
     fi
+    echo "[WARN] hdiutil ${subcmd} failed (attempt ${attempt}/${max_attempts}, exit=${rc}): ${out}" >&2
     if (( attempt >= max_attempts )); then
-      return 1
+      return "$rc"
     fi
-    echo "[WARN] hdiutil $1 failed (attempt ${attempt}/${max_attempts}), retrying in 2s..." >&2
-    attempt=$((attempt + 1))
-    sleep 2
+    local delay=$(( attempt * 2 ))
+    attempt=$(( attempt + 1 ))
+    sleep "$delay"
   done
 }
 
-if [[ -f "$ICON_ICNS" ]]; then
-  cp "$ICON_ICNS" "$STAGING_DIR/.VolumeIcon.icns"
-  run_hdiutil create -volname "SubtitleOCR" -srcfolder "$STAGING_DIR" -fs HFS+ -ov -format UDRW "$RW_DMG" >/dev/null
-  run_hdiutil attach -readwrite -noverify -noautoopen -nobrowse -mountpoint "$MOUNT_DIR" "$RW_DMG" >/dev/null
-
-  if command -v SetFile >/dev/null 2>&1; then
-    SetFile -a C "$MOUNT_DIR"
-    SetFile -a V "$MOUNT_DIR/.VolumeIcon.icns" || true
-  else
-    python3 - "$MOUNT_DIR" <<'PY'
+set_custom_volume_icon_attr() {
+  python3 - "$MOUNT_DIR" <<'PY'
 import ctypes
 import sys
 
@@ -115,26 +108,75 @@ data[8] |= 0x04  # kHasCustomIcon
 if libc.setxattr(path, attr, bytes(data), 32, 0, 0) != 0:
     raise RuntimeError(f"Failed to set com.apple.FinderInfo on {sys.argv[1]}")
 PY
-  fi
+}
 
-  rm -rf "$MOUNT_DIR/.fseventsd" "$MOUNT_DIR/.Trashes" 2>/dev/null || true
-  sync
+APP_SIZE_MB="$(du -sm "$APP_PATH" | awk '{print $1}')"
+DMG_SIZE_MB=$(( APP_SIZE_MB + 128 ))
+if (( DMG_SIZE_MB < 200 )); then
+  DMG_SIZE_MB=200
+fi
 
-  detached=false
-  for _ in 1 2 3 4 5; do
-    if hdiutil detach "$MOUNT_DIR" -quiet 2>/dev/null; then
-      detached=true
-      break
+rm -f "$DMG_PATH"
+echo "[INFO] Creating blank ${DMG_SIZE_MB}MB HFS+ UDRW image: $RW_DMG"
+run_hdiutil create -size "${DMG_SIZE_MB}m" -fs HFS+ -volname "SubtitleOCR" -ov -type UDIF "$RW_DMG"
+
+echo "[INFO] Attaching UDRW image to $MOUNT_DIR..."
+run_hdiutil attach -readwrite -noverify -noautoopen -nobrowse -mountpoint "$MOUNT_DIR" "$RW_DMG"
+
+echo "[INFO] Disabling Spotlight indexing on mounted volume..."
+touch "$MOUNT_DIR/.metadata_never_index" 2>/dev/null || true
+mdutil -i off "$MOUNT_DIR" >/dev/null 2>&1 || true
+
+echo "[INFO] Copying SubtitleOCR.app and creating Applications symlink..."
+cp -R "$APP_PATH" "$MOUNT_DIR/"
+ln -s /Applications "$MOUNT_DIR/Applications"
+
+if [[ -f "$ICON_ICNS" ]]; then
+  echo "[INFO] Applying volume icon..."
+  cp "$ICON_ICNS" "$MOUNT_DIR/.VolumeIcon.icns"
+  if command -v SetFile >/dev/null 2>&1; then
+    if ! SetFile -a C "$MOUNT_DIR" 2>/dev/null; then
+      echo "[WARN] SetFile failed on $MOUNT_DIR, falling back to setxattr..." >&2
+      set_custom_volume_icon_attr
     fi
-    sleep 1
-  done
-  if [[ "$detached" == "false" ]]; then
-    hdiutil detach "$MOUNT_DIR" -force -quiet
+    SetFile -a V "$MOUNT_DIR/.VolumeIcon.icns" >/dev/null 2>&1 || true
+  else
+    set_custom_volume_icon_attr
   fi
+fi
 
-  run_hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -ov -o "$DMG_PATH" >/dev/null
-else
-  run_hdiutil create -volname "SubtitleOCR" -srcfolder "$STAGING_DIR" -ov -format UDZO "$DMG_PATH"
+rm -rf "$MOUNT_DIR/.fseventsd" "$MOUNT_DIR/.Trashes" 2>/dev/null || true
+sync
+sleep 1
+
+echo "[INFO] Detaching UDRW volume..."
+detached=false
+for attempt in 1 2 3 4 5; do
+  set +e
+  detach_out="$(hdiutil detach "$MOUNT_DIR" 2>&1)"
+  detach_rc=$?
+  set -e
+  if (( detach_rc == 0 )); then
+    detached=true
+    break
+  fi
+  echo "[WARN] hdiutil detach failed (attempt ${attempt}/5, exit=${detach_rc}): ${detach_out}" >&2
+  sleep $(( attempt * 2 ))
+done
+if [[ "$detached" == "false" ]]; then
+  echo "[WARN] Gentle detach timed out, trying forced detach with retries..." >&2
+  run_hdiutil detach "$MOUNT_DIR" -force
+fi
+
+# Give diskimagesiod time to release locks on $RW_DMG before convert.
+sleep 2
+
+echo "[INFO] Converting to compressed UDZO DMG: $DMG_PATH"
+run_hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -ov -o "$DMG_PATH"
+
+if [[ ! -s "$DMG_PATH" ]]; then
+  echo "[ERROR] Expected DMG was not created or is empty: $DMG_PATH" >&2
+  exit 1
 fi
 
 echo "[OK] Built macOS artifacts:"
