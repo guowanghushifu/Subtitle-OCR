@@ -397,6 +397,26 @@ def compute_visual_continuity(
                 all_asymmetric_ok = False
                 conflict_cos.append(occ_cos)
 
+    if len(shared_bands) >= 2 and not all_shared_ok:
+        has_anchored_band = any(
+            bool(per_band[b]["same_cue"])
+            and float(per_band[b]["stroke_grad_cos"]) >= 0.75
+            and float(per_band[b]["det_iou"]) >= 0.85
+            and float(per_band[b]["span_iou"]) >= 0.88
+            for b in shared_bands
+        )
+        if has_anchored_band:
+            for b in shared_bands:
+                info = per_band[b]
+                if (
+                    not info["same_cue"]
+                    and float(info["det_iou"]) >= 0.82
+                    and float(info["span_iou"]) >= 0.88
+                    and float(info["stroke_grad_cos"]) >= 0.05
+                ):
+                    info["same_cue"] = True
+            all_shared_ok = all(bool(per_band[b]["same_cue"]) for b in shared_bands)
+
     same_cue = all_shared_ok and all_asymmetric_ok
     agg_cos = min(shared_cos_list)
     if conflict_cos:

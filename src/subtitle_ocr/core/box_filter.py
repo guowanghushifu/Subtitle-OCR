@@ -541,16 +541,23 @@ def extract_box_visual_stats(
         0.65 * min(1.0, border_p90 / 255.0) + 0.35 * min(1.0, grad95 / 600.0)
     )
 
-    # 64-bit unsigned perceptual edge hash from 8x8 resized Sobel magnitude grid
-    mag_grid = cv2.resize(mag, (8, 8), interpolation=cv2.INTER_AREA).reshape(-1)
-    max_mag = float(np.max(mag_grid)) if mag_grid.size > 0 else 0.0
-    if max_mag <= 1e-6:
+    # 64-bit horizontal gradient-magnitude dHash over vertical stroke core (4x16 diffs)
+    mag_h = mag.shape[0]
+    y0 = int(0.12 * mag_h)
+    y1 = max(y0 + 1, int(0.88 * mag_h))
+    core_mag = mag[y0:y1, :]
+    if core_mag.size == 0 or float(np.max(core_mag)) <= 1e-6:
         edge_hash = 0
     else:
-        med_mag = float(np.median(mag_grid))
-        bits = (mag_grid > 1e-6) if med_mag <= 1e-6 else (mag_grid >= med_mag)
+        interp = (
+            cv2.INTER_AREA
+            if (core_mag.shape[0] >= 4 and core_mag.shape[1] >= 17)
+            else cv2.INTER_LINEAR
+        )
+        mag_grid = cv2.resize(core_mag, (17, 4), interpolation=interp)
+        diff_bits = (mag_grid[:, 1:] > mag_grid[:, :-1]).reshape(-1)
         h_val = 0
-        for k, flag in enumerate(bits):
+        for k, flag in enumerate(diff_bits):
             if flag:
                 h_val |= 1 << k
         edge_hash = int(h_val)
@@ -794,8 +801,26 @@ class SubtitleProfile:
         if v.grad95 < 0.34 * med_grad95:
             return False
 
+        box_fg = v.light_fg_bgr if polarity == "light" else v.dark_fg_bgr
+        box_fg_chroma = (
+            float(np.max(box_fg) - np.min(box_fg)) if box_fg.size > 0 else 255.0
+        )
+        med_fg_chroma = (
+            float(np.max(med_fg_bgr) - np.min(med_fg_bgr))
+            if med_fg_bgr.size > 0
+            else 255.0
+        )
+        crisp_hdr_achromatic = (
+            polarity == "light"
+            and box_fg_chroma <= 24.0
+            and med_fg_chroma <= 75.0
+            and v.p95 >= 145.0
+            and v.contrast >= max(130.0, 0.72 * med_con)
+            and v.grad95 >= 0.50 * med_grad95
+        )
+
         if polarity == "light":
-            if v.p95 < med_p95 - max(35.0, 0.28 * med_p95):
+            if v.p95 < med_p95 - max(35.0, 0.28 * med_p95) and not crisp_hdr_achromatic:
                 return False
         else:
             if v.p05 > med_p05 + max(35.0, 0.28 * (255.0 - med_p05)):
@@ -808,7 +833,6 @@ class SubtitleProfile:
         else:
             m45 = 0.0
 
-        box_fg = v.light_fg_bgr if polarity == "light" else v.dark_fg_bgr
         fg_dist = float(np.linalg.norm(box_fg.astype(np.float32) - med_fg_bgr))
         color_match = (m45 >= 0.035 and fg_dist <= 65.0) or (m45 >= 0.08)
 
@@ -830,7 +854,7 @@ class SubtitleProfile:
                 and v.contrast >= 0.72 * med_con
                 and luma_ok
             )
-            if not crisp_highlight:
+            if not (crisp_highlight or crisp_hdr_achromatic):
                 return False
 
         return True
@@ -1246,6 +1270,9 @@ def _greedily_append_bands(
     """Cluster candidate secondary/wrapped boxes by cy and append valid VerticalBands."""
     if len(candidates) < 2:
         return
+    primary_count = bands[0].count if bands else 0
+    min_cluster_count = max(2, int(0.03 * primary_count)) if primary_count >= 100 else 2
+
     cy_bins: dict[int, list[_T]] = {}
     for b in candidates:
         cy_bins.setdefault(int(round(b.cy * 100.0)), []).append(b)  # type: ignore[attr-defined]
@@ -1259,7 +1286,7 @@ def _greedily_append_bands(
             for b in cy_bins.get(k_bin, ()):
                 if abs(b.cy - cand) <= 0.08:  # type: ignore[attr-defined]
                     cand_cluster.append(b)
-        if len(cand_cluster) < 2 or distinct_count_fn(cand_cluster, 2) < 2:
+        if len(cand_cluster) < min_cluster_count or distinct_count_fn(cand_cluster, 2) < 2:
             continue
         deduped = dedup_fn(cand_cluster)
         score = float(len(deduped))
@@ -1276,7 +1303,7 @@ def _greedily_append_bands(
         if any(abs(best_cy - existing.cy) <= 0.08 for existing in bands):
             continue
         cluster = [b for b in remaining if abs(b.cy - best_cy) <= 0.08]  # type: ignore[attr-defined]
-        if len(cluster) < 2 or distinct_count_fn(cluster, 2) < 2:
+        if len(cluster) < min_cluster_count or distinct_count_fn(cluster, 2) < 2:
             continue
         remaining = [b for b in remaining if abs(b.cy - best_cy) > 0.08]  # type: ignore[attr-defined]
         cand_band = build_band_fn(cluster)
@@ -1413,6 +1440,7 @@ def _fit_profile_core(
         ]
         if not prim_in_fb:
             continue
+        sec_in_fb: list[_T] = []
         for b in fb:
             if abs(b.cy - med_cy) <= min_band_sep:  # type: ignore[attr-defined]
                 continue
@@ -1431,7 +1459,22 @@ def _fit_profile_core(
                 for p in prim_in_fb
             ):
                 continue
-            cooccurring.append(b)
+            sec_in_fb.append(b)
+        if sec_in_fb:
+            if align_mode == "free":
+                cooccurring.extend(sec_in_fb)
+            else:
+                sec_tol = max(align_tol, 0.12)
+                items = [
+                    (float(b.x1), float(b.y1), float(b.x2), float(b.y2), b)  # type: ignore[attr-defined]
+                    for b in sec_in_fb
+                ]
+                for line in group_items_into_lines(items):
+                    ln_boxes = [it[4] for it in line]
+                    if _box_line_extent_matches_alignment(
+                        ln_boxes, align_mode, align_anchor, sec_tol  # type: ignore[arg-type]
+                    ):
+                        cooccurring.extend(ln_boxes)
 
     _greedily_append_bands(
         cooccurring,

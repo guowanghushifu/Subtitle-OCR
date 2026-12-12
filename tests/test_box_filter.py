@@ -1319,3 +1319,327 @@ def test_dim_hdr_white_crisp_highlight_grad_threshold() -> None:
         match_ratio=0.0,
     )
     assert profile.matches_box(low_contrast_bg) is False
+
+
+def _render_padded_line(
+    text: str, *, bg: int = 24, fg: tuple[int, int, int] = (235, 175, 25), width: int = 800, height: int = 68
+) -> np.ndarray:
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont = ImageFont.load_default()
+    for p in (
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+    ):
+        if Path(p).exists():
+            font = ImageFont.truetype(p, 28)
+            break
+    canvas = Image.new("RGB", (width, height), (bg, bg, bg))
+    draw = ImageDraw.Draw(canvas)
+    draw.text((28, 18), text, font=font, fill=fg, stroke_width=2, stroke_fill=(0, 0, 0))
+    return cv2.cvtColor(np.array(canvas), cv2.COLOR_RGB2BGR)
+
+
+def test_edge_hash_dhash_discriminates_padded_english_sentences_and_dim2_preserves_them() -> None:
+    crop1 = _render_padded_line("Some people are just natural-born worriers.", bg=24)
+    crop1_alt_bg = _render_padded_line("Some people are just natural-born worriers.", bg=92)
+    crop2 = _render_padded_line("One of the most prolific scientists of the 20th century.", bg=24)
+    crop3 = _render_padded_line("Well, you're kind of dressed like you kidnapped yourself.", bg=24)
+    crop4 = _render_padded_line("I'm trying to block out sensory input.", bg=24)
+
+    v1 = extract_box_visual_stats(crop1, 0, 0, crop1.shape[1], crop1.shape[0])
+    v1_bg = extract_box_visual_stats(crop1_alt_bg, 0, 0, crop1_alt_bg.shape[1], crop1_alt_bg.shape[0])
+    v2 = extract_box_visual_stats(crop2, 0, 0, crop2.shape[1], crop2.shape[0])
+    v3 = extract_box_visual_stats(crop3, 0, 0, crop3.shape[1], crop3.shape[0])
+    v4 = extract_box_visual_stats(crop4, 0, 0, crop4.shape[1], crop4.shape[0])
+
+    assert edge_hash_distance(v1.edge_hash, v1_bg.edge_hash) <= 8
+    assert edge_hash_distance(v1.edge_hash, v2.edge_hash) > 12
+
+    hashes = [v1.edge_hash, v2.edge_hash, v3.edge_hash, v4.edge_hash]
+    frames: list[list[DetBox]] = []
+    for i in range(120):
+        h = hashes[(i // 15) % len(hashes)]
+        frames.append([_make_det(0.32, 0.68, 0.68, 0.92, edge_hash=h)])
+    zones = detect_static_watermark_zones(frames, [0.2 * i for i in range(120)])
+    assert zones == []
+
+
+def test_pass_a_alignment_gate_drops_left_cast_credits_keeps_centered_bilingual() -> None:
+    yellow_fg = (40.0, 157.0, 220.0)
+    frames: list[list[DetBox]] = []
+    for i in range(24):
+        cn_w = 0.24 + 0.04 * (i % 4)
+        en_w = 0.28 + 0.04 * (i % 4)
+        row: list[DetBox] = [
+            _make_det(
+                0.50 - 0.5 * cn_w,
+                0.50 + 0.5 * cn_w,
+                0.30,
+                0.66,
+                edge_hash=_distinct_edge_hash(i),
+                p95=220.0,
+                grad95=690.0,
+                fg_bgr=(215.0, 216.0, 217.0),
+            ),
+            _make_det(
+                0.50 - 0.5 * en_w,
+                0.50 + 0.5 * en_w,
+                0.66,
+                0.94,
+                edge_hash=_distinct_edge_hash(100 + i),
+                p95=172.0,
+                grad95=420.0,
+                fg_bgr=yellow_fg,
+                sample_bgr=yellow_fg,
+            ),
+        ]
+        if 4 <= i < 14:
+            # Left-anchored cast credits (1 wider credit reaching cx=0.43, rest left-side cx<=0.335)
+            cx2 = 0.71 if i == 10 else 0.52
+            row.append(
+                _make_det(
+                    0.15,
+                    cx2,
+                    0.02,
+                    0.36,
+                    edge_hash=_distinct_edge_hash(200 + (i // 3)),
+                    p95=235.0,
+                    grad95=760.0,
+                    fg_bgr=(220.0, 224.0, 226.0),
+                )
+            )
+        frames.append(row)
+
+    prof = fit_visual_subtitle_profile(RoiRole.MAIN, frames)
+    assert prof is not None
+    assert prof.align_mode == "center"
+    assert len(prof.bands) == 2
+    assert all(b.cy >= 0.35 for b in prof.bands)
+
+    wider_credit = _make_det(0.15, 0.71, 0.02, 0.36, edge_hash=_distinct_edge_hash(201), p95=235.0, grad95=760.0)
+    kept = prof.filter_det_boxes([frames[5][0], frames[5][1], wider_credit])
+    assert len(kept) == 2
+
+
+def test_hdr_bimodal_luminance_crisp_achromatic_rescue_vs_flame_glare() -> None:
+    white_cyan_hdr = np.array([250.5, 249.0, 197.2], dtype=np.float32)
+    fire_prof = SubtitleProfile(
+        role=RoiRole.MAIN,
+        bands=[VerticalBand(cy=0.386, bh=0.485, count=30)],
+        align_mode="center",
+        align_anchor=0.499,
+        align_tol=0.09,
+        polarity="light",
+        med_p95=236.0,
+        med_p05=0.0,
+        med_con=207.0,
+        med_grad95=666.0,
+        med_fg_bgr=white_cyan_hdr,
+    )
+
+    dark_scene_167 = _make_feat(
+        "氨气泄漏会发生爆炸的",
+        0.36,
+        0.64,
+        0.15,
+        0.62,
+        p95=167.0,
+        p05=0.0,
+        grad95=591.4,
+        fg_bgr=(166.5, 166.3, 166.1),
+        sample_bgr=(20.0, 20.0, 20.0),
+        match_ratio=0.0,
+    )
+    dark_scene_179 = _make_feat(
+        "今晚23时37分左右",
+        0.36,
+        0.64,
+        0.15,
+        0.62,
+        p95=179.0,
+        p05=0.0,
+        grad95=697.0,
+        fg_bgr=(174.8, 176.2, 176.5),
+        sample_bgr=(20.0, 20.0, 20.0),
+        match_ratio=0.0,
+    )
+    assert fire_prof.matches_box(dark_scene_167) is True
+    assert fire_prof.matches_box(dark_scene_179) is True
+
+    flame_glare = _make_feat(
+        "FLAME",
+        0.38,
+        0.62,
+        0.16,
+        0.60,
+        p95=232.0,
+        p05=153.0,
+        grad95=206.0,
+        fg_bgr=(255.0, 253.5, 177.2),
+        sample_bgr=(255.0, 253.5, 177.2),
+        match_ratio=0.0,
+    )
+    mid_con_glare = _make_feat(
+        "SMOKE",
+        0.38,
+        0.62,
+        0.16,
+        0.60,
+        p95=220.0,
+        p05=100.0,
+        grad95=183.9,
+        fg_bgr=(220.0, 220.0, 220.0),
+        sample_bgr=(100.0, 100.0, 100.0),
+        match_ratio=0.0,
+    )
+    colored_sign = _make_feat(
+        "EXIT",
+        0.38,
+        0.62,
+        0.16,
+        0.60,
+        p95=167.0,
+        p05=0.0,
+        grad95=591.4,
+        fg_bgr=(90.0, 140.0, 210.0),
+        sample_bgr=(90.0, 140.0, 210.0),
+        match_ratio=0.0,
+    )
+    assert fire_prof.matches_box(flame_glare) is False
+    assert fire_prof.matches_box(mid_con_glare) is False
+    assert fire_prof.matches_box(colored_sign) is False
+
+    yellow_band_prof = SubtitleProfile(
+        role=RoiRole.MAIN,
+        bands=[VerticalBand(cy=0.79, bh=0.29, count=25)],
+        align_mode="center",
+        align_anchor=0.50,
+        align_tol=0.09,
+        polarity="light",
+        med_p95=210.0,
+        med_p05=5.0,
+        med_con=195.0,
+        med_grad95=550.0,
+        med_fg_bgr=np.array([35.0, 165.0, 235.0], dtype=np.float32),
+    )
+    white_in_yellow_band = _make_feat(
+        "WHITE NOISE",
+        0.35,
+        0.65,
+        0.65,
+        0.93,
+        p95=155.0,
+        p05=0.0,
+        grad95=500.0,
+        fg_bgr=(155.0, 155.0, 155.0),
+        sample_bgr=(20.0, 20.0, 20.0),
+        match_ratio=0.0,
+    )
+    assert yellow_band_prof.matches_box(white_in_yellow_band) is False
+
+    # Short 2-3 char HDR white cues ('岳父啊', '林琪') when primary median is 229 / grad95=764.4
+    jifeng_prof = SubtitleProfile(
+        role=RoiRole.MAIN,
+        bands=[VerticalBand(cy=0.265, bh=0.502, count=120)],
+        align_mode="center",
+        align_anchor=0.499,
+        align_tol=0.09,
+        polarity="light",
+        med_p95=229.0,
+        med_p05=0.0,
+        med_con=200.0,
+        med_grad95=764.4,
+        med_fg_bgr=np.array([228.0, 228.3, 228.1], dtype=np.float32),
+    )
+    cue_short_yuefu = _make_feat(
+        "岳父啊",
+        0.44,
+        0.56,
+        0.02,
+        0.54,
+        p95=167.0,
+        p05=0.0,
+        grad95=421.0,
+        fg_bgr=(163.7, 164.0, 164.4),
+        sample_bgr=(20.0, 20.0, 20.0),
+        match_ratio=0.0,
+    )
+    cue_short_linqi = _make_feat(
+        "林琪",
+        0.45,
+        0.55,
+        0.02,
+        0.56,
+        p95=167.0,
+        p05=0.0,
+        grad95=450.0,
+        fg_bgr=(160.7, 161.7, 161.7),
+        sample_bgr=(20.0, 20.0, 20.0),
+        match_ratio=0.0,
+    )
+    dim_scene_noise = _make_feat(
+        "背景招牌",
+        0.42,
+        0.58,
+        0.02,
+        0.56,
+        p95=95.0,
+        p05=27.0,
+        grad95=160.7,
+        fg_bgr=(86.0, 94.0, 92.7),
+        sample_bgr=(86.0, 94.0, 92.7),
+        match_ratio=0.0,
+    )
+    assert jifeng_prof.matches_box(cue_short_yuefu) is True
+    assert jifeng_prof.matches_box(cue_short_linqi) is True
+    assert jifeng_prof.matches_box(dim_scene_noise) is False
+
+
+def test_greedily_append_bands_filters_tiny_credit_cluster_when_primary_dense() -> None:
+    frames: list[list[DetBox]] = []
+    for i in range(150):
+        row = [
+            _make_det(
+                0.35,
+                0.65,
+                0.30,
+                0.66,
+                edge_hash=_distinct_edge_hash(i % 25),
+                p95=220.0,
+                grad95=690.0,
+                fg_bgr=(215.0, 216.0, 217.0),
+            )
+        ]
+        if i % 4 == 0:
+            row.append(
+                _make_det(
+                    0.35,
+                    0.65,
+                    0.68,
+                    0.94,
+                    edge_hash=_distinct_edge_hash(100 + (i % 12)),
+                    p95=175.0,
+                    grad95=510.0,
+                    fg_bgr=(40.0, 157.0, 220.0),
+                    sample_bgr=(40.0, 157.0, 220.0),
+                )
+            )
+        if i in (20, 40, 60):
+            # Only 3 centered overlapping credits (< 3% of 150) must not form a 3rd band
+            row.append(
+                _make_det(
+                    0.30,
+                    0.70,
+                    0.02,
+                    0.32,
+                    edge_hash=_distinct_edge_hash(300 + i),
+                    p95=215.0,
+                    grad95=650.0,
+                    fg_bgr=(210.0, 212.0, 215.0),
+                )
+            )
+        frames.append(row)
+
+    prof = fit_visual_subtitle_profile(RoiRole.MAIN, frames)
+    assert prof is not None
+    assert len(prof.bands) == 2
+    assert all(b.cy >= 0.35 for b in prof.bands)

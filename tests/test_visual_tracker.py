@@ -372,3 +372,39 @@ def test_1d_changepoint_refinement_non_monotonic_noise_and_ambiguous_flag() -> N
     assert b_edge_app == 0.00 and m_edge_app > 0.30
     b_edge_dis, m_edge_dis = refine_boundary_changepoint(ts_edge, s_high, None, mode="disappear")
     assert b_edge_dis == 0.08 and m_edge_dis > 0.30
+
+
+def test_bilingual_companion_band_moving_background_preserves_continuity() -> None:
+    # Band 0 (CN) intact; thin Band 1 (EN) has bright moving texture lowering stroke_grad_cos
+    bg_moving = np.full((160, 1024, 3), 24, dtype=np.uint8)
+    bg_moving[92:136, 180:840:16] = (175, 185, 195)
+
+    lines = [
+        ("还是能打破动量守恒", 24, (255, 255, 255), None),
+        ("or violate momentum conservation.", 96, (30, 165, 230), None),
+    ]
+    img0, bb0, pm0 = _render_roi_with_text(lines, font_size=30)
+    gx0, gy0 = extract_compact_gradients(img0)
+    rec0 = VisualFrameRecord(0, 0.0, pm0, gx0, gy0, bb0)
+
+    # Render frame 1 with bright moving stripes over Band 1 while reusing same text & prob map
+    img1, _, _ = _render_roi_with_text(lines, bg_fn=bg_moving, font_size=30)
+    gx1, gy1 = extract_compact_gradients(img1)
+    rec1 = VisualFrameRecord(1, 0.2, pm0.copy(), gx1, gy1, bb0)
+
+    cont_same = compute_visual_continuity(rec0, rec1)
+    assert cont_same.per_band[0]["stroke_grad_cos"] >= 0.75
+    assert cont_same.per_band[1]["det_iou"] >= 0.85
+    assert cont_same.same_cue is True
+
+    # True dialogue switch changes Band 0 + Band 1 text -> must split!
+    img2, bb2, pm2 = _render_roi_with_text(
+        [
+            ("但后来想到尼古拉", 24, (255, 255, 255), None),
+            ("Short reply.", 96, (30, 165, 230), None),
+        ],
+        font_size=30,
+    )
+    gx2, gy2 = extract_compact_gradients(img2)
+    rec2 = VisualFrameRecord(2, 0.4, pm2, gx2, gy2, bb2)
+    assert compute_visual_continuity(rec1, rec2).same_cue is False
