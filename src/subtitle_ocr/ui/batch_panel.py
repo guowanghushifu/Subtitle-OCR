@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -22,6 +23,7 @@ class BatchQueuePanel(QtWidgets.QWidget):
     openItemRequested = QtCore.Signal(int)
     assignCurrentRoiRequested = QtCore.Signal(int)
     queueCountChanged = QtCore.Signal(int)
+    directorySelected = QtCore.Signal(str)
 
     COL_NAME = 0
     COL_STATUS = 1
@@ -33,6 +35,7 @@ class BatchQueuePanel(QtWidgets.QWidget):
         self.setAcceptDrops(True)
         self._items: list[BatchItem] = []
         self._running = False
+        self._initial_dir_provider: Callable[[], str] | None = None
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -120,6 +123,9 @@ class BatchQueuePanel(QtWidgets.QWidget):
     def set_running(self, running: bool) -> None:
         self._running = running
         self._update_controls()
+
+    def set_initial_dir_provider(self, provider: Callable[[], str] | None) -> None:
+        self._initial_dir_provider = provider
 
     def add_videos(self, paths: list[Path]) -> int:
         existing = {item.video_path.resolve() for item in self._items}
@@ -237,14 +243,17 @@ class BatchQueuePanel(QtWidgets.QWidget):
 
     def _on_add_clicked(self) -> None:
         exts = " ".join(f"*{ext}" for ext in VIDEO_EXTENSIONS)
+        start_dir = self._initial_dir_provider() if self._initial_dir_provider is not None else ""
         files, _ = QtWidgets.QFileDialog.getOpenFileNames(
             self,
             "添加视频到批量队列",
-            "",
+            start_dir,
             f"视频文件 ({exts});;所有文件 (*)",
         )
         if files:
-            self.add_videos([Path(f) for f in files])
+            chosen = [Path(f) for f in files]
+            self.directorySelected.emit(str(chosen[0].parent))
+            self.add_videos(chosen)
 
     def _on_assign_roi_clicked(self) -> None:
         rows = [idx.row() for idx in self.table.selectionModel().selectedRows()]

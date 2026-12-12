@@ -15,6 +15,7 @@ class SubtitleTableWidget(QtWidgets.QWidget):
     seekRequested = QtCore.Signal(float)
     exportRequested = QtCore.Signal()
     entriesChanged = QtCore.Signal(int)
+    entryEdited = QtCore.Signal(int)
 
     COL_INDEX = 0
     COL_ROLE = 1
@@ -278,6 +279,7 @@ class SubtitleTableWidget(QtWidgets.QWidget):
             cjk_w = max(1, fm.horizontalAdvance("汉"))
             row_h = self._compute_row_height(text, fm, base_h, cjk_w, self._text_col_width())
             self.table.setRowHeight(row, row_h)
+            self.entryEdited.emit(row)
 
     def delete_selected(self) -> None:
         if self.table.state() == QtWidgets.QAbstractItemView.State.EditingState:

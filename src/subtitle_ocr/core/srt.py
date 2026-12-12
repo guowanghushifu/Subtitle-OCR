@@ -7,6 +7,8 @@ from pathlib import Path
 
 from ..models import RoiRole, SubtitleEntry
 
+TOP_NOTE_SRT_POSITION_TAG = r"{\an8}"
+
 
 def format_srt_timestamp(seconds: float) -> str:
     """Format seconds as ``HH:MM:SS,mmm`` with safe millisecond rounding carry-over."""
@@ -31,6 +33,8 @@ def entries_to_srt(entries: Sequence[SubtitleEntry]) -> str:
         start_tc = format_srt_timestamp(entry.start_sec)
         end_tc = format_srt_timestamp(entry.end_sec)
         text = entry.text.strip()
+        if entry.role == RoiRole.TOP_NOTE and not text.startswith(TOP_NOTE_SRT_POSITION_TAG):
+            text = f"{TOP_NOTE_SRT_POSITION_TAG}{text}"
         blocks.append(f"{index}\n{start_tc} --> {end_tc}\n{text}")
 
     if not blocks:

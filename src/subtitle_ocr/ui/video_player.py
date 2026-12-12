@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 
 import cv2
 import numpy as np
 from PySide6 import QtCore, QtGui, QtMultimedia, QtMultimediaWidgets, QtWidgets
 
+from ..constants import DEFAULT_TOP_NOTE_ROI
 from ..core.ffmpeg import extract_single_frame
 from ..core.srt import format_srt_timestamp
-from ..models import NormalizedRect, RoiRole, VideoMeta, default_main_roi
+from ..models import NormalizedRect, RoiRole, SubtitleEntry, VideoMeta, default_main_roi
 from .roi_overlay import RoiOverlayItem
+from .subtitle_overlay import (
+    DEFAULT_SUBTITLE_OVERLAY_FONT_SIZE,
+    SUBTITLE_OVERLAY_FONT_SIZES,
+    SubtitleOverlayItem,
+)
 
 
 def _format_tc_dot(seconds: float) -> str:
@@ -69,6 +76,15 @@ class VideoCanvasView(QtWidgets.QGraphicsView):
         self._center_placeholder()
 
         self._roi_items: dict[RoiRole, RoiOverlayItem] = {}
+        self._subtitle_items: dict[RoiRole, SubtitleOverlayItem] = {}
+        for role in (RoiRole.MAIN, RoiRole.TOP_NOTE):
+            ov = SubtitleOverlayItem(
+                role=role,
+                scene_size=self._video_size,
+                anchor_rect=self._anchor_rect_for_role(role),
+            )
+            self._scene.addItem(ov)
+            self._subtitle_items[role] = ov
         self._active_role: RoiRole = RoiRole.MAIN
         self._draw_armed: bool = False
         self._drawing = False
@@ -95,8 +111,42 @@ class VideoCanvasView(QtWidgets.QGraphicsView):
         self.video_item.setSize(self._video_size)
         for item in self._roi_items.values():
             item.set_scene_size(self._video_size)
+        self._sync_subtitle_anchors()
         self._center_placeholder()
         self._fit_scene()
+
+    def _anchor_rect_for_role(self, role: RoiRole) -> QtCore.QRectF:
+        if role in self._roi_items:
+            return self._roi_items[role].scene_rect()
+        norm = (
+            default_main_roi()
+            if role == RoiRole.MAIN
+            else NormalizedRect(*DEFAULT_TOP_NOTE_ROI)
+        )
+        sw = max(1.0, self._video_size.width())
+        sh = max(1.0, self._video_size.height())
+        return QtCore.QRectF(norm.x * sw, norm.y * sh, norm.w * sw, norm.h * sh)
+
+    def _sync_subtitle_anchors(self) -> None:
+        for role, item in self._subtitle_items.items():
+            item.set_anchor_rect(self._anchor_rect_for_role(role), self._video_size)
+
+    def subtitle_overlay_item(self, role: RoiRole) -> SubtitleOverlayItem:
+        return self._subtitle_items[role]
+
+    def set_subtitle_texts(self, texts: dict[RoiRole, str]) -> None:
+        for role, item in self._subtitle_items.items():
+            item.set_text(texts.get(role, ""))
+
+    def subtitle_texts(self) -> dict[RoiRole, str]:
+        return {role: item.text() for role, item in self._subtitle_items.items()}
+
+    def set_subtitle_font_size(self, size_px: int) -> None:
+        for item in self._subtitle_items.values():
+            item.set_font_size(size_px)
+
+    def subtitle_font_size(self) -> int:
+        return self._subtitle_items[RoiRole.MAIN].font_size()
 
     def set_draw_armed(self, armed: bool, role: RoiRole | None = None) -> None:
         if role is not None:
@@ -147,6 +197,7 @@ class VideoCanvasView(QtWidgets.QGraphicsView):
         for r, item in self._roi_items.items():
             item.set_active(r == self._active_role)
 
+        self._sync_subtitle_anchors()
         if emit_signal:
             self.roisChanged.emit(self.rois())
 
@@ -155,10 +206,12 @@ class VideoCanvasView(QtWidgets.QGraphicsView):
             item = self._roi_items.pop(RoiRole.TOP_NOTE)
             self._scene.removeItem(item)
             self.set_active_role(RoiRole.MAIN)
+            self._sync_subtitle_anchors()
             self.roisChanged.emit(self.rois())
 
     def _on_item_geometry_changed(self, role: RoiRole, rect: NormalizedRect) -> None:
         del role, rect
+        self._sync_subtitle_anchors()
         self.roisChanged.emit(self.rois())
 
     def _on_item_activated(self, role: RoiRole) -> None:
@@ -168,9 +221,15 @@ class VideoCanvasView(QtWidgets.QGraphicsView):
         rect = self._scene.sceneRect()
         if rect.width() > 0 and rect.height() > 0:
             self.fitInView(rect, QtCore.Qt.AspectRatioMode.KeepAspectRatio)
+            for item in self._subtitle_items.values():
+                item.refresh_layout()
 
     def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
         super().resizeEvent(event)
+        self._fit_scene()
+
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        super().showEvent(event)
         self._fit_scene()
 
     def _clamp_scene_pt(self, pt: QtCore.QPointF) -> QtCore.QPointF:
@@ -265,6 +324,19 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         self._slider_dragging = False
         self._syncing_spinboxes = False
         self._duration_ms = 0
+        self._last_nonzero_volume: int = 80
+        self._syncing_volume: bool = False
+        self._subtitle_cues: dict[RoiRole, list[tuple[int, int, str]]] = {
+            RoiRole.MAIN: [],
+            RoiRole.TOP_NOTE: [],
+        }
+        self._has_completed_subtitles: bool = False
+        self._overlay_loaded_for_ocr: bool = False
+        self._overlay_enabled: bool = False
+        self._last_pos_ms: int = 0
+        self._subtitle_timer = QtCore.QTimer(self)
+        self._subtitle_timer.setInterval(33)
+        self._subtitle_timer.timeout.connect(self._on_subtitle_poll_tick)
 
         self.player = QtMultimedia.QMediaPlayer(self)
         self.audio_output = QtMultimedia.QAudioOutput(self)
@@ -365,7 +437,26 @@ class VideoPlayerWidget(QtWidgets.QWidget):
             b.setEnabled(False)
 
         self.btn_mute = QtWidgets.QPushButton("静音")
+        self.btn_mute.setObjectName("muteBtn")
         self.btn_mute.setCheckable(True)
+        self.btn_mute.setFixedWidth(68)
+        self.btn_subtitle_overlay = QtWidgets.QPushButton("字幕对照")
+        self.btn_subtitle_overlay.setObjectName("subtitleOverlayBtn")
+        self.btn_subtitle_overlay.setCheckable(True)
+        self.btn_subtitle_overlay.setEnabled(False)
+        self.btn_subtitle_overlay.setToolTip(
+            "完成 OCR 后点击播放将自动在画面叠加已识别字幕（主字幕在主框上方，注释在注释框下方）"
+        )
+        self.combo_subtitle_font_size = QtWidgets.QComboBox()
+        self.combo_subtitle_font_size.setObjectName("subtitleFontSizeCombo")
+        for sz in SUBTITLE_OVERLAY_FONT_SIZES:
+            self.combo_subtitle_font_size.addItem(f"{sz}px", sz)
+        default_idx = self.combo_subtitle_font_size.findData(DEFAULT_SUBTITLE_OVERLAY_FONT_SIZE)
+        if default_idx >= 0:
+            self.combo_subtitle_font_size.setCurrentIndex(default_idx)
+        self.combo_subtitle_font_size.setFixedWidth(72)
+        self.combo_subtitle_font_size.setToolTip("调整画面对照字幕字体大小")
+        self.combo_subtitle_font_size.setVisible(False)
         self.vol_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
         self.vol_slider.setRange(0, 100)
         self.vol_slider.setValue(80)
@@ -377,6 +468,8 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         ctrl_row.addWidget(self.btn_next_frame)
         ctrl_row.addWidget(self.btn_fwd_5s)
         ctrl_row.addStretch(1)
+        ctrl_row.addWidget(self.btn_subtitle_overlay)
+        ctrl_row.addWidget(self.combo_subtitle_font_size)
         ctrl_row.addWidget(self.btn_mute)
         ctrl_row.addWidget(self.vol_slider)
         root.addLayout(ctrl_row)
@@ -407,8 +500,10 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         self.seek_slider.sliderReleased.connect(self._on_slider_released)
         self.seek_slider.sliderMoved.connect(self._on_slider_moved)
 
-        self.btn_mute.toggled.connect(self.audio_output.setMuted)
-        self.vol_slider.valueChanged.connect(lambda v: self.audio_output.setVolume(v / 100.0))
+        self.btn_subtitle_overlay.toggled.connect(self.set_subtitle_overlay_enabled)
+        self.combo_subtitle_font_size.currentIndexChanged.connect(self._on_subtitle_font_size_changed)
+        self.btn_mute.toggled.connect(self._on_mute_toggled)
+        self.vol_slider.valueChanged.connect(self._on_volume_changed)
 
         self.player.positionChanged.connect(self._on_position_changed)
         self.player.durationChanged.connect(self._on_duration_changed)
@@ -426,6 +521,9 @@ class VideoPlayerWidget(QtWidgets.QWidget):
             self.canvas.set_rois(rois, emit_signal=False)
 
         self.player.stop()
+        self._subtitle_timer.stop()
+        self._last_pos_ms = 0
+        self.clear_subtitles()
         self.player.setSource(QtCore.QUrl.fromLocalFile(str(meta.path)))
         self._duration_ms = int(round(meta.duration_sec * 1000))
         self.seek_slider.setRange(0, max(0, self._duration_ms))
@@ -469,6 +567,9 @@ class VideoPlayerWidget(QtWidgets.QWidget):
             self.player.pause()
         self.player.setPosition(ms)
         self._update_time_label(ms, self._duration_ms)
+        self._last_pos_ms = ms
+        if self._overlay_enabled:
+            self._update_subtitle_overlay(ms)
 
     def seek_relative_ms(self, delta_ms: int) -> None:
         if self._video_meta is None:
@@ -477,6 +578,9 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         if self._duration_ms > 0:
             target = min(self._duration_ms, target)
         self.player.setPosition(target)
+        self._last_pos_ms = target
+        if self._overlay_enabled:
+            self._update_subtitle_overlay(target)
 
     def step_frames(self, count: int) -> None:
         if self._video_meta is None:
@@ -492,7 +596,149 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         if self.player.playbackState() == QtMultimedia.QMediaPlayer.PlaybackState.PlayingState:
             self.player.pause()
         else:
+            self._activate_subtitles_for_playback()
             self.player.play()
+
+    @staticmethod
+    def _index_subtitle_entries(
+        entries: Sequence[SubtitleEntry],
+    ) -> dict[RoiRole, list[tuple[int, int, str]]]:
+        indexed: dict[RoiRole, list[tuple[int, int, str]]] = {
+            RoiRole.MAIN: [],
+            RoiRole.TOP_NOTE: [],
+        }
+        for entry in entries:
+            text = entry.text.strip()
+            if not text:
+                continue
+            start_ms = max(0, int(round(entry.start_sec * 1000.0)))
+            end_ms = max(0, int(round(entry.end_sec * 1000.0)))
+            if end_ms <= start_ms:
+                continue
+            indexed.setdefault(entry.role, []).append((start_ms, end_ms, text))
+        for cue_list in indexed.values():
+            cue_list.sort(key=lambda item: (item[0], item[1]))
+        return indexed
+
+    def _active_subtitle_texts(self, pos_ms: int) -> dict[RoiRole, str]:
+        active: dict[RoiRole, str] = {}
+        for role, cue_list in self._subtitle_cues.items():
+            lines: list[str] = []
+            for start_ms, end_ms, text in cue_list:
+                if start_ms > pos_ms:
+                    break
+                if start_ms <= pos_ms < end_ms:
+                    lines.append(text)
+            if lines:
+                active[role] = "\n".join(lines)
+        return active
+
+    def _update_subtitle_overlay(self, pos_ms: int) -> None:
+        if not self._overlay_enabled:
+            self.canvas.set_subtitle_texts({})
+            return
+        self.canvas.set_subtitle_texts(self._active_subtitle_texts(pos_ms))
+
+    def set_completed_subtitles(self, entries: Sequence[SubtitleEntry]) -> None:
+        self._subtitle_cues = self._index_subtitle_entries(entries)
+        has_any = any(self._subtitle_cues.values())
+        self._has_completed_subtitles = has_any
+        self._overlay_loaded_for_ocr = False
+        self._overlay_enabled = False
+        self._subtitle_timer.stop()
+
+        prev = self.btn_subtitle_overlay.blockSignals(True)
+        try:
+            self.btn_subtitle_overlay.setEnabled(has_any)
+            self.btn_subtitle_overlay.setChecked(False)
+        finally:
+            self.btn_subtitle_overlay.blockSignals(prev)
+        self.combo_subtitle_font_size.setVisible(False)
+        self.canvas.set_subtitle_texts({})
+
+    def update_subtitles(self, entries: Sequence[SubtitleEntry]) -> None:
+        if not self._has_completed_subtitles:
+            return
+        indexed = self._index_subtitle_entries(entries)
+        if not any(indexed.values()):
+            self.clear_subtitles()
+            return
+        self._subtitle_cues = indexed
+        if self._overlay_enabled:
+            self._update_subtitle_overlay(self._last_pos_ms)
+
+    def clear_subtitles(self) -> None:
+        self._subtitle_cues = {RoiRole.MAIN: [], RoiRole.TOP_NOTE: []}
+        self._has_completed_subtitles = False
+        self._overlay_loaded_for_ocr = False
+        self._overlay_enabled = False
+        self._subtitle_timer.stop()
+
+        prev = self.btn_subtitle_overlay.blockSignals(True)
+        try:
+            self.btn_subtitle_overlay.setEnabled(False)
+            self.btn_subtitle_overlay.setChecked(False)
+        finally:
+            self.btn_subtitle_overlay.blockSignals(prev)
+        self.combo_subtitle_font_size.setVisible(False)
+        self.canvas.set_subtitle_texts({})
+
+    def subtitle_font_size(self) -> int:
+        return self.canvas.subtitle_font_size()
+
+    def set_subtitle_font_size(self, size_px: int) -> None:
+        idx = self.combo_subtitle_font_size.findData(int(size_px))
+        if idx >= 0:
+            prev = self.combo_subtitle_font_size.blockSignals(True)
+            try:
+                self.combo_subtitle_font_size.setCurrentIndex(idx)
+            finally:
+                self.combo_subtitle_font_size.blockSignals(prev)
+        self.canvas.set_subtitle_font_size(int(size_px))
+
+    def _on_subtitle_font_size_changed(self) -> None:
+        size_px = int(
+            self.combo_subtitle_font_size.currentData() or DEFAULT_SUBTITLE_OVERLAY_FONT_SIZE
+        )
+        self.canvas.set_subtitle_font_size(size_px)
+
+    def has_completed_subtitles(self) -> bool:
+        return self._has_completed_subtitles
+
+    def is_subtitle_overlay_enabled(self) -> bool:
+        return self._overlay_enabled
+
+    def set_subtitle_overlay_enabled(self, enabled: bool) -> None:
+        active = bool(enabled) and self._has_completed_subtitles
+        self._overlay_enabled = active
+        prev = self.btn_subtitle_overlay.blockSignals(True)
+        try:
+            self.btn_subtitle_overlay.setChecked(active)
+        finally:
+            self.btn_subtitle_overlay.blockSignals(prev)
+        self.combo_subtitle_font_size.setVisible(active)
+
+        if active:
+            self._update_subtitle_overlay(self._last_pos_ms)
+            if self.player.playbackState() == QtMultimedia.QMediaPlayer.PlaybackState.PlayingState:
+                self._subtitle_timer.start()
+        else:
+            self._subtitle_timer.stop()
+            self.canvas.set_subtitle_texts({})
+
+    def _activate_subtitles_for_playback(self) -> None:
+        if self._has_completed_subtitles and not self._overlay_loaded_for_ocr:
+            self._overlay_loaded_for_ocr = True
+            self.set_subtitle_overlay_enabled(True)
+        elif self._overlay_enabled:
+            self._update_subtitle_overlay(self._last_pos_ms)
+
+    def _on_subtitle_poll_tick(self) -> None:
+        if not self._overlay_enabled or self._slider_dragging:
+            return
+        pos_ms = max(0, self.player.position())
+        self._last_pos_ms = pos_ms
+        self._update_subtitle_overlay(pos_ms)
 
     def grab_current_frame_bgr(self) -> np.ndarray | None:
         """Capture current video frame via QVideoSink, falling back to FFmpeg if needed."""
@@ -590,15 +836,25 @@ class VideoPlayerWidget(QtWidgets.QWidget):
 
     def _on_slider_released(self) -> None:
         self._slider_dragging = False
-        self.player.setPosition(self.seek_slider.value())
+        val = self.seek_slider.value()
+        self._last_pos_ms = val
+        self.player.setPosition(val)
+        if self._overlay_enabled:
+            self._update_subtitle_overlay(val)
 
     def _on_slider_moved(self, value: int) -> None:
+        self._last_pos_ms = value
         self._update_time_label(value, self._duration_ms)
+        if self._overlay_enabled:
+            self._update_subtitle_overlay(value)
 
     def _on_position_changed(self, pos_ms: int) -> None:
         if not self._slider_dragging:
+            self._last_pos_ms = pos_ms
             self.seek_slider.setValue(pos_ms)
             self._update_time_label(pos_ms, self._duration_ms)
+            if self._overlay_enabled:
+                self._update_subtitle_overlay(pos_ms)
 
     def _on_duration_changed(self, dur_ms: int) -> None:
         if dur_ms > 0:
@@ -609,6 +865,51 @@ class VideoPlayerWidget(QtWidgets.QWidget):
     def _on_playback_state_changed(self, state: QtMultimedia.QMediaPlayer.PlaybackState) -> None:
         playing = state == QtMultimedia.QMediaPlayer.PlaybackState.PlayingState
         self.btn_play.setText("暂停" if playing else "播放")
+        if playing:
+            self._activate_subtitles_for_playback()
+            if self._overlay_enabled:
+                self._subtitle_timer.start()
+        else:
+            self._subtitle_timer.stop()
 
     def _update_time_label(self, pos_ms: int, dur_ms: int) -> None:
         self.lbl_time.setText(f"{_format_tc_dot(pos_ms / 1000.0)} / {_format_tc_dot(dur_ms / 1000.0)}")
+
+    def _on_mute_toggled(self, muted: bool) -> None:
+        if self._syncing_volume:
+            return
+        self._syncing_volume = True
+        try:
+            if muted:
+                if self.vol_slider.value() > 0:
+                    self._last_nonzero_volume = self.vol_slider.value()
+                self.audio_output.setMuted(True)
+                self.vol_slider.setValue(0)
+                self.btn_mute.setText("已静音")
+            else:
+                restored = self._last_nonzero_volume if self._last_nonzero_volume > 0 else 80
+                self.vol_slider.setValue(restored)
+                self.audio_output.setVolume(restored / 100.0)
+                self.audio_output.setMuted(False)
+                self.btn_mute.setText("静音")
+        finally:
+            self._syncing_volume = False
+
+    def _on_volume_changed(self, value: int) -> None:
+        if self._syncing_volume:
+            return
+        self._syncing_volume = True
+        try:
+            if value > 0:
+                self._last_nonzero_volume = value
+                self.audio_output.setVolume(value / 100.0)
+                self.audio_output.setMuted(False)
+                self.btn_mute.setChecked(False)
+                self.btn_mute.setText("静音")
+            else:
+                self.audio_output.setVolume(0.0)
+                self.audio_output.setMuted(True)
+                self.btn_mute.setChecked(True)
+                self.btn_mute.setText("已静音")
+        finally:
+            self._syncing_volume = False

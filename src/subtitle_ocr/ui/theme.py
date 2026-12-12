@@ -110,6 +110,18 @@ QPushButton#topRoiBtn:checked {
     color: #FCD34D;
     font-weight: 600;
 }
+QPushButton#subtitleOverlayBtn:checked {
+    background-color: rgba(16, 185, 129, 0.25);
+    border-color: #10B981;
+    color: #6EE7B7;
+    font-weight: 600;
+}
+QPushButton#muteBtn:checked {
+    background-color: rgba(239, 68, 68, 0.22);
+    border-color: #EF4444;
+    color: #FCA5A5;
+    font-weight: 600;
+}
 QLineEdit, QSpinBox, QDoubleSpinBox, QTimeEdit, QComboBox {
     background-color: #14161B;
     border: 1px solid #323744;
@@ -299,6 +311,18 @@ QPushButton#topRoiBtn:checked {
     background-color: #FEF3C7;
     border-color: #D97706;
     color: #B45309;
+    font-weight: 600;
+}
+QPushButton#subtitleOverlayBtn:checked {
+    background-color: #D1FAE5;
+    border-color: #059669;
+    color: #047857;
+    font-weight: 600;
+}
+QPushButton#muteBtn:checked {
+    background-color: #FEE2E2;
+    border-color: #DC2626;
+    color: #B91C1C;
     font-weight: 600;
 }
 QLineEdit, QSpinBox, QDoubleSpinBox, QTimeEdit, QComboBox {

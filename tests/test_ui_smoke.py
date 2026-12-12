@@ -19,9 +19,13 @@ from subtitle_ocr.ui.batch_panel import BatchQueuePanel  # noqa: E402
 from subtitle_ocr.ui.main_window import DurationTimeEdit, MainWindow  # noqa: E402
 from subtitle_ocr.ui.roi_overlay import RoiOverlayItem  # noqa: E402
 from subtitle_ocr.ui.settings_dialog import SettingsDialog  # noqa: E402
+from subtitle_ocr.ui.subtitle_overlay import (  # noqa: E402
+    DEFAULT_SUBTITLE_OVERLAY_FONT_SIZE,
+    SubtitleOverlayItem,
+)
 from subtitle_ocr.ui.subtitle_table import SubtitleTableWidget  # noqa: E402
 from subtitle_ocr.ui.theme import apply_theme  # noqa: E402
-from subtitle_ocr.ui.video_player import VideoPlayerWidget  # noqa: E402
+from subtitle_ocr.ui.video_player import VideoCanvasView, VideoPlayerWidget  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -84,8 +88,8 @@ def test_batch_panel_and_settings_dialog(qapp: QtWidgets.QApplication, tmp_path:
     assert panel.items()[0].output_srt_path == v1.with_suffix(".srt")
 
     cfg = AppConfig()
-    assert APP_VERSION == "0.1.1"
-    assert __version__ == "0.1.1"
+    assert APP_VERSION == "0.1.2"
+    assert __version__ == "0.1.2"
     assert cfg.ocr_settings.model_variant == "medium"
     assert cfg.ocr_settings.min_confidence == 0.95
     assert cfg.ocr_settings.similarity_threshold == 0.90
@@ -466,3 +470,404 @@ def test_subtitle_table_bulk_populate_and_delete(qapp: QtWidgets.QApplication) -
     assert tw.entries() == []
     assert tw.btn_export.isEnabled() is False
     assert emitted_counts[-1] == 0
+
+
+def test_subtitle_overlay_positioning_and_passthrough(qapp: QtWidgets.QApplication) -> None:
+    canvas = VideoCanvasView()
+    canvas.resize(640, 360)
+    canvas.show()
+    qapp.processEvents()
+
+    canvas.set_video_dimensions(1280, 720)
+    canvas.set_rois(
+        {
+            RoiRole.MAIN: NormalizedRect(0.10, 0.78, 0.80, 0.17),
+            RoiRole.TOP_NOTE: NormalizedRect(0.12, 0.04, 0.76, 0.14),
+        }
+    )
+    canvas.set_subtitle_texts(
+        {
+            RoiRole.MAIN: "有些人天生就爱瞎操心\nSome people are just natural-born worriers.",
+            RoiRole.TOP_NOTE: "顶部注释说明文字",
+        }
+    )
+
+    main_ov = canvas.subtitle_overlay_item(RoiRole.MAIN)
+    top_ov = canvas.subtitle_overlay_item(RoiRole.TOP_NOTE)
+    main_roi = canvas.roi_item(RoiRole.MAIN)
+    top_roi = canvas.roi_item(RoiRole.TOP_NOTE)
+    assert isinstance(main_ov, SubtitleOverlayItem)
+    assert isinstance(top_ov, SubtitleOverlayItem)
+    assert main_roi is not None and top_roi is not None
+    assert main_ov.isVisible() is True
+    assert top_ov.isVisible() is True
+    assert main_ov.font_size() == DEFAULT_SUBTITLE_OVERLAY_FONT_SIZE
+    assert main_ov.line_count() == 2
+
+    main_rect = main_ov.overlay_scene_rect()
+    top_rect = top_ov.overlay_scene_rect()
+    assert main_rect.bottom() <= main_roi.scene_rect().top()
+    assert top_rect.top() >= top_roi.scene_rect().bottom()
+
+    # Adaptive width: short text produces strictly narrower rect than bilingual text;
+    # long single-line text without explicit '\n' keeps line_count() == 1 and stays in scene.
+    canvas.set_subtitle_texts({RoiRole.MAIN: "好的", RoiRole.TOP_NOTE: "顶部注释说明文字"})
+    short_rect = main_ov.overlay_scene_rect()
+    assert short_rect.width() < main_rect.width()
+
+    long_single_line = (
+        "This is a deliberately very long single-line subtitle with no explicit newline characters at all"
+    )
+    canvas.set_subtitle_texts({RoiRole.MAIN: long_single_line, RoiRole.TOP_NOTE: "顶部注释说明文字"})
+    assert main_ov.line_count() == 1
+    long_rect = main_ov.overlay_scene_rect()
+    assert long_rect.width() > main_rect.width()
+    assert QtCore.QRectF(0.0, 0.0, 1280.0, 720.0).contains(long_rect)
+
+    # Restore bilingual text and verify font size scaling & borderless path rendering.
+    canvas.set_subtitle_texts(
+        {
+            RoiRole.MAIN: "有些人天生就爱瞎操心\nSome people are just natural-born worriers.",
+            RoiRole.TOP_NOTE: "顶部注释说明文字",
+        }
+    )
+    base_rect = main_ov.overlay_scene_rect()
+    canvas.set_subtitle_font_size(20)
+    larger_rect = main_ov.overlay_scene_rect()
+    assert larger_rect.width() > base_rect.width()
+    assert larger_rect.height() > base_rect.height()
+
+    rendered = QtGui.QImage(640, 360, QtGui.QImage.Format.Format_ARGB32)
+    rendered.fill(QtCore.Qt.GlobalColor.black)
+    painter = QtGui.QPainter(rendered)
+    canvas.render(painter)
+    painter.end()
+    assert not rendered.isNull()
+
+    # Moving ROIs repositions overlays relative to their updated boxes.
+    canvas.set_rois(
+        {
+            RoiRole.MAIN: NormalizedRect(0.10, 0.58, 0.80, 0.16),
+            RoiRole.TOP_NOTE: NormalizedRect(0.12, 0.14, 0.76, 0.14),
+        }
+    )
+    moved_main_rect = main_ov.overlay_scene_rect()
+    moved_top_rect = top_ov.overlay_scene_rect()
+    assert moved_main_rect.bottom() <= canvas.roi_item(RoiRole.MAIN).scene_rect().top()  # type: ignore[union-attr]
+    assert moved_top_rect.top() >= canvas.roi_item(RoiRole.TOP_NOTE).scene_rect().bottom()  # type: ignore[union-attr]
+    assert moved_main_rect.bottom() < main_rect.bottom()
+    assert moved_top_rect.top() > top_rect.top()
+
+    # Extreme ROI near scene edges keeps overlays clamped inside scene bounds & passes clicks through.
+    canvas.set_rois(
+        {
+            RoiRole.MAIN: NormalizedRect(0.10, 0.0, 0.80, 0.25),
+            RoiRole.TOP_NOTE: NormalizedRect(0.10, 0.85, 0.80, 0.15),
+        }
+    )
+    clamped_main = main_ov.overlay_scene_rect()
+    clamped_top = top_ov.overlay_scene_rect()
+    scene_rect = QtCore.QRectF(0.0, 0.0, 1280.0, 720.0)
+    assert scene_rect.contains(clamped_main)
+    assert scene_rect.contains(clamped_top)
+
+    assert main_ov.shape().isEmpty()
+    assert main_ov.acceptedMouseButtons() == QtCore.Qt.MouseButton.NoButton
+    view_pt = canvas.mapFromScene(clamped_main.center())
+    assert canvas.itemAt(view_pt) is canvas.roi_item(RoiRole.MAIN)
+    canvas.close()
+
+
+def test_player_loads_completed_subtitles_on_play_and_syncs_edits(
+    qapp: QtWidgets.QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del qapp
+    monkeypatch.setattr("subtitle_ocr.config.get_app_config_dir", lambda: tmp_path / "cfg")
+    fake_ffmpeg = tmp_path / "ffmpeg"
+    fake_ffmpeg.write_bytes(b"")
+    demo_video = tmp_path / "demo.mp4"
+    demo_video.write_bytes(b"")
+    monkeypatch.setattr("subtitle_ocr.ui.main_window.find_ffmpeg", lambda _custom=None: fake_ffmpeg)
+    monkeypatch.setattr(
+        "subtitle_ocr.ui.main_window.probe_video",
+        lambda path, _ff: VideoMeta(path=path, width=1280, height=720, fps=25.0, duration_sec=20.0),
+    )
+
+    win = MainWindow(check_ffmpeg_on_start=False)
+    assert win.load_video_file(demo_video) is True
+    win.player_widget.set_rois(
+        {
+            RoiRole.MAIN: NormalizedRect(0.10, 0.78, 0.80, 0.17),
+            RoiRole.TOP_NOTE: NormalizedRect(0.12, 0.04, 0.76, 0.14),
+        }
+    )
+
+    # Live streaming entries during unfinished OCR must NOT trigger overlay on Play.
+    win.subtitle_table.append_live_entry(
+        SubtitleEntry(RoiRole.MAIN, 0.5, 2.0, "进行中实时条目", 0.95)
+    )
+    assert win.player_widget.has_completed_subtitles() is False
+    assert win.player_widget.btn_subtitle_overlay.isEnabled() is False
+    assert win.player_widget.combo_subtitle_font_size.isHidden() is True
+    win.player_widget.seek_to_sec(1.0, pause=True)
+    win.player_widget.btn_play.click()
+    assert win.player_widget.is_subtitle_overlay_enabled() is False
+    assert win.player_widget.combo_subtitle_font_size.isHidden() is True
+    assert win.player_widget.canvas.subtitle_texts() == {RoiRole.MAIN: "", RoiRole.TOP_NOTE: ""}
+    win.player_widget.player.stop()
+
+    # Completing OCR marks subtitles ready, but does not display until Play is clicked.
+    entries = [
+        SubtitleEntry(
+            RoiRole.MAIN,
+            1.0,
+            3.0,
+            "有些人天生就爱瞎操心\nSome people are just natural-born worriers.",
+            0.98,
+        ),
+        SubtitleEntry(RoiRole.TOP_NOTE, 1.5, 2.8, "顶部注释第一条", 0.96),
+        SubtitleEntry(RoiRole.MAIN, 5.0, 7.0, "主字幕第二句", 0.97),
+    ]
+    win._on_single_finished(entries, "CPU")
+    assert win.player_widget.has_completed_subtitles() is True
+    assert win.player_widget.btn_subtitle_overlay.isEnabled() is True
+    assert win.player_widget.is_subtitle_overlay_enabled() is False
+    assert win.player_widget.combo_subtitle_font_size.isHidden() is True
+    win.player_widget.seek_to_sec(2.0, pause=True)
+    assert win.player_widget.canvas.subtitle_texts() == {RoiRole.MAIN: "", RoiRole.TOP_NOTE: ""}
+
+    # Clicking Play loads completed OCR subtitles onto canvas at respective ROI anchors.
+    win.player_widget.btn_play.click()
+    assert win.player_widget.is_subtitle_overlay_enabled() is True
+    assert win.player_widget.btn_subtitle_overlay.isChecked() is True
+    assert win.player_widget.combo_subtitle_font_size.isHidden() is False
+    assert win.player_widget.subtitle_font_size() == DEFAULT_SUBTITLE_OVERLAY_FONT_SIZE
+    assert win.player_widget.combo_subtitle_font_size.currentData() == DEFAULT_SUBTITLE_OVERLAY_FONT_SIZE
+    assert win.player_widget.canvas.subtitle_texts() == {
+        RoiRole.MAIN: "有些人天生就爱瞎操心\nSome people are just natural-born worriers.",
+        RoiRole.TOP_NOTE: "顶部注释第一条",
+    }
+    main_ov_rect = win.player_widget.canvas.subtitle_overlay_item(RoiRole.MAIN).overlay_scene_rect()
+    top_ov_rect = win.player_widget.canvas.subtitle_overlay_item(RoiRole.TOP_NOTE).overlay_scene_rect()
+    main_roi_rect = win.player_widget.canvas.roi_item(RoiRole.MAIN).scene_rect()  # type: ignore[union-attr]
+    top_roi_rect = win.player_widget.canvas.roi_item(RoiRole.TOP_NOTE).scene_rect()  # type: ignore[union-attr]
+    assert main_ov_rect.bottom() <= main_roi_rect.top()
+    assert top_ov_rect.top() >= top_roi_rect.bottom()
+
+    # Changing font-size dropdown immediately updates overlay size.
+    idx_18 = win.player_widget.combo_subtitle_font_size.findData(18)
+    assert idx_18 >= 0
+    win.player_widget.combo_subtitle_font_size.setCurrentIndex(idx_18)
+    assert win.player_widget.subtitle_font_size() == 18
+    resized_rect = win.player_widget.canvas.subtitle_overlay_item(RoiRole.MAIN).overlay_scene_rect()
+    assert resized_rect.width() > main_ov_rect.width()
+    assert resized_rect.height() > main_ov_rect.height()
+
+    # Pausing keeps overlay enabled for side-by-side proofreading; seeking tracks timeline.
+    win.player_widget.player.pause()
+    assert win.player_widget.is_subtitle_overlay_enabled() is True
+
+    win.player_widget.seek_to_sec(4.0, pause=True)
+    assert win.player_widget.canvas.subtitle_texts() == {RoiRole.MAIN: "", RoiRole.TOP_NOTE: ""}
+
+    win.player_widget.seek_to_sec(6.0, pause=True)
+    assert win.player_widget.canvas.subtitle_texts() == {
+        RoiRole.MAIN: "主字幕第二句",
+        RoiRole.TOP_NOTE: "",
+    }
+
+    # Inline edit in subtitle table immediately updates displayed overlay text.
+    edited_item = win.subtitle_table.table.item(2, SubtitleTableWidget.COL_TEXT)
+    assert edited_item is not None
+    edited_item.setText("修正后的主字幕")
+    assert win.player_widget.canvas.subtitle_texts()[RoiRole.MAIN] == "修正后的主字幕"
+
+    # Deleting the active cue clears it from canvas immediately.
+    win.subtitle_table.table.selectRow(2)
+    win.subtitle_table.delete_selected()
+    assert win.player_widget.canvas.subtitle_texts()[RoiRole.MAIN] == ""
+
+    # Toggle button hides and restores overlay & font-size dropdown cleanly, preserving font size.
+    win.player_widget.seek_to_sec(2.0, pause=True)
+    assert (
+        win.player_widget.canvas.subtitle_texts()[RoiRole.MAIN]
+        == "有些人天生就爱瞎操心\nSome people are just natural-born worriers."
+    )
+    win.player_widget.btn_subtitle_overlay.click()
+    assert win.player_widget.is_subtitle_overlay_enabled() is False
+    assert win.player_widget.combo_subtitle_font_size.isHidden() is True
+    assert win.player_widget.canvas.subtitle_texts() == {RoiRole.MAIN: "", RoiRole.TOP_NOTE: ""}
+    win.player_widget.btn_subtitle_overlay.click()
+    assert win.player_widget.is_subtitle_overlay_enabled() is True
+    assert win.player_widget.combo_subtitle_font_size.isHidden() is False
+    assert win.player_widget.subtitle_font_size() == 18
+    assert win.player_widget.canvas.subtitle_texts() == {
+        RoiRole.MAIN: "有些人天生就爱瞎操心\nSome people are just natural-born worriers.",
+        RoiRole.TOP_NOTE: "顶部注释第一条",
+    }
+
+    # Opening a completed batch item loads completed entries ready for Play; fresh video clears them.
+    win.player_widget.player.stop()
+    assert win.load_video_file(
+        demo_video,
+        entries=[SubtitleEntry(RoiRole.MAIN, 1.0, 2.5, "批量完成条目", 0.99)],
+    ) is True
+    assert win.player_widget.has_completed_subtitles() is True
+    assert win.player_widget.is_subtitle_overlay_enabled() is False
+    assert win.player_widget.combo_subtitle_font_size.isHidden() is True
+    win.player_widget.seek_to_sec(1.5, pause=True)
+    win.player_widget.btn_play.click()
+    assert win.player_widget.is_subtitle_overlay_enabled() is True
+    assert win.player_widget.combo_subtitle_font_size.isHidden() is False
+    assert win.player_widget.subtitle_font_size() == 18
+    assert win.player_widget.canvas.subtitle_texts()[RoiRole.MAIN] == "批量完成条目"
+
+    win.player_widget.player.stop()
+    assert win.load_video_file(demo_video) is True
+    assert win.player_widget.has_completed_subtitles() is False
+    assert win.player_widget.btn_subtitle_overlay.isEnabled() is False
+    assert win.player_widget.combo_subtitle_font_size.isHidden() is True
+    assert win.player_widget.canvas.subtitle_texts() == {RoiRole.MAIN: "", RoiRole.TOP_NOTE: ""}
+    win.close()
+
+
+def test_open_and_batch_dialogs_default_to_downloads_and_remember_dir(
+    qapp: QtWidgets.QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del qapp
+    monkeypatch.setattr("subtitle_ocr.config.get_app_config_dir", lambda: tmp_path / "cfg")
+
+    downloads_dir = tmp_path / "Downloads"
+    folder_a = tmp_path / "VideosA"
+    folder_b = tmp_path / "VideosB"
+    folder_c = tmp_path / "VideosC"
+    for d in (downloads_dir, folder_a, folder_b, folder_c):
+        d.mkdir(parents=True, exist_ok=True)
+
+    vid_a = folder_a / "a.mp4"
+    vid_b1 = folder_b / "b1.mp4"
+    vid_b2 = folder_b / "b2.mkv"
+    vid_c = folder_c / "c.mp4"
+    for f in (vid_a, vid_b1, vid_b2, vid_c):
+        f.write_bytes(b"")
+
+    fake_ffmpeg = tmp_path / "ffmpeg"
+    fake_ffmpeg.write_bytes(b"")
+    monkeypatch.setattr("subtitle_ocr.ui.main_window.get_default_downloads_dir", lambda: downloads_dir)
+    monkeypatch.setattr("subtitle_ocr.ui.main_window.find_ffmpeg", lambda _custom=None: fake_ffmpeg)
+    monkeypatch.setattr(
+        "subtitle_ocr.ui.main_window.probe_video",
+        lambda path, _ff: VideoMeta(path=path, width=1280, height=720, fps=25.0, duration_sec=10.0),
+    )
+
+    seen_open_dirs: list[str] = []
+    seen_batch_dirs: list[str] = []
+    next_open_result = ""
+    next_batch_result: list[str] = []
+
+    def fake_get_open_file_name(_parent, _title, directory, _filter):  # noqa: ANN001, ANN202
+        seen_open_dirs.append(directory)
+        return next_open_result, ""
+
+    def fake_get_open_file_names(_parent, _title, directory, _filter):  # noqa: ANN001, ANN202
+        seen_batch_dirs.append(directory)
+        return list(next_batch_result), ""
+
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getOpenFileName", fake_get_open_file_name)
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getOpenFileNames", fake_get_open_file_names)
+
+    win = MainWindow(check_ffmpeg_on_start=False)
+    assert win.config.last_video_dir == ""
+
+    # 1) Initial Open Video starts in OS Downloads folder; selecting folder_a remembers & saves it.
+    next_open_result = str(vid_a)
+    win._on_open_video_dialog()
+    assert seen_open_dirs[-1] == str(downloads_dir)
+    assert win.config.last_video_dir == str(folder_a)
+    reloaded = load_config(tmp_path / "cfg" / "config.json")
+    assert reloaded.last_video_dir == str(folder_a)
+
+    # 2) Batch Add starts in folder_a; canceling does not overwrite remembered folder.
+    next_batch_result = []
+    win._on_batch_add_dialog()
+    assert seen_batch_dirs[-1] == str(folder_a)
+    assert win.config.last_video_dir == str(folder_a)
+
+    # 3) Selecting folder_b via Batch Add updates remembered folder for Open Video and Batch Panel.
+    next_batch_result = [str(vid_b1), str(vid_b2)]
+    win._on_batch_add_dialog()
+    assert seen_batch_dirs[-1] == str(folder_a)
+    assert win.config.last_video_dir == str(folder_b)
+    assert len(win.batch_panel.items()) == 2
+
+    next_open_result = ""
+    win._on_open_video_dialog()
+    assert seen_open_dirs[-1] == str(folder_b)
+
+    # 4) Batch Panel's own "添加视频..." button also shares and updates the remembered folder.
+    next_batch_result = [str(vid_c)]
+    win.batch_panel._on_add_clicked()
+    assert seen_batch_dirs[-1] == str(folder_b)
+    assert win.config.last_video_dir == str(folder_c)
+    assert len(win.batch_panel.items()) == 3
+    win.close()
+
+    # 5) Restarting app remembers folder_c, and falls back to Downloads if folder_c no longer exists.
+    win2 = MainWindow(check_ffmpeg_on_start=False)
+    next_open_result = ""
+    win2._on_open_video_dialog()
+    assert seen_open_dirs[-1] == str(folder_c)
+
+    vid_c.unlink()
+    folder_c.rmdir()
+    win2._on_batch_add_dialog()
+    assert seen_batch_dirs[-1] == str(downloads_dir)
+    win2.close()
+
+
+def test_player_mute_button_syncs_and_restores_volume_slider(qapp: QtWidgets.QApplication) -> None:
+    del qapp
+    player = VideoPlayerWidget()
+    assert player.vol_slider.value() == 80
+    assert player.btn_mute.isChecked() is False
+    assert player.btn_mute.text() == "静音"
+
+    # Set custom volume, mute -> slider drops to 0, then unmute -> restores 45
+    player.vol_slider.setValue(45)
+    player.btn_mute.click()
+    assert player.btn_mute.isChecked() is True
+    assert player.btn_mute.text() == "已静音"
+    assert player.vol_slider.value() == 0
+    assert player.audio_output.isMuted() is True
+
+    player.btn_mute.click()
+    assert player.btn_mute.isChecked() is False
+    assert player.btn_mute.text() == "静音"
+    assert player.vol_slider.value() == 45
+    assert player.audio_output.isMuted() is False
+    assert abs(player.audio_output.volume() - 0.45) < 1e-3
+
+    # Dragging slider up from muted state unmutes automatically
+    player.btn_mute.click()
+    assert player.vol_slider.value() == 0
+    player.vol_slider.setValue(65)
+    assert player.btn_mute.isChecked() is False
+    assert player.btn_mute.text() == "静音"
+    assert player.audio_output.isMuted() is False
+    assert abs(player.audio_output.volume() - 0.65) < 1e-3
+
+    # Dragging slider down to 0 marks muted; clicking unmute restores 65
+    player.vol_slider.setValue(0)
+    assert player.btn_mute.isChecked() is True
+    assert player.btn_mute.text() == "已静音"
+    assert player.audio_output.isMuted() is True
+
+    player.btn_mute.click()
+    assert player.btn_mute.isChecked() is False
+    assert player.btn_mute.text() == "静音"
+    assert player.vol_slider.value() == 65
+    assert player.audio_output.isMuted() is False

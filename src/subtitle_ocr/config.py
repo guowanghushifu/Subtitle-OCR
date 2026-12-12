@@ -74,6 +74,7 @@ class AppConfig:
     config_version: int = 5
     custom_ffmpeg_path: str = ""
     theme_mode: str = "dark"  # "system" | "dark" | "light"
+    last_video_dir: str = ""
     ocr_settings: OcrSettings = field(default_factory=OcrSettings)
     last_rois: dict[RoiRole, NormalizedRect] = field(
         default_factory=lambda: {RoiRole.MAIN: default_main_roi()}
@@ -84,6 +85,7 @@ class AppConfig:
             "config_version": self.config_version,
             "custom_ffmpeg_path": self.custom_ffmpeg_path,
             "theme_mode": self.theme_mode,
+            "last_video_dir": self.last_video_dir,
             "ocr_settings": self.ocr_settings.to_persisted_dict(),
             "last_rois": {
                 (role.value if isinstance(role, RoiRole) else str(role)): rect.to_dict()
@@ -136,6 +138,7 @@ class AppConfig:
             config_version=5,
             custom_ffmpeg_path=str(data.get("custom_ffmpeg_path", "") or ""),
             theme_mode=theme_mode,
+            last_video_dir=str(data.get("last_video_dir", "") or ""),
             ocr_settings=ocr_settings,
             last_rois=last_rois,
         )

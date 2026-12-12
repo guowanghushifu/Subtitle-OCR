@@ -111,6 +111,9 @@ class RoiOverlayItem(QtWidgets.QGraphicsObject):
             int(round(self._scene_size.height())),
         )
 
+    def scene_rect(self) -> QtCore.QRectF:
+        return QtCore.QRectF(self._rect)
+
     def _view_scale(self) -> float:
         scene = self.scene()
         if scene is not None:
@@ -170,7 +173,7 @@ class RoiOverlayItem(QtWidgets.QGraphicsObject):
         base_color = QtGui.QColor(self.role.color_hex)
 
         fill = QtGui.QColor(base_color)
-        fill.setAlpha(58 if (self._active or self._hovered) else 34)
+        fill.setAlpha(18 if (self._active or self._hovered) else 10)
         pen = QtGui.QPen(base_color, 2.5 if self._active else 1.8)
         pen.setCosmetic(True)
 

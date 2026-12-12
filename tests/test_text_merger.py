@@ -81,8 +81,10 @@ def test_merge_role_entries_and_utf8_srt_write(tmp_path: Path) -> None:
     assert [e.text for e in merged] == ["顶部注释", "主字幕一", "Main Two"]
 
     srt_text = entries_to_srt(merged)
-    assert "00:00:01,000 --> 00:00:02,500\n顶部注释" in srt_text
+    assert "00:00:01,000 --> 00:00:02,500\n{\\an8}顶部注释" in srt_text
     assert "00:00:01,000 --> 00:00:03,000\n主字幕一" in srt_text
+    assert "{\\an8}主字幕一" not in srt_text
+    assert top_entries[0].text == "顶部注释"
 
     out_file = tmp_path / "out.srt"
     write_srt(merged, out_file)
@@ -422,3 +424,19 @@ def test_consolidate_final_entries_bridges_gaps_and_preserves_distinct_cues() ->
     jitter_out = consolidate_final_entries(low_conf_jitter, similarity_threshold=0.90, max_gap_sec=0.35)
     assert len(jitter_out) == 1
     assert jitter_out[0].text == "第1次警告，不要再让我看到你"
+
+
+def test_srt_top_note_an8_tag_edge_cases() -> None:
+    entries = [
+        SubtitleEntry(RoiRole.TOP_NOTE, 1.0, 2.0, "注释第一行\n注释第二行", 0.95),
+        SubtitleEntry(RoiRole.TOP_NOTE, 3.0, 4.0, "{\\an8}已有位置标记", 0.94),
+        SubtitleEntry(RoiRole.MAIN, 1.2, 2.5, "主字幕中文\nMain English", 0.98),
+    ]
+    srt_text = entries_to_srt(entries)
+    assert "00:00:01,000 --> 00:00:02,000\n{\\an8}注释第一行\n注释第二行" in srt_text
+    assert "00:00:03,000 --> 00:00:04,000\n{\\an8}已有位置标记" in srt_text
+    assert "{\\an8}{\\an8}" not in srt_text
+    assert "00:00:01,200 --> 00:00:02,500\n主字幕中文\nMain English" in srt_text
+    assert "{\\an8}主字幕中文" not in srt_text
+    # Original entry text objects stay unmutated for UI display/editing.
+    assert entries[0].text == "注释第一行\n注释第二行"

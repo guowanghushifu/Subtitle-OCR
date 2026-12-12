@@ -38,6 +38,21 @@ from .video_player import VideoPlayerWidget
 from .worker import BatchOcrWorker, FrameTestWorker, SingleOcrWorker
 
 
+def get_default_downloads_dir() -> Path:
+    """Return the OS Downloads directory, falling back to ~/Downloads or home."""
+    qt_dir = QtCore.QStandardPaths.writableLocation(
+        QtCore.QStandardPaths.StandardLocation.DownloadLocation
+    )
+    if qt_dir:
+        candidate = Path(qt_dir)
+        if candidate.is_dir():
+            return candidate
+    fallback = Path.home() / "Downloads"
+    if fallback.is_dir():
+        return fallback
+    return Path.home()
+
+
 class DurationTimeEdit(QtWidgets.QTimeEdit):
     """HH:MM:SS duration editor supporting rollover stepping across time sections."""
 
@@ -310,7 +325,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.subtitle_table.seekRequested.connect(lambda sec: self.player_widget.seek_to_sec(sec, pause=True))
         self.subtitle_table.exportRequested.connect(self.export_current_srt)
         self.subtitle_table.entriesChanged.connect(self._on_entries_count_changed)
+        self.subtitle_table.entryEdited.connect(self._on_subtitle_entry_edited)
 
+        self.batch_panel.set_initial_dir_provider(self._video_dialog_initial_dir)
+        self.batch_panel.directorySelected.connect(lambda d: self._remember_video_dir(Path(d)))
         self.batch_panel.startBatchRequested.connect(self.start_batch_ocr)
         self.batch_panel.cancelBatchRequested.connect(self.cancel_active_ocr)
         self.batch_panel.openItemRequested.connect(self._on_open_batch_item)
@@ -492,21 +510,48 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self.player_widget.toggle_play()
 
+    def _video_dialog_initial_dir(self) -> str:
+        saved = self.config.last_video_dir.strip()
+        if saved:
+            candidate = Path(saved)
+            if candidate.is_dir():
+                return str(candidate)
+        return str(get_default_downloads_dir())
+
+    def _remember_video_dir(self, directory: Path) -> None:
+        if not directory.is_dir():
+            return
+        self.config.last_video_dir = str(directory)
+        try:
+            save_config(self.config)
+        except OSError:
+            pass
+
     def _on_open_video_dialog(self) -> None:
         exts = " ".join(f"*{ext}" for ext in VIDEO_EXTENSIONS)
         file_path, _ = QtWidgets.QFileDialog.getOpenFileName(
-            self, "打开视频文件", "", f"视频文件 ({exts});;所有文件 (*)"
+            self,
+            "打开视频文件",
+            self._video_dialog_initial_dir(),
+            f"视频文件 ({exts});;所有文件 (*)",
         )
         if file_path:
-            self.load_video_file(Path(file_path))
+            chosen = Path(file_path)
+            self._remember_video_dir(chosen.parent)
+            self.load_video_file(chosen)
 
     def _on_batch_add_dialog(self) -> None:
         exts = " ".join(f"*{ext}" for ext in VIDEO_EXTENSIONS)
         files, _ = QtWidgets.QFileDialog.getOpenFileNames(
-            self, "批量添加视频", "", f"视频文件 ({exts});;所有文件 (*)"
+            self,
+            "批量添加视频",
+            self._video_dialog_initial_dir(),
+            f"视频文件 ({exts});;所有文件 (*)",
         )
         if files:
-            added = self.batch_panel.add_videos([Path(f) for f in files])
+            chosen = [Path(f) for f in files]
+            self._remember_video_dir(chosen[0].parent)
+            added = self.batch_panel.add_videos(chosen)
             if added > 0:
                 self.right_tabs.setCurrentIndex(1)
 
@@ -545,6 +590,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self.spin_range_end.set_seconds(0)
 
         self.subtitle_table.set_entries(entries or [])
+        if entries:
+            self.player_widget.set_completed_subtitles(entries)
+        else:
+            self.player_widget.clear_subtitles()
         self.btn_start_ocr.setEnabled(not self._is_busy())
         self.progress_bar.setValue(0)
         self.lbl_stage.setText("就绪")
@@ -578,6 +627,15 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_entries_count_changed(self, count: int) -> None:
         self.right_tabs.setTabText(0, f"识别结果 ({count})")
         self.act_export.setEnabled(count > 0)
+        self._sync_player_subtitles()
+
+    def _on_subtitle_entry_edited(self, row: int) -> None:
+        del row
+        self._sync_player_subtitles()
+
+    def _sync_player_subtitles(self) -> None:
+        if self.player_widget.has_completed_subtitles():
+            self.player_widget.update_subtitles(self.subtitle_table.entries())
 
     def test_current_frame(self) -> None:
         if self._current_meta is None:
@@ -661,6 +719,7 @@ class MainWindow(QtWidgets.QMainWindow):
         settings.start_sec, settings.end_sec = self._resolve_ocr_range_seconds()
 
         self.subtitle_table.clear()
+        self.player_widget.clear_subtitles()
         self.right_tabs.setCurrentIndex(0)
         self.progress_bar.setValue(0)
         self.lbl_stage.setText("准备识别...")
@@ -694,6 +753,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lbl_stage.setText(f"完成（共 {len(entries)} 条）")
         self._on_engine_ready(self._current_model_label(), active_backend)
         self.subtitle_table.set_entries(entries)
+        self.player_widget.set_completed_subtitles(entries)
         self.statusBar().showMessage(f"识别完成：共提取 {len(entries)} 条字幕")
 
     def _on_single_failed(self, err: str) -> None:
