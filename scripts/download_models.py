@@ -49,7 +49,7 @@ def download_with_verify(
         tmp_path = dest.with_suffix(dest.suffix + ".part")
         try:
             print(f"[DL] Downloading {dest.name} from {candidate} ...")
-            with requests.get(candidate, stream=True, timeout=120) as resp:
+            with requests.get(candidate, stream=True, timeout=(15, 120)) as resp:
                 resp.raise_for_status()
                 total = int(resp.headers.get("content-length", 0))
                 written = 0
@@ -98,7 +98,16 @@ def hf_mirror_for_modelscope(url: str) -> list[str]:
     return []
 
 
-def download_variant(variant: str, models_root: Path) -> Path:
+def candidate_urls_for_model(url: str, prefer_hf: bool = False) -> list[str]:
+    mirrors = hf_mirror_for_modelscope(url)
+    if prefer_hf and mirrors:
+        return [*mirrors, url]
+    return [url, *mirrors]
+
+
+def download_variant(
+    variant: str, models_root: Path, prefer_hf: bool = False
+) -> Path:
     subdir_name, _, _ = VARIANT_KEYS[variant]
     out_dir = models_root / subdir_name
     det_entry, rec_entry = resolve_ppocrv6_entries(variant)
@@ -106,25 +115,22 @@ def download_variant(variant: str, models_root: Path) -> Path:
     det_url = det_entry["model_dir"]
     det_sha = det_entry.get("SHA256")
     det_name = Path(det_url).name
+    det_candidates = candidate_urls_for_model(det_url, prefer_hf=prefer_hf)
 
     rec_url = rec_entry["model_dir"]
     rec_sha = rec_entry.get("SHA256")
     rec_name = Path(rec_url).name
+    rec_candidates = candidate_urls_for_model(rec_url, prefer_hf=prefer_hf)
 
-    download_with_verify(
-        det_url, out_dir / det_name, det_sha, hf_mirror_for_modelscope(det_url)
-    )
-    download_with_verify(
-        rec_url, out_dir / rec_name, rec_sha, hf_mirror_for_modelscope(rec_url)
-    )
+    download_with_verify(det_candidates[0], out_dir / det_name, det_sha, det_candidates[1:])
+    download_with_verify(rec_candidates[0], out_dir / rec_name, rec_sha, rec_candidates[1:])
 
     dict_name: str | None = None
     dict_url = rec_entry.get("dict_url")
     if dict_url:
         dict_name = Path(dict_url).name
-        download_with_verify(
-            dict_url, out_dir / dict_name, None, hf_mirror_for_modelscope(dict_url)
-        )
+        dict_candidates = candidate_urls_for_model(dict_url, prefer_hf=prefer_hf)
+        download_with_verify(dict_candidates[0], out_dir / dict_name, None, dict_candidates[1:])
 
     manifest = {
         "ocr_version": "PP-OCRv6",
@@ -156,10 +162,15 @@ def main(argv: list[str] | None = None) -> int:
         default=["small", "medium"],
         help="Model variants to download (default: small medium).",
     )
+    parser.add_argument(
+        "--prefer-hf",
+        action="store_true",
+        help="Prefer HuggingFace mirror before ModelScope (recommended for GitHub CI runners).",
+    )
     args = parser.parse_args(argv)
 
     for variant in args.variants:
-        download_variant(variant, args.models_root)
+        download_variant(variant, args.models_root, prefer_hf=args.prefer_hf)
     return 0
 
 

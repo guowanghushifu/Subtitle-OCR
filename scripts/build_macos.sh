@@ -18,7 +18,12 @@ if [[ ! -f "assets/models/ppocrv6_small/manifest.json" || ! -f "assets/models/pp
   uv run python scripts/download_models.py
 fi
 
-APP_VERSION="$(uv run --offline python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+if [[ -n "${APP_VERSION:-}" ]]; then
+  APP_VERSION="${APP_VERSION#v}"
+else
+  APP_VERSION="$(uv run --offline python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+fi
+export APP_VERSION
 echo "[INFO] Building SubtitleOCR v${APP_VERSION} (SubtitleOCR.app) with PyInstaller..."
 export PYINSTALLER_CONFIG_DIR="${PYINSTALLER_CONFIG_DIR:-$ROOT_DIR/build/.pyinstaller}"
 uv run --offline pyinstaller --noconfirm packaging/subtitle_ocr.spec
@@ -71,10 +76,26 @@ ln -s /Applications "$STAGING_DIR/Applications"
 rm -f "$DMG_PATH"
 echo "[INFO] Creating DMG image: $DMG_PATH"
 
+run_hdiutil() {
+  local attempt=1
+  local max_attempts=3
+  while true; do
+    if hdiutil "$@"; then
+      return 0
+    fi
+    if (( attempt >= max_attempts )); then
+      return 1
+    fi
+    echo "[WARN] hdiutil $1 failed (attempt ${attempt}/${max_attempts}), retrying in 2s..." >&2
+    attempt=$((attempt + 1))
+    sleep 2
+  done
+}
+
 if [[ -f "$ICON_ICNS" ]]; then
   cp "$ICON_ICNS" "$STAGING_DIR/.VolumeIcon.icns"
-  hdiutil create -volname "SubtitleOCR" -srcfolder "$STAGING_DIR" -fs HFS+ -ov -format UDRW "$RW_DMG" >/dev/null
-  hdiutil attach -readwrite -noverify -noautoopen -nobrowse -mountpoint "$MOUNT_DIR" "$RW_DMG" >/dev/null
+  run_hdiutil create -volname "SubtitleOCR" -srcfolder "$STAGING_DIR" -fs HFS+ -ov -format UDRW "$RW_DMG" >/dev/null
+  run_hdiutil attach -readwrite -noverify -noautoopen -nobrowse -mountpoint "$MOUNT_DIR" "$RW_DMG" >/dev/null
 
   if command -v SetFile >/dev/null 2>&1; then
     SetFile -a C "$MOUNT_DIR"
@@ -111,9 +132,9 @@ PY
     hdiutil detach "$MOUNT_DIR" -force -quiet
   fi
 
-  hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -ov -o "$DMG_PATH" >/dev/null
+  run_hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -ov -o "$DMG_PATH" >/dev/null
 else
-  hdiutil create -volname "SubtitleOCR" -srcfolder "$STAGING_DIR" -ov -format UDZO "$DMG_PATH"
+  run_hdiutil create -volname "SubtitleOCR" -srcfolder "$STAGING_DIR" -ov -format UDZO "$DMG_PATH"
 fi
 
 echo "[OK] Built macOS artifacts:"

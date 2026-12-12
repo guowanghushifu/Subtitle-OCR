@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import posixpath
 import sys
 import tomllib
@@ -12,7 +13,8 @@ from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, co
 
 REPO_ROOT = Path(SPECPATH).resolve().parent
 with (REPO_ROOT / "pyproject.toml").open("rb") as _pyproject_file:
-    APP_VERSION = str(tomllib.load(_pyproject_file)["project"]["version"])
+    _PYPROJECT_VERSION = str(tomllib.load(_pyproject_file)["project"]["version"])
+APP_VERSION = (os.environ.get("APP_VERSION") or "").strip().lstrip("v") or _PYPROJECT_VERSION
 SRC_DIR = REPO_ROOT / "src"
 MODEL_SMALL_SRC = REPO_ROOT / "assets" / "models" / "ppocrv6_small"
 MODEL_MEDIUM_SRC = REPO_ROOT / "assets" / "models" / "ppocrv6_medium"

@@ -87,4 +87,4 @@ bash scripts/build_macos.sh
 ./scripts/build_windows.ps1
 ```
 
-同时仓库已配置 `.github/workflows/release.yml`，推送 `v*` 标签或手动触发 workflow 即可并行产出 macOS `.dmg` 与 Windows `.zip`。
+同时仓库已配置 GitHub Actions 自动发布工作流 [`.github/workflows/release.yml`](.github/workflows/release.yml)，推送 `v*` 标签后会自动下载 PP-OCRv6 `small` / `medium` 双模型、构建并自检 `SubtitleOCR-v<version>-macOS-arm64.dmg`（附 `.sha256` 校验文件），然后自动创建 GitHub Release 并上传 DMG 资产。

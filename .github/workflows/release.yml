@@ -1,4 +1,4 @@
-name: Release Build
+name: Release macOS arm64
 
 on:
   push:
@@ -6,50 +6,96 @@ on:
       - "v*"
   workflow_dispatch:
 
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  build-macos:
+  release-macos-arm64:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@v4
+      - name: Verify Apple Silicon arm64 runner
+        run: |
+          arch="$(uname -m)"
+          if [[ "$arch" != "arm64" ]]; then
+            echo "::error::Expected arm64 macOS runner, got $arch"
+            exit 1
+          fi
 
-      - name: Set up Python & dependencies
-        run: uv sync
+      - name: Install uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version-file: .python-version
 
-      - name: Download PP-OCRv6 medium models
-        run: uv run python scripts/download_models.py
+      - name: Install Python dependencies
+        run: uv sync --frozen
 
-      - name: Build macOS .app and .dmg
+      - name: Resolve release version
+        run: |
+          PYPROJECT_VERSION="$(uv run --offline python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          if [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
+            TAG_NAME="${GITHUB_REF_NAME}"
+            APP_VERSION="${TAG_NAME#v}"
+            if [[ "$APP_VERSION" != "$PYPROJECT_VERSION" ]]; then
+              echo "::warning::Tag version (${APP_VERSION}) differs from pyproject.toml (${PYPROJECT_VERSION}); packaging with ${APP_VERSION}."
+            fi
+          else
+            TAG_NAME=""
+            APP_VERSION="$PYPROJECT_VERSION"
+          fi
+          echo "APP_VERSION=${APP_VERSION}" >> "$GITHUB_ENV"
+          echo "TAG_NAME=${TAG_NAME}" >> "$GITHUB_ENV"
+          echo "Resolved APP_VERSION=${APP_VERSION}, TAG_NAME=${TAG_NAME}"
+
+      - name: Download PP-OCRv6 small and medium models
+        run: |
+          uv run python scripts/download_models.py --variants small medium --prefer-hf
+          test -f assets/models/ppocrv6_small/manifest.json
+          test -f assets/models/ppocrv6_medium/manifest.json
+
+      - name: Build macOS arm64 app bundle and versioned DMG
         run: bash scripts/build_macos.sh
 
-      - name: Upload macOS artifact
+      - name: Verify DMG and generate SHA-256 checksum
+        run: |
+          DMG_NAME="SubtitleOCR-v${APP_VERSION}-macOS-arm64.dmg"
+          DMG_PATH="dist/${DMG_NAME}"
+          test -s "$DMG_PATH"
+          (cd dist && shasum -a 256 "$DMG_NAME" > "${DMG_NAME}.sha256")
+          ls -lh "$DMG_PATH" "${DMG_PATH}.sha256"
+          cat "${DMG_PATH}.sha256"
+
+      - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SubtitleOCR-macOS-arm64
-          path: dist/SubtitleOCR-v*-macOS-arm64.dmg
+          name: SubtitleOCR-v${{ env.APP_VERSION }}-macOS-arm64
+          path: |
+            dist/SubtitleOCR-v*-macOS-arm64.dmg
+            dist/SubtitleOCR-v*-macOS-arm64.dmg.sha256
 
-  build-windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v4
-
-      - name: Set up Python & dependencies (DirectML)
-        run: uv sync
-
-      - name: Download PP-OCRv6 medium models
-        run: uv run python scripts/download_models.py
-
-      - name: Build Windows portable zip
-        shell: pwsh
-        run: ./scripts/build_windows.ps1
-
-      - name: Upload Windows artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: SubtitleOCR-Windows-x64
-          path: dist/SubtitleOCR-Windows-x64.zip
+      - name: Create or update GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          DMG_FILE="dist/SubtitleOCR-v${APP_VERSION}-macOS-arm64.dmg"
+          SHA_FILE="${DMG_FILE}.sha256"
+          PRE_FLAG=()
+          if [[ "$TAG_NAME" == *-* ]]; then
+            PRE_FLAG+=(--prerelease)
+          fi
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" "$DMG_FILE" "$SHA_FILE" --clobber
+          else
+            gh release create "$TAG_NAME" "$DMG_FILE" "$SHA_FILE" \
+              --title "SubtitleOCR ${TAG_NAME}" \
+              --generate-notes \
+              "${PRE_FLAG[@]}"
+          fi
