@@ -124,6 +124,34 @@ QPushButton#subtitleOverlayBtn:checked {
     color: #6EE7B7;
     font-weight: 600;
 }
+QPushButton#autoDetectRoiBtn {
+    background-color: rgba(14, 165, 233, 0.22);
+    border: 1px solid #38BDF8;
+    color: #BAE6FD;
+    font-weight: 600;
+}
+QPushButton#autoDetectRoiBtn:hover {
+    background-color: rgba(14, 165, 233, 0.36);
+    border-color: #7DD3FC;
+    color: #F0F9FF;
+}
+QPushButton#autoDetectRoiBtn:pressed {
+    background-color: rgba(2, 132, 199, 0.45);
+    border-color: #38BDF8;
+    color: #FFFFFF;
+}
+QPushButton#autoDetectRoiBtn:disabled {
+    background-color: #1F2228;
+    border-color: #282C34;
+    color: #6B7280;
+    font-weight: 500;
+}
+QPushButton#autoDetectRoiBtn[detecting="true"]:disabled {
+    background-color: rgba(14, 165, 233, 0.16);
+    border-color: #0284C7;
+    color: #7DD3FC;
+    font-weight: 600;
+}
 QPushButton#muteBtn:checked {
     background-color: rgba(239, 68, 68, 0.22);
     border-color: #EF4444;
@@ -362,6 +390,34 @@ QPushButton#subtitleOverlayBtn:checked {
     background-color: #D1FAE5;
     border-color: #059669;
     color: #047857;
+    font-weight: 600;
+}
+QPushButton#autoDetectRoiBtn {
+    background-color: #E0F2FE;
+    border: 1px solid #0284C7;
+    color: #0369A1;
+    font-weight: 600;
+}
+QPushButton#autoDetectRoiBtn:hover {
+    background-color: #BAE6FD;
+    border-color: #0369A1;
+    color: #0C4A6E;
+}
+QPushButton#autoDetectRoiBtn:pressed {
+    background-color: #7DD3FC;
+    border-color: #0369A1;
+    color: #0C4A6E;
+}
+QPushButton#autoDetectRoiBtn:disabled {
+    background-color: #F3F4F6;
+    border-color: #D1D5DB;
+    color: #9CA3AF;
+    font-weight: 500;
+}
+QPushButton#autoDetectRoiBtn[detecting="true"]:disabled {
+    background-color: #E0F2FE;
+    border-color: #38BDF8;
+    color: #0284C7;
     font-weight: 600;
 }
 QPushButton#muteBtn:checked {

@@ -30,6 +30,7 @@ from subtitle_ocr.models import (  # noqa: E402
     VideoMeta,
     is_default_rois,
 )
+from subtitle_ocr.core.roi_detector import AutoDetectRoiResult  # noqa: E402
 from subtitle_ocr.core.updater import (  # noqa: E402
     ReleaseAsset,
     ReleaseInfo,
@@ -46,7 +47,7 @@ from subtitle_ocr.ui.subtitle_overlay import (  # noqa: E402
     SubtitleOverlayItem,
 )
 from subtitle_ocr.ui.subtitle_table import SubtitleTableWidget, layout_two_line_text  # noqa: E402
-from subtitle_ocr.ui.theme import apply_theme  # noqa: E402
+from subtitle_ocr.ui.theme import DARK_QSS, LIGHT_QSS, apply_theme  # noqa: E402
 from subtitle_ocr.ui.update_dialog import UpdateDialog  # noqa: E402
 from subtitle_ocr.ui.video_player import VideoCanvasView, VideoPlayerWidget  # noqa: E402
 
@@ -2142,4 +2143,288 @@ def test_main_window_import_srt_workflow_overlay_edit_reexport_and_drag_drop(
     _drop_paths([standalone_srt])
     assert win.subtitle_table.table.rowCount() == 3
 
+    win.close()
+
+
+def test_auto_detect_main_roi_button_layout_lifecycle_and_flows(
+    qapp: QtWidgets.QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("subtitle_ocr.config.get_app_config_dir", lambda: tmp_path / "cfg")
+    fake_ffmpeg = tmp_path / "ffmpeg"
+    fake_ffmpeg.write_bytes(b"")
+    demo_video = tmp_path / "movie.mp4"
+    other_video = tmp_path / "other.mp4"
+    demo_video.write_bytes(b"")
+    other_video.write_bytes(b"")
+
+    monkeypatch.setattr("subtitle_ocr.ui.main_window.find_ffmpeg", lambda _custom=None: fake_ffmpeg)
+    monkeypatch.setattr(
+        "subtitle_ocr.ui.main_window.probe_video",
+        lambda path, _ff: VideoMeta(path=path, width=1920, height=1080, fps=24.0, duration_sec=120.0),
+    )
+
+    info_messages: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox,
+        "information",
+        staticmethod(
+            lambda _p, title, text: info_messages.append((title, text))
+            or QtWidgets.QMessageBox.StandardButton.Ok
+        ),
+    )
+
+    # 1) Button position, prominent QSS rules & clean fit in both dark and light themes
+    for qss in (DARK_QSS, LIGHT_QSS):
+        assert "QPushButton#autoDetectRoiBtn" in qss
+        assert 'QPushButton#autoDetectRoiBtn[detecting="true"]:disabled' in qss
+
+    for mode in ("dark", "light"):
+        apply_theme(qapp, mode)
+        win = MainWindow(check_ffmpeg_on_start=False)
+        win.show()
+        qapp.processEvents()
+
+        pw = win.player_widget
+        assert pw.btn_auto_detect_roi.isEnabled() is False
+        assert pw.btn_auto_detect_roi.text() == "自动检测主字幕"
+        assert pw.btn_auto_detect_roi.property("detecting") is False
+        assert pw.btn_auto_detect_roi.geometry().right() < pw.btn_subtitle_overlay.geometry().left()
+        assert pw.btn_auto_detect_roi.x() > pw.btn_fwd_5s.geometry().right()
+
+        # Enable completed subtitles + font dropdown to verify worst-case row fit
+        assert win.load_video_file(demo_video) is True
+        pw.set_completed_subtitles([SubtitleEntry(RoiRole.MAIN, 1.0, 2.0, "测试字幕", 0.98)])
+        pw.set_subtitle_overlay_enabled(True)
+        qapp.processEvents()
+        assert pw.combo_subtitle_font_size.isVisible() is True
+        assert pw.btn_auto_detect_roi.geometry().right() < pw.btn_subtitle_overlay.geometry().left()
+        assert pw.vol_slider.geometry().right() <= pw.width()
+        assert pw.btn_auto_detect_roi.width() >= pw.btn_auto_detect_roi.sizeHint().width()
+
+        # Verify detecting property toggle + render in both themes without clipping
+        pw.set_auto_detect_running(True, video_loaded=True)
+        qapp.processEvents()
+        assert pw.btn_auto_detect_roi.property("detecting") is True
+        assert pw.btn_auto_detect_roi.text() == "检测中..."
+        pw.set_auto_detect_running(False, video_loaded=True)
+        qapp.processEvents()
+        assert pw.btn_auto_detect_roi.property("detecting") is False
+        assert pw.btn_auto_detect_roi.text() == "自动检测主字幕"
+        win.close()
+
+    # 2) Enable/disable lifecycle across load and busy state
+    win = MainWindow(check_ffmpeg_on_start=False)
+    assert win.player_widget.btn_auto_detect_roi.isEnabled() is False
+    assert win.load_video_file(demo_video) is True
+    assert win.player_widget.btn_auto_detect_roi.isEnabled() is True
+
+    win._set_busy_ui(True)
+    assert win.player_widget.btn_auto_detect_roi.isEnabled() is False
+    win._set_busy_ui(False)
+    assert win.player_widget.btn_auto_detect_roi.isEnabled() is True
+
+    # 3) Success flow preserves TOP_NOTE, updates MAIN + spinboxes + config, ignores stale path
+    top_rect = NormalizedRect(0.15, 0.05, 0.70, 0.12)
+    win.player_widget.set_rois({RoiRole.MAIN: NormalizedRect(0.10, 0.78, 0.80, 0.17), RoiRole.TOP_NOTE: top_rect})
+    win.player_widget.canvas.set_active_role(RoiRole.TOP_NOTE)
+
+    detected_rect = NormalizedRect(0.10, 0.85, 0.80, 0.12)
+    stale_res = AutoDetectRoiResult(detected=True, rect=NormalizedRect(0.20, 0.70, 0.60, 0.10))
+    win._on_auto_detect_completed(stale_res, str(other_video), "CPU")
+    assert abs(win.player_widget.rois()[RoiRole.MAIN].y - 0.78) < 1e-5
+
+    ok_res = AutoDetectRoiResult(
+        detected=True,
+        rect=detected_rect,
+        sample_interval_sec=4.0,
+        sampled_frames=28,
+        matched_frames=16,
+        band_count=2,
+        align_mode="center",
+        sample_texts=("第一句", "第二句"),
+    )
+    win._on_auto_detect_completed(ok_res, str(demo_video), "CPU")
+    rois_after = win.player_widget.rois()
+    assert abs(rois_after[RoiRole.MAIN].x - 0.10) < 1e-5
+    assert abs(rois_after[RoiRole.MAIN].y - 0.85) < 1e-5
+    assert abs(rois_after[RoiRole.MAIN].w - 0.80) < 1e-5
+    assert abs(rois_after[RoiRole.MAIN].h - 0.12) < 1e-5
+    assert abs(rois_after[RoiRole.TOP_NOTE].y - 0.05) < 1e-5
+    assert win.player_widget.canvas.active_role() == RoiRole.MAIN
+    assert win.player_widget.spin_y.value() == round(0.85 * 1080)
+    assert win.player_widget.spin_h.value() == round(0.12 * 1080)
+    remembered = win.config.get_video_rois(demo_video, touch=False)
+    assert remembered is not None and abs(remembered[RoiRole.MAIN].y - 0.85) < 1e-5
+    assert info_messages == []
+
+    # 4) Not-detected flow leaves existing MAIN untouched and notifies user
+    miss_res = AutoDetectRoiResult(detected=False, sampled_frames=20, reason="未发现稳定出现的多句横排字幕")
+    win._on_auto_detect_completed(miss_res, str(demo_video), "CPU")
+    assert abs(win.player_widget.rois()[RoiRole.MAIN].y - 0.85) < 1e-5
+    assert len(info_messages) == 1
+    assert info_messages[0][0] == "未检测到主字幕"
+
+    # 5) Mutual exclusion & cancellation flow during AutoDetectRoiWorker
+    class _DummyEngine:
+        model_display_name = "PP-OCRv6 medium"
+        active_backend = "CPU"
+
+    started = threading.Event()
+    detect_calls = 0
+
+    def _blocking_detect(
+        video_path: Path,
+        ffmpeg_path: Path,
+        ocr_engine: object,
+        *,
+        meta: VideoMeta | None = None,
+        cancel_event: threading.Event | None = None,
+        on_progress: object = None,
+    ) -> AutoDetectRoiResult:
+        nonlocal detect_calls
+        del video_path, ffmpeg_path, ocr_engine, meta, on_progress
+        detect_calls += 1
+        started.set()
+        assert cancel_event is not None
+        cancel_event.wait(timeout=3.0)
+        return AutoDetectRoiResult(detected=False, reason="已取消")
+
+    monkeypatch.setattr(win, "_get_or_init_engine", lambda *_a: _DummyEngine())
+    monkeypatch.setattr("subtitle_ocr.ui.worker.detect_main_subtitle_roi", _blocking_detect)
+
+    assert win.batch_panel.add_videos([other_video]) == 1
+
+    # Simulate active playback before starting auto-detect
+    pause_calls = 0
+    monkeypatch.setattr(
+        win.player_widget.player,
+        "playbackState",
+        lambda: QtMultimedia.QMediaPlayer.PlaybackState.PlayingState,
+    )
+    orig_pause = win.player_widget.player.pause
+
+    def _tracked_pause() -> None:
+        nonlocal pause_calls
+        pause_calls += 1
+        orig_pause()
+
+    monkeypatch.setattr(win.player_widget.player, "pause", _tracked_pause)
+
+    play_calls = 0
+    monkeypatch.setattr(
+        win.player_widget.player,
+        "play",
+        lambda: (_ for _ in ()).throw(AssertionError("play() must not run while locked")),
+    )
+    seek_positions: list[int] = []
+    monkeypatch.setattr(win.player_widget.player, "setPosition", seek_positions.append)
+
+    win.player_widget.btn_auto_detect_roi.click()
+    assert started.wait(timeout=2.0)
+    assert pause_calls >= 1
+    assert win._is_busy() is True
+    assert win.player_widget.btn_auto_detect_roi.text() == "检测中..."
+    assert win.player_widget.btn_auto_detect_roi.property("detecting") is True
+    assert win.player_widget.btn_auto_detect_roi.isEnabled() is False
+    assert win.btn_cancel_ocr.isEnabled() is True
+    assert win.btn_start_ocr.isEnabled() is False
+    assert win.player_widget.btn_test_frame.isEnabled() is False
+    assert win.batch_panel.btn_start.isEnabled() is False
+    assert win.act_batch_add.isEnabled() is False
+
+    # Playback & ROI editing controls are locked
+    for pb in (
+        win.player_widget.btn_play,
+        win.player_widget.btn_back_5s,
+        win.player_widget.btn_prev_frame,
+        win.player_widget.btn_next_frame,
+        win.player_widget.btn_fwd_5s,
+        win.player_widget.seek_slider,
+    ):
+        assert pb.isEnabled() is False
+    assert win.player_widget.btn_draw_main.isEnabled() is False
+    assert win.player_widget.btn_draw_top.isEnabled() is False
+    assert win.player_widget.spin_x.isEnabled() is False
+    assert win.player_widget.canvas.isInteractive() is False
+
+    # Programmatic shortcuts/seeks/conflicting triggers are ignored while running
+    win._on_space_shortcut()
+    win.player_widget.seek_to_sec(10.0)
+    win._on_open_batch_item(0)
+    win.start_single_ocr()
+    win.start_batch_ocr()
+    assert seek_positions == []
+    assert win._current_meta is not None and win._current_meta.path == demo_video
+
+    win.cancel_active_ocr()
+    deadline = time.monotonic() + 3.0
+    while win._is_busy() and time.monotonic() < deadline:
+        qapp.processEvents()
+        time.sleep(0.01)
+    qapp.processEvents()
+
+    assert win._is_busy() is False
+    assert win.player_widget.btn_auto_detect_roi.text() == "自动检测主字幕"
+    assert win.player_widget.btn_auto_detect_roi.property("detecting") is False
+    assert win.player_widget.btn_auto_detect_roi.isEnabled() is True
+    assert win.btn_start_ocr.isEnabled() is True
+    assert win.player_widget.btn_test_frame.isEnabled() is True
+    assert win.batch_panel.btn_start.isEnabled() is True
+    assert win.act_batch_add.isEnabled() is True
+    for pb in (
+        win.player_widget.btn_play,
+        win.player_widget.btn_back_5s,
+        win.player_widget.btn_prev_frame,
+        win.player_widget.btn_next_frame,
+        win.player_widget.btn_fwd_5s,
+        win.player_widget.seek_slider,
+    ):
+        assert pb.isEnabled() is True
+    assert win.player_widget.btn_draw_main.isEnabled() is True
+    assert win.player_widget.btn_draw_top.isEnabled() is True
+    assert win.player_widget.spin_x.isEnabled() is True
+    assert win.player_widget.canvas.isInteractive() is True
+    assert win.lbl_stage.text() == "已取消"
+
+    # 6) Mutual exclusion during OCR busy state and single-frame test OCR
+    pause_calls = 0
+    win._set_busy_ui(True)
+    assert pause_calls >= 1
+    assert win.player_widget.btn_auto_detect_roi.isEnabled() is False
+    assert win.player_widget.btn_auto_detect_roi.property("detecting") is False
+    assert win.player_widget.btn_test_frame.isEnabled() is False
+    assert win.player_widget.btn_play.isEnabled() is False
+    assert win.player_widget.canvas.isInteractive() is False
+    win._set_busy_ui(False)
+    assert win.player_widget.btn_auto_detect_roi.isEnabled() is True
+    assert win.player_widget.btn_test_frame.isEnabled() is True
+    assert win.player_widget.btn_play.isEnabled() is True
+    assert win.player_widget.canvas.isInteractive() is True
+
+    # Single-frame test locks auto-detect, OCR, playback, ROI editing, and batch open
+    calls_before = detect_calls
+    win._test_frame_active = True
+    win._set_busy_ui(False)
+    assert win.player_widget.btn_auto_detect_roi.isEnabled() is False
+    assert win.btn_start_ocr.isEnabled() is False
+    assert win.player_widget.btn_test_frame.isEnabled() is False
+    assert win.player_widget.btn_play.isEnabled() is False
+    assert win.player_widget.canvas.isInteractive() is False
+    win.auto_detect_main_roi()
+    win.start_single_ocr()
+    win.start_batch_ocr()
+    win._on_open_batch_item(0)
+    assert detect_calls == calls_before
+    assert win._current_meta.path == demo_video
+
+    win._on_test_frame_completed({RoiRole.MAIN: ("测试", 0.99)}, "CPU")
+    assert win._test_frame_active is False
+    assert win.player_widget.btn_auto_detect_roi.isEnabled() is True
+    assert win.btn_start_ocr.isEnabled() is True
+    assert win.player_widget.btn_test_frame.isEnabled() is True
+    assert win.player_widget.btn_play.isEnabled() is True
+    assert win.player_widget.canvas.isInteractive() is True
+    del play_calls
     win.close()

@@ -12,8 +12,9 @@ from PySide6 import QtCore
 from ..constants import DEFAULT_OCR_MODEL_VARIANT, MODEL_VARIANT_SHORT_LABELS
 from ..core.ocr_engine import OcrEngine
 from ..core.pipeline import SubtitleOcrPipeline
+from ..core.roi_detector import AutoDetectRoiResult, detect_main_subtitle_roi
 from ..core.srt import write_srt
-from ..models import BatchItem, NormalizedRect, OcrSettings, RoiRole
+from ..models import BatchItem, NormalizedRect, OcrSettings, RoiRole, VideoMeta
 
 
 class SingleOcrWorker(QtCore.QThread):
@@ -207,3 +208,66 @@ class FrameTestWorker(QtCore.QThread):
             self.completed.emit(results, engine.active_backend)
         except Exception as exc:
             self.failed.emit(str(exc))
+
+
+class AutoDetectRoiWorker(QtCore.QThread):
+    """Runs periodic multi-frame primary subtitle ROI detection off the UI thread."""
+
+    engineReady = QtCore.Signal(str, str)  # (model_display_name, active_backend)
+    progressChanged = QtCore.Signal(float, str)
+    completed = QtCore.Signal(object, str, str)  # (AutoDetectRoiResult, video_path_str, active_backend)
+    failed = QtCore.Signal(str)
+    cancelled = QtCore.Signal()
+
+    def __init__(
+        self,
+        video_meta: VideoMeta,
+        ffmpeg_path: Path,
+        use_gpu: bool,
+        model_variant: str = DEFAULT_OCR_MODEL_VARIANT,
+        cpu_threads: int = 0,
+        engine_provider: Callable[[bool, str, int], OcrEngine] | None = None,
+        parent: QtCore.QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.video_meta = video_meta
+        self.ffmpeg_path = ffmpeg_path
+        self.use_gpu = use_gpu
+        self.model_variant = model_variant
+        self.cpu_threads = cpu_threads
+        self.engine_provider = engine_provider
+        self.cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+
+    def run(self) -> None:
+        try:
+            assert self.engine_provider is not None
+            model_name = MODEL_VARIANT_SHORT_LABELS.get(
+                self.model_variant, self.model_variant
+            )
+            self.progressChanged.emit(0.0, f"正在加载 {model_name} 模型...")
+            engine = self.engine_provider(self.use_gpu, self.model_variant, self.cpu_threads)
+            self.engineReady.emit(engine.model_display_name, engine.active_backend)
+            if self.cancel_event.is_set():
+                self.cancelled.emit()
+                return
+
+            result: AutoDetectRoiResult = detect_main_subtitle_roi(
+                video_path=self.video_meta.path,
+                ffmpeg_path=self.ffmpeg_path,
+                ocr_engine=engine,
+                meta=self.video_meta,
+                cancel_event=self.cancel_event,
+                on_progress=lambda pct, msg: self.progressChanged.emit(pct, msg),
+            )
+            if self.cancel_event.is_set():
+                self.cancelled.emit()
+                return
+            self.completed.emit(result, str(self.video_meta.path), engine.active_backend)
+        except Exception as exc:
+            if self.cancel_event.is_set():
+                self.cancelled.emit()
+            else:
+                self.failed.emit(str(exc))

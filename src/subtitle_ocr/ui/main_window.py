@@ -21,6 +21,7 @@ from ..constants import (
 from ..core.coreml_static import is_metal_gpu_available
 from ..core.ffmpeg import find_ffmpeg, probe_video
 from ..core.ocr_engine import OcrEngine
+from ..core.roi_detector import AutoDetectRoiResult
 from ..core.srt import read_srt, write_srt
 from ..core.updater import ReleaseInfo, UpdateCheckResult, UpdateStatus, normalize_version
 from ..models import (
@@ -41,7 +42,7 @@ from .subtitle_table import SubtitleTableWidget
 from .theme import apply_theme, is_dark_theme_active
 from .update_dialog import UpdateCheckController, UpdateDialog
 from .video_player import VideoPlayerWidget
-from .worker import BatchOcrWorker, FrameTestWorker, SingleOcrWorker
+from .worker import AutoDetectRoiWorker, BatchOcrWorker, FrameTestWorker, SingleOcrWorker
 
 
 def get_default_downloads_dir() -> Path:
@@ -208,6 +209,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._single_worker: SingleOcrWorker | None = None
         self._batch_worker: BatchOcrWorker | None = None
         self._test_worker: FrameTestWorker | None = None
+        self._test_frame_active: bool = False
+        self._detect_roi_worker: AutoDetectRoiWorker | None = None
         self._current_meta: VideoMeta | None = None
         self._last_imported_srt_path: Path | None = None
         self._rois_dirty: bool = False
@@ -435,6 +438,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.player_widget.roisChanged.connect(self._on_rois_changed)
         self.player_widget.testCurrentFrameRequested.connect(self.test_current_frame)
+        self.player_widget.autoDetectMainRoiRequested.connect(self.auto_detect_main_roi)
         self.combo_quick_model.currentIndexChanged.connect(self._on_quick_model_changed)
         self.spin_quick_conf.valueChanged.connect(self._on_quick_conf_changed)
         self.btn_start_ocr.clicked.connect(self.start_single_ocr)
@@ -630,6 +634,8 @@ class MainWindow(QtWidgets.QMainWindow):
         return ff
 
     def _on_space_shortcut(self) -> None:
+        if self._is_any_ocr_task_running():
+            return
         focus = QtWidgets.QApplication.focusWidget()
         if isinstance(focus, (QtWidgets.QLineEdit, QtWidgets.QTextEdit, QtWidgets.QPlainTextEdit, QtWidgets.QAbstractSpinBox)):
             return
@@ -733,7 +739,12 @@ class MainWindow(QtWidgets.QMainWindow):
             self.player_widget.set_completed_subtitles(entries)
         else:
             self.player_widget.clear_subtitles()
-        self.btn_start_ocr.setEnabled(not self._is_busy())
+        locked = self._is_any_ocr_task_running()
+        self.btn_start_ocr.setEnabled(not locked)
+        self.player_widget.set_auto_detect_running(False, video_loaded=not locked)
+        self.player_widget.btn_test_frame.setEnabled(not locked)
+        self.player_widget.set_playback_controls_enabled(not locked)
+        self.player_widget.set_roi_editing_enabled(not locked)
         self.progress_bar.setValue(0)
         self.lbl_stage.setText("就绪")
         self.statusBar().showMessage(
@@ -741,24 +752,43 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         return True
 
+    def _is_test_frame_running(self) -> bool:
+        return self._test_frame_active or (
+            self._test_worker is not None and self._test_worker.isRunning()
+        )
+
+    def _is_any_ocr_task_running(self) -> bool:
+        return self._is_busy() or self._is_test_frame_running()
+
     def _is_busy(self) -> bool:
         return (
             (self._single_worker is not None and self._single_worker.isRunning())
             or (self._batch_worker is not None and self._batch_worker.isRunning())
+            or (self._detect_roi_worker is not None and self._detect_roi_worker.isRunning())
         )
 
     def _set_busy_ui(self, busy: bool) -> None:
-        self.btn_start_ocr.setEnabled(not busy and self._current_meta is not None)
+        has_video = self._current_meta is not None
+        locked = busy or self._test_frame_active
+        self.btn_start_ocr.setEnabled(not locked and has_video)
         self.btn_cancel_ocr.setEnabled(busy)
-        self.combo_quick_model.setEnabled(not busy)
-        self.spin_quick_conf.setEnabled(not busy)
-        self.spin_range_start.setEnabled(not busy)
-        self.spin_range_end.setEnabled(not busy)
-        self.act_open.setEnabled(not busy)
-        self.act_import.setEnabled(not busy)
-        self.act_settings.setEnabled(not busy)
-        self.subtitle_table.set_import_enabled(not busy)
-        self.batch_panel.set_running(busy)
+        self.player_widget.btn_test_frame.setEnabled(not locked and has_video)
+        self.player_widget.set_playback_controls_enabled(not locked)
+        self.player_widget.set_roi_editing_enabled(not locked)
+        if locked:
+            self.player_widget.set_auto_detect_running(False, video_loaded=False)
+        else:
+            self.player_widget.set_auto_detect_running(False, video_loaded=has_video)
+        self.combo_quick_model.setEnabled(not locked)
+        self.spin_quick_conf.setEnabled(not locked)
+        self.spin_range_start.setEnabled(not locked)
+        self.spin_range_end.setEnabled(not locked)
+        self.act_open.setEnabled(not locked)
+        self.act_batch_add.setEnabled(not locked)
+        self.act_import.setEnabled(not locked)
+        self.act_settings.setEnabled(not locked)
+        self.subtitle_table.set_import_enabled(not locked)
+        self.batch_panel.set_running(locked)
 
     def _on_rois_changed(self, rois: dict[RoiRole, NormalizedRect]) -> None:
         if self._current_meta is None:
@@ -784,9 +814,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.player_widget.update_subtitles(self.subtitle_table.entries())
 
     def test_current_frame(self) -> None:
-        if self._current_meta is None:
-            return
-        if self._test_worker is not None and self._test_worker.isRunning():
+        if self._current_meta is None or self._is_any_ocr_task_running():
             return
 
         bgr = self.player_widget.grab_current_frame_bgr()
@@ -794,7 +822,8 @@ class MainWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.warning(self, "试识别失败", "无法获取当前视频帧，请先播放或检查 FFmpeg。")
             return
 
-        self.player_widget.btn_test_frame.setEnabled(False)
+        self._test_frame_active = True
+        self._set_busy_ui(False)
         self.lbl_stage.setText("正在试识别当前帧...")
         if not self._is_loaded_engine_current():
             self._refresh_backend_badge(initializing=True)
@@ -814,7 +843,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._test_worker.start()
 
     def _on_test_frame_completed(self, results: dict, active_backend: str) -> None:
-        self.player_widget.btn_test_frame.setEnabled(True)
+        self._test_frame_active = False
+        self._set_busy_ui(False)
         self.lbl_stage.setText("试识别完成")
         self._on_engine_ready(self._current_model_label(), active_backend)
 
@@ -833,10 +863,104 @@ class MainWindow(QtWidgets.QMainWindow):
         QtWidgets.QMessageBox.information(self, "当前帧试识别结果", "\n\n".join(lines))
 
     def _on_test_frame_failed(self, err: str) -> None:
-        self.player_widget.btn_test_frame.setEnabled(True)
+        self._test_frame_active = False
+        self._set_busy_ui(False)
         self.lbl_stage.setText("试识别失败")
         self._refresh_backend_badge()
         QtWidgets.QMessageBox.critical(self, "试识别失败", err)
+
+    def auto_detect_main_roi(self) -> None:
+        if self._current_meta is None or self._is_any_ocr_task_running():
+            return
+        ff = self._require_ffmpeg()
+        if ff is None:
+            return
+
+        self.progress_bar.setValue(0)
+        self.lbl_stage.setText("准备自动检测主字幕位置...")
+        if not self._is_loaded_engine_current():
+            self._refresh_backend_badge(initializing=True)
+        self._set_busy_ui(True)
+        self.player_widget.set_auto_detect_running(True, video_loaded=True)
+
+        self._detect_roi_worker = AutoDetectRoiWorker(
+            video_meta=copy.deepcopy(self._current_meta),
+            ffmpeg_path=ff,
+            use_gpu=self.config.ocr_settings.use_gpu,
+            model_variant=self.config.ocr_settings.model_variant,
+            cpu_threads=self.config.ocr_settings.cpu_threads,
+            engine_provider=self._get_or_init_engine,
+            parent=self,
+        )
+        self._detect_roi_worker.engineReady.connect(self._on_engine_ready)
+        self._detect_roi_worker.progressChanged.connect(self._on_auto_detect_progress)
+        self._detect_roi_worker.completed.connect(self._on_auto_detect_completed)
+        self._detect_roi_worker.failed.connect(self._on_auto_detect_failed)
+        self._detect_roi_worker.cancelled.connect(self._on_auto_detect_cancelled)
+        self._detect_roi_worker.start()
+
+    def _on_auto_detect_progress(self, pct: float, msg: str) -> None:
+        self.progress_bar.setValue(int(round(pct * 100)))
+        self.lbl_stage.setText(msg)
+
+    def _on_auto_detect_completed(
+        self,
+        result: AutoDetectRoiResult,
+        video_path_str: str,
+        active_backend: str,
+    ) -> None:
+        self._set_busy_ui(False)
+        self._on_engine_ready(self._current_model_label(), active_backend)
+        if self._current_meta is None or str(self._current_meta.path) != video_path_str:
+            return
+
+        if result.detected and result.rect is not None:
+            updated = self.player_widget.rois()
+            updated[RoiRole.MAIN] = result.rect
+            self.player_widget.set_rois(updated, emit_signal=True)
+            self.player_widget.canvas.set_active_role(RoiRole.MAIN)
+            px, py, pw, ph = result.rect.to_pixel_rect(
+                self._current_meta.width, self._current_meta.height
+            )
+            line_desc = "双行" if result.band_count >= 2 else "单行"
+            interval_desc = (
+                f"每 {result.sample_interval_sec:g}s"
+                if result.sample_interval_sec > 0
+                else "自动抽帧"
+            )
+            self.progress_bar.setValue(100)
+            self.lbl_stage.setText(
+                f"主字幕检测完成（{line_desc} · 命中 {result.matched_frames}/{result.sampled_frames} 帧）"
+            )
+            self.statusBar().showMessage(
+                f"已自动调整主字幕框（{line_desc}，{interval_desc}采样，命中 "
+                f"{result.matched_frames}/{result.sampled_frames} 帧）："
+                f"X={px}, Y={py}, W={pw}, H={ph}"
+            )
+        else:
+            self.progress_bar.setValue(0)
+            self.lbl_stage.setText("未检测到主字幕")
+            self.statusBar().showMessage("未自动检测到主字幕区域，可手动拖框或切换进度后重试")
+            reason = result.reason or "未在画面下方检测到稳定出现的主字幕。"
+            QtWidgets.QMessageBox.information(
+                self,
+                "未检测到主字幕",
+                f"{reason}\n\n建议手动拖拽调整主字幕框位置。",
+            )
+
+    def _on_auto_detect_failed(self, err: str) -> None:
+        self._set_busy_ui(False)
+        self.progress_bar.setValue(0)
+        self.lbl_stage.setText("自动检测出错")
+        self._refresh_backend_badge()
+        QtWidgets.QMessageBox.critical(self, "自动检测主字幕失败", err)
+
+    def _on_auto_detect_cancelled(self) -> None:
+        self._set_busy_ui(False)
+        self.progress_bar.setValue(0)
+        self.lbl_stage.setText("已取消")
+        self._refresh_backend_badge()
+        self.statusBar().showMessage("自动检测已取消")
 
     def _resolve_ocr_range_seconds(self) -> tuple[float, float | None]:
         start_sec = float(self.spin_range_start.seconds())
@@ -852,7 +976,7 @@ class MainWindow(QtWidgets.QMainWindow):
         return start_sec, end_sec
 
     def start_single_ocr(self) -> None:
-        if self._current_meta is None or self._is_busy():
+        if self._current_meta is None or self._is_any_ocr_task_running():
             return
         ff = self._require_ffmpeg()
         if ff is None:
@@ -920,7 +1044,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.statusBar().showMessage("识别已取消")
 
     def start_batch_ocr(self) -> None:
-        if self._is_busy():
+        if self._is_any_ocr_task_running():
             return
         ff = self._require_ffmpeg()
         if ff is None:
@@ -1000,6 +1124,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.statusBar().showMessage("批量队列处理完成")
 
     def _on_open_batch_item(self, idx: int) -> None:
+        if self._is_any_ocr_task_running():
+            return
         item = self.batch_panel.item_at(idx)
         if item is None:
             return
@@ -1021,6 +1147,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self._single_worker.cancel()
         if self._batch_worker is not None and self._batch_worker.isRunning():
             self._batch_worker.cancel()
+        if self._detect_roi_worker is not None and self._detect_roi_worker.isRunning():
+            self._detect_roi_worker.cancel()
         self.lbl_stage.setText("正在取消...")
 
     def _srt_dialog_initial_dir(self) -> str:
@@ -1031,7 +1159,7 @@ class MainWindow(QtWidgets.QMainWindow):
         return self._video_dialog_initial_dir()
 
     def import_srt_dialog(self) -> bool:
-        if self._is_busy():
+        if self._is_any_ocr_task_running():
             return False
         file_path, _ = QtWidgets.QFileDialog.getOpenFileName(
             self,
@@ -1044,7 +1172,7 @@ class MainWindow(QtWidgets.QMainWindow):
         return self.import_srt_file(Path(file_path))
 
     def import_srt_file(self, srt_path: Path) -> bool:
-        if self._is_busy():
+        if self._is_any_ocr_task_running():
             return False
         try:
             entries = read_srt(srt_path)
@@ -1213,7 +1341,7 @@ class MainWindow(QtWidgets.QMainWindow):
             event.acceptProposedAction()
 
     def dropEvent(self, event: QtGui.QDropEvent) -> None:
-        if self._is_busy():
+        if self._is_any_ocr_task_running():
             return
         local_paths = [
             Path(url.toLocalFile())
@@ -1239,7 +1367,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self._update_controller.cancel()
         self.player_widget.stop_playback()
         self.cancel_active_ocr()
-        for worker in (self._single_worker, self._batch_worker, self._test_worker):
+        for worker in (
+            self._single_worker,
+            self._batch_worker,
+            self._test_worker,
+            self._detect_roi_worker,
+        ):
             if worker is not None and worker.isRunning():
                 worker.wait(3000)
         self._save_config_quietly()

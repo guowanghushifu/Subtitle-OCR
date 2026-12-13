@@ -925,6 +925,68 @@ def extract_single_frame(
     return None
 
 
+def extract_fast_keyframe_crop(
+    video_path: Path,
+    timestamp_sec: float,
+    ffmpeg_path: Path,
+    crop_rect: tuple[int, int, int, int],
+    output_size: tuple[int, int] | None = None,
+    hdr_lut: np.ndarray | None = None,
+) -> np.ndarray | None:
+    """Fast-extract one BGR24 cropped ROI frame by jumping to nearest keyframe with ``nokey``."""
+    x, y, w, h = crop_rect
+    if output_size is not None and output_size != (w, h):
+        out_w, out_h = max(1, int(output_size[0])), max(1, int(output_size[1]))
+        vf = f"crop={w}:{h}:{x}:{y}:exact=1,scale={out_w}:{out_h}"
+    else:
+        out_w, out_h = w, h
+        vf = f"crop={w}:{h}:{x}:{y}:exact=1"
+
+    expected = out_w * out_h * 3
+    cmd = [
+        str(ffmpeg_path),
+        "-hide_banner",
+        "-v",
+        "error",
+        "-skip_frame",
+        "nokey",
+        "-noaccurate_seek",
+        "-ss",
+        f"{max(0.0, float(timestamp_sec)):.3f}",
+        "-i",
+        str(video_path),
+        "-vf",
+        vf,
+        "-frames:v",
+        "1",
+        "-an",
+        "-sn",
+        "-dn",
+        "-pix_fmt",
+        "bgr24",
+        "-f",
+        "rawvideo",
+        "-",
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            timeout=15,
+            **_subprocess_kwargs(),
+        )
+    except Exception:
+        return None
+    if proc.returncode == 0 and len(proc.stdout) >= expected:
+        frame = (
+            np.frombuffer(proc.stdout[:expected], dtype=np.uint8)
+            .reshape((out_h, out_w, 3))
+            .copy()
+        )
+        return apply_hdr_lut(frame, hdr_lut)
+    return None
+
+
 def _merge_keep_ranges(
     keep_ranges: list[tuple[float, float]],
 ) -> list[tuple[float, float]]:

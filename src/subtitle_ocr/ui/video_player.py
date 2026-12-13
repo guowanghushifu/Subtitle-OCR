@@ -399,11 +399,14 @@ class VideoPlayerWidget(QtWidgets.QWidget):
 
     roisChanged = QtCore.Signal(object)
     testCurrentFrameRequested = QtCore.Signal()
+    autoDetectMainRoiRequested = QtCore.Signal()
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
         self._video_meta: VideoMeta | None = None
         self._ffmpeg_path: Path | None = None
+        self._playback_locked: bool = False
+        self._roi_locked: bool = False
         self._slider_dragging = False
         self._syncing_spinboxes = False
         self._duration_ms = 0
@@ -536,6 +539,14 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         self.btn_mute.setObjectName("muteBtn")
         self.btn_mute.setCheckable(True)
         self.btn_mute.setFixedWidth(68)
+        self.btn_auto_detect_roi = QtWidgets.QPushButton("自动检测主字幕")
+        self.btn_auto_detect_roi.setObjectName("autoDetectRoiBtn")
+        self.btn_auto_detect_roi.setCursor(QtGui.QCursor(QtCore.Qt.CursorShape.PointingHandCursor))
+        self.btn_auto_detect_roi.setProperty("detecting", False)
+        self.btn_auto_detect_roi.setEnabled(False)
+        self.btn_auto_detect_roi.setToolTip(
+            "按固定时间间隔自动抽帧检测画面下方的主字幕区域，并自动调整主字幕框位置与安全宽度"
+        )
         self.btn_subtitle_overlay = QtWidgets.QPushButton("字幕对照")
         self.btn_subtitle_overlay.setObjectName("subtitleOverlayBtn")
         self.btn_subtitle_overlay.setCheckable(True)
@@ -564,6 +575,7 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         ctrl_row.addWidget(self.btn_next_frame)
         ctrl_row.addWidget(self.btn_fwd_5s)
         ctrl_row.addStretch(1)
+        ctrl_row.addWidget(self.btn_auto_detect_roi)
         ctrl_row.addWidget(self.btn_subtitle_overlay)
         ctrl_row.addWidget(self.combo_subtitle_font_size)
         ctrl_row.addWidget(self.btn_mute)
@@ -578,6 +590,7 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         self.btn_clear_top.clicked.connect(self.canvas.remove_top_note)
         self.btn_reset_roi.clicked.connect(lambda: self.reset_rois_to_default(emit_signal=True))
         self.btn_test_frame.clicked.connect(self.testCurrentFrameRequested)
+        self.btn_auto_detect_roi.clicked.connect(self.autoDetectMainRoiRequested)
 
         for sp in (self.spin_x, self.spin_y, self.spin_w, self.spin_h):
             sp.valueChanged.connect(self._on_spinbox_changed)
@@ -636,6 +649,7 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         self.seek_slider.setValue(0)
         self._update_time_label(0, self._duration_ms)
 
+        controls_enabled = not self._playback_locked
         for w in (
             self.btn_play,
             self.btn_back_5s,
@@ -644,8 +658,9 @@ class VideoPlayerWidget(QtWidgets.QWidget):
             self.btn_fwd_5s,
             self.seek_slider,
             self.btn_test_frame,
+            self.btn_auto_detect_roi,
         ):
-            w.setEnabled(True)
+            w.setEnabled(controls_enabled)
 
         # Render initial frame promptly
         self.player.pause()
@@ -656,6 +671,43 @@ class VideoPlayerWidget(QtWidgets.QWidget):
 
     def current_position_sec(self) -> float:
         return max(0.0, self.player.position() / 1000.0)
+
+    def set_auto_detect_running(self, running: bool, *, video_loaded: bool) -> None:
+        self.btn_auto_detect_roi.setText("检测中..." if running else "自动检测主字幕")
+        self.btn_auto_detect_roi.setProperty("detecting", bool(running))
+        style = self.btn_auto_detect_roi.style()
+        if style is not None:
+            style.unpolish(self.btn_auto_detect_roi)
+            style.polish(self.btn_auto_detect_roi)
+        self.btn_auto_detect_roi.setEnabled(not running and video_loaded)
+
+    def pause_playback(self) -> None:
+        if self.player.playbackState() == QtMultimedia.QMediaPlayer.PlaybackState.PlayingState:
+            self.player.pause()
+        self._subtitle_timer.stop()
+        self._sleep_inhibitor.release()
+
+    def set_playback_controls_enabled(self, enabled: bool) -> None:
+        self._playback_locked = not bool(enabled)
+        if self._playback_locked:
+            self.pause_playback()
+        can_use = bool(enabled) and self._video_meta is not None
+        for w in (
+            self.btn_play,
+            self.btn_back_5s,
+            self.btn_prev_frame,
+            self.btn_next_frame,
+            self.btn_fwd_5s,
+            self.seek_slider,
+        ):
+            w.setEnabled(can_use)
+
+    def set_roi_editing_enabled(self, enabled: bool) -> None:
+        self._roi_locked = not bool(enabled)
+        if self._roi_locked:
+            self.canvas.set_draw_armed(False)
+        self.canvas.setInteractive(bool(enabled))
+        self._sync_roi_toolbar_state()
 
     def rois(self) -> dict[RoiRole, NormalizedRect]:
         return self.canvas.rois()
@@ -672,7 +724,7 @@ class VideoPlayerWidget(QtWidgets.QWidget):
             self._sync_roi_toolbar_state()
 
     def seek_to_sec(self, seconds: float, pause: bool = True) -> None:
-        if self._video_meta is None:
+        if self._video_meta is None or self._playback_locked:
             return
         ms = max(0, int(round(seconds * 1000)))
         if self._duration_ms > 0:
@@ -686,7 +738,7 @@ class VideoPlayerWidget(QtWidgets.QWidget):
             self._update_subtitle_overlay(ms)
 
     def seek_relative_ms(self, delta_ms: int) -> None:
-        if self._video_meta is None:
+        if self._video_meta is None or self._playback_locked:
             return
         target = max(0, self.player.position() + delta_ms)
         if self._duration_ms > 0:
@@ -697,7 +749,7 @@ class VideoPlayerWidget(QtWidgets.QWidget):
             self._update_subtitle_overlay(target)
 
     def step_frames(self, count: int) -> None:
-        if self._video_meta is None:
+        if self._video_meta is None or self._playback_locked:
             return
         self.player.pause()
         fps = self._video_meta.fps if self._video_meta.fps > 0 else 25.0
@@ -705,7 +757,7 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         self.seek_relative_ms(count * step_ms)
 
     def toggle_play(self) -> None:
-        if self._video_meta is None:
+        if self._video_meta is None or self._playback_locked:
             return
         if self.player.playbackState() == QtMultimedia.QMediaPlayer.PlaybackState.PlayingState:
             self.player.pause()
@@ -934,6 +986,8 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         return None
 
     def _activate_draw_role(self, role: RoiRole) -> None:
+        if self._roi_locked:
+            return
         self.btn_draw_main.setChecked(role == RoiRole.MAIN)
         self.btn_draw_top.setChecked(role == RoiRole.TOP_NOTE)
         self.canvas.set_draw_armed(True, role=role)
@@ -954,8 +1008,11 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         active_role = self.canvas.active_role()
         self.btn_draw_main.setChecked(active_role == RoiRole.MAIN)
         self.btn_draw_top.setChecked(active_role == RoiRole.TOP_NOTE)
-        self.btn_clear_top.setEnabled(RoiRole.TOP_NOTE in current)
-        self.btn_reset_roi.setEnabled(not is_default_rois(current))
+        editable = not self._roi_locked
+        self.btn_draw_main.setEnabled(editable)
+        self.btn_draw_top.setEnabled(editable)
+        self.btn_clear_top.setEnabled(editable and (RoiRole.TOP_NOTE in current))
+        self.btn_reset_roi.setEnabled(editable and (not is_default_rois(current)))
         self._refresh_spinboxes()
 
     def _on_canvas_rois_changed(self, rois: dict[RoiRole, NormalizedRect]) -> None:
@@ -971,7 +1028,7 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         self._syncing_spinboxes = True
         try:
             for sp in (self.spin_x, self.spin_y, self.spin_w, self.spin_h):
-                sp.setEnabled(item is not None)
+                sp.setEnabled((not self._roi_locked) and (item is not None))
             if item is not None:
                 px, py, pw, ph = item.normalized_rect().to_pixel_rect(w_dim, h_dim)
                 self.spin_x.setMaximum(max(0, w_dim - 8))
@@ -986,7 +1043,7 @@ class VideoPlayerWidget(QtWidgets.QWidget):
             self._syncing_spinboxes = False
 
     def _on_spinbox_changed(self) -> None:
-        if self._syncing_spinboxes:
+        if self._syncing_spinboxes or self._roi_locked:
             return
         role = self.canvas.active_role()
         item = self.canvas.roi_item(role)
