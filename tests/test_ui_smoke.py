@@ -1002,3 +1002,152 @@ def test_player_follows_default_audio_output_changes(
     player.toggle_play()
     assert switched_to[-1] == "bluetooth-headphones"
     player.player.stop()
+
+
+def test_display_sleep_inhibitor_macos_and_windows_lifecycle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from subtitle_ocr.core import power_sleep
+
+    # --- macOS IOKit path ---
+    created_calls: list[tuple[bytes, int, bytes]] = []
+    released_ids: list[int] = []
+    cf_strings: dict[int, bytes] = {}
+    freed_cf_ptrs: list[int] = []
+    next_ptr = 100
+    next_ret = 0
+    next_aid = 4242
+
+    class _FakeCF:
+        def CFStringCreateWithCString(self, _alloc, text: bytes, encoding: int) -> int:  # noqa: N802, ANN001
+            nonlocal next_ptr
+            assert encoding == power_sleep._CF_STRING_ENCODING_UTF8
+            next_ptr += 1
+            cf_strings[next_ptr] = text
+            return next_ptr
+
+        def CFRelease(self, ptr: int) -> None:  # noqa: N802
+            freed_cf_ptrs.append(ptr)
+
+    class _FakeIOKit:
+        def IOPMAssertionCreateWithName(self, atype: int, level: int, aname: int, out_ptr) -> int:  # noqa: N802, ANN001
+            created_calls.append((cf_strings[atype], level, cf_strings[aname]))
+            if next_ret == 0:
+                out_ptr._obj.value = next_aid
+            return next_ret
+
+        def IOPMAssertionRelease(self, aid: int) -> int:  # noqa: N802
+            released_ids.append(aid)
+            return 0
+
+    monkeypatch.setattr(power_sleep, "_load_macos_iokit", lambda: (_FakeCF(), _FakeIOKit()))
+
+    mac_inhibitor = power_sleep.DisplaySleepInhibitor("SubtitleOCR playback", platform_name="darwin")
+    assert mac_inhibitor.is_active is False
+    assert mac_inhibitor.acquire() is True
+    assert mac_inhibitor.is_active is True
+    assert created_calls == [(b"PreventUserIdleDisplaySleep", 255, b"SubtitleOCR playback")]
+    assert len(freed_cf_ptrs) == 2
+
+    # Idempotent acquire does not allocate another OS assertion
+    assert mac_inhibitor.acquire() is True
+    assert len(created_calls) == 1
+
+    # Release frees assertion ID once
+    mac_inhibitor.release()
+    mac_inhibitor.release()
+    assert mac_inhibitor.is_active is False
+    assert released_ids == [4242]
+
+    # Non-zero return leaves inactive and still releases CFStrings
+    next_ret = -1
+    freed_before = len(freed_cf_ptrs)
+    assert mac_inhibitor.acquire() is False
+    assert mac_inhibitor.is_active is False
+    assert len(freed_cf_ptrs) == freed_before + 2
+    assert released_ids == [4242]
+
+    # --- Windows SetThreadExecutionState path ---
+    win_flags: list[int] = []
+
+    class _FakeKernel32:
+        def SetThreadExecutionState(self, flags: int) -> int:  # noqa: N802
+            win_flags.append(flags)
+            return 0x80000000
+
+    monkeypatch.setattr(power_sleep, "_load_win32_kernel32", lambda: _FakeKernel32())
+
+    win_inhibitor = power_sleep.DisplaySleepInhibitor(platform_name="win32")
+    assert win_inhibitor.acquire() is True
+    assert win_inhibitor.acquire() is True
+    assert win_inhibitor.is_active is True
+    assert win_flags == [0x80000003]
+    win_inhibitor.release()
+    win_inhibitor.release()
+    assert win_inhibitor.is_active is False
+    assert win_flags == [0x80000003, 0x80000000]
+
+    # --- Unsupported platform fallback ---
+    linux_inhibitor = power_sleep.DisplaySleepInhibitor(platform_name="linux")
+    assert linux_inhibitor.acquire() is False
+    assert linux_inhibitor.is_active is False
+
+
+def test_player_inhibits_display_sleep_only_while_playing(
+    qapp: QtWidgets.QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del qapp
+    from subtitle_ocr.core import power_sleep
+
+    monkeypatch.setattr("subtitle_ocr.config.get_app_config_dir", lambda: tmp_path / "cfg")
+
+    state_calls: list[bool] = []
+
+    class _FakeCF:
+        def CFStringCreateWithCString(self, _alloc, _text: bytes, _enc: int) -> int:  # noqa: N802, ANN001
+            return 1
+
+        def CFRelease(self, _ptr: int) -> None:  # noqa: N802
+            pass
+
+    class _FakeIOKit:
+        def IOPMAssertionCreateWithName(self, _t: int, _lvl: int, _n: int, out_ptr) -> int:  # noqa: N802, ANN001
+            out_ptr._obj.value = 99
+            state_calls.append(True)
+            return 0
+
+        def IOPMAssertionRelease(self, aid: int) -> int:  # noqa: N802
+            assert aid == 99
+            state_calls.append(False)
+            return 0
+
+    monkeypatch.setattr(power_sleep, "_load_macos_iokit", lambda: (_FakeCF(), _FakeIOKit()))
+
+    win = MainWindow(check_ffmpeg_on_start=False)
+    win.player_widget._sleep_inhibitor._platform = "darwin"
+    assert win.player_widget.is_sleep_inhibited() is False
+
+    playing = QtMultimedia.QMediaPlayer.PlaybackState.PlayingState
+    paused = QtMultimedia.QMediaPlayer.PlaybackState.PausedState
+    stopped = QtMultimedia.QMediaPlayer.PlaybackState.StoppedState
+
+    win.player_widget._on_playback_state_changed(playing)
+    assert win.player_widget.is_sleep_inhibited() is True
+
+    win.player_widget._on_playback_state_changed(paused)
+    assert win.player_widget.is_sleep_inhibited() is False
+
+    win.player_widget._on_playback_state_changed(playing)
+    assert win.player_widget.is_sleep_inhibited() is True
+
+    win.player_widget._on_playback_state_changed(stopped)
+    assert win.player_widget.is_sleep_inhibited() is False
+
+    win.player_widget._on_playback_state_changed(playing)
+    assert win.player_widget.is_sleep_inhibited() is True
+
+    win.close()
+    assert win.player_widget.is_sleep_inhibited() is False
+    assert state_calls == [True, False, True, False, True, False]

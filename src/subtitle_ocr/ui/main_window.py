@@ -956,6 +956,7 @@ class MainWindow(QtWidgets.QMainWindow):
         event.acceptProposedAction()
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        self.player_widget.stop_playback()
         self.cancel_active_ocr()
         for worker in (self._single_worker, self._batch_worker, self._test_worker):
             if worker is not None and worker.isRunning():

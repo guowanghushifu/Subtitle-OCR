@@ -11,6 +11,7 @@ from PySide6 import QtCore, QtGui, QtMultimedia, QtMultimediaWidgets, QtWidgets
 
 from ..constants import DEFAULT_TOP_NOTE_ROI
 from ..core.ffmpeg import extract_single_frame
+from ..core.power_sleep import DisplaySleepInhibitor
 from ..core.srt import format_srt_timestamp
 from ..models import NormalizedRect, RoiRole, SubtitleEntry, VideoMeta, default_main_roi
 from .roi_overlay import RoiOverlayItem
@@ -340,6 +341,7 @@ class VideoPlayerWidget(QtWidgets.QWidget):
 
         self.player = QtMultimedia.QMediaPlayer(self)
         self._media_devices = QtMultimedia.QMediaDevices(self)
+        self._sleep_inhibitor = DisplaySleepInhibitor(reason="SubtitleOCR video playback")
         self.audio_output = QtMultimedia.QAudioOutput(self)
         self.audio_output.setVolume(0.8)
         self.player.setAudioOutput(self.audio_output)
@@ -510,6 +512,9 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         self.player.positionChanged.connect(self._on_position_changed)
         self.player.durationChanged.connect(self._on_duration_changed)
         self.player.playbackStateChanged.connect(self._on_playback_state_changed)
+
+        inhibitor = self._sleep_inhibitor
+        self.destroyed.connect(inhibitor.release)
 
     def set_ffmpeg_path(self, ffmpeg_path: Path | None) -> None:
         self._ffmpeg_path = ffmpeg_path
@@ -866,9 +871,22 @@ class VideoPlayerWidget(QtWidgets.QWidget):
             self.seek_slider.setRange(0, dur_ms)
             self._update_time_label(self.player.position(), dur_ms)
 
+    def is_sleep_inhibited(self) -> bool:
+        return self._sleep_inhibitor.is_active
+
+    def stop_playback(self) -> None:
+        self.player.stop()
+        self._subtitle_timer.stop()
+        self._sleep_inhibitor.release()
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        self.stop_playback()
+        super().closeEvent(event)
+
     def _on_playback_state_changed(self, state: QtMultimedia.QMediaPlayer.PlaybackState) -> None:
         playing = state == QtMultimedia.QMediaPlayer.PlaybackState.PlayingState
         self.btn_play.setText("暂停" if playing else "播放")
+        self._sleep_inhibitor.set_active(playing)
         if playing:
             self._activate_subtitles_for_playback()
             if self._overlay_enabled:
