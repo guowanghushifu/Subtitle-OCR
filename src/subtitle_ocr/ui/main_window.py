@@ -183,6 +183,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         # Central 2-pane splitter
         central = QtWidgets.QWidget()
+        central.setFocusPolicy(QtCore.Qt.FocusPolicy.ClickFocus)
         self.setCentralWidget(central)
         outer = QtWidgets.QVBoxLayout(central)
         outer.setContentsMargins(10, 8, 10, 8)
@@ -300,8 +301,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
         # Status bar
         self.lbl_backend_badge = QtWidgets.QLabel()
-        self.lbl_ffmpeg_badge = QtWidgets.QLabel("FFmpeg：检测中...")
+        self.lbl_ffmpeg_badge = QtWidgets.QLabel()
+        self.lbl_ffmpeg_badge.setObjectName("ffmpegAlertBadge")
         self.statusBar().addPermanentWidget(self.lbl_ffmpeg_badge)
+        self.lbl_ffmpeg_badge.hide()
         self.statusBar().addPermanentWidget(self.lbl_backend_badge)
         self.statusBar().showMessage("拖入视频或点击「打开视频」开始")
 
@@ -409,6 +412,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._sync_quick_ocr_controls()
         self._refresh_ffmpeg_badge()
         self._refresh_backend_badge()
+        central = self.centralWidget()
+        if central is not None:
+            central.setFocus(QtCore.Qt.FocusReason.OtherFocusReason)
 
     def _get_or_init_engine(
         self, use_gpu: bool, model_variant: str, cpu_threads: int = 0
@@ -459,11 +465,13 @@ class MainWindow(QtWidgets.QMainWindow):
         ff = find_ffmpeg(self.config.custom_ffmpeg_path)
         self.player_widget.set_ffmpeg_path(ff)
         if ff is not None:
-            self.lbl_ffmpeg_badge.setText(f"FFmpeg：{ff.name}")
-            self.lbl_ffmpeg_badge.setToolTip(str(ff))
+            self.lbl_ffmpeg_badge.clear()
+            self.lbl_ffmpeg_badge.setToolTip("")
+            self.lbl_ffmpeg_badge.hide()
         else:
             self.lbl_ffmpeg_badge.setText("FFmpeg：未找到")
-            self.lbl_ffmpeg_badge.setToolTip("请在设置中指定 FFmpeg 路径或安装 FFmpeg")
+            self.lbl_ffmpeg_badge.setToolTip("未检测到外部 FFmpeg，请在设置中指定路径或安装 FFmpeg")
+            self.lbl_ffmpeg_badge.show()
         return ff
 
     def _check_ffmpeg_startup(self) -> None:

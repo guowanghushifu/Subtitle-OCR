@@ -871,3 +871,55 @@ def test_player_mute_button_syncs_and_restores_volume_slider(qapp: QtWidgets.QAp
     assert player.btn_mute.text() == "静音"
     assert player.vol_slider.value() == 65
     assert player.audio_output.isMuted() is False
+
+
+def test_main_window_startup_does_not_focus_quick_model(
+    qapp: QtWidgets.QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("subtitle_ocr.config.get_app_config_dir", lambda: tmp_path / "cfg")
+    for mode in ("dark", "light"):
+        apply_theme(qapp, mode)
+        win = MainWindow(check_ffmpeg_on_start=False)
+        win.show()
+        win.activateWindow()
+        qapp.processEvents()
+        assert win.combo_quick_model.hasFocus() is False
+        assert win.spin_quick_conf.hasFocus() is False
+        assert qapp.focusWidget() is win.centralWidget()
+        win.close()
+
+
+def test_ffmpeg_badge_only_visible_when_missing(
+    qapp: QtWidgets.QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("subtitle_ocr.config.get_app_config_dir", lambda: tmp_path / "cfg")
+    fake_ffmpeg = tmp_path / "ffmpeg"
+    fake_ffmpeg.write_bytes(b"")
+
+    monkeypatch.setattr("subtitle_ocr.ui.main_window.find_ffmpeg", lambda _custom=None: fake_ffmpeg)
+    win = MainWindow(check_ffmpeg_on_start=False)
+    win.show()
+    qapp.processEvents()
+    assert win.lbl_ffmpeg_badge.objectName() == "ffmpegAlertBadge"
+    assert win.lbl_ffmpeg_badge.isHidden() is True
+    assert win.lbl_ffmpeg_badge.isVisible() is False
+    assert win.lbl_ffmpeg_badge.text() == ""
+
+    monkeypatch.setattr("subtitle_ocr.ui.main_window.find_ffmpeg", lambda _custom=None: None)
+    win._refresh_ffmpeg_badge()
+    qapp.processEvents()
+    assert win.lbl_ffmpeg_badge.isHidden() is False
+    assert win.lbl_ffmpeg_badge.isVisible() is True
+    assert win.lbl_ffmpeg_badge.text() == "FFmpeg：未找到"
+
+    monkeypatch.setattr("subtitle_ocr.ui.main_window.find_ffmpeg", lambda _custom=None: fake_ffmpeg)
+    win._refresh_ffmpeg_badge()
+    qapp.processEvents()
+    assert win.lbl_ffmpeg_badge.isHidden() is True
+    assert win.lbl_ffmpeg_badge.isVisible() is False
+    assert win.lbl_ffmpeg_badge.text() == ""
+    win.close()

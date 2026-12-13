@@ -25,6 +25,11 @@ QStatusBar {
     border-top: 1px solid #2D323D;
     color: #9CA3AF;
 }
+QLabel#ffmpegAlertBadge {
+    color: #F87171;
+    font-weight: 600;
+    padding-right: 8px;
+}
 QGroupBox {
     background-color: #1D2027;
     border: 1px solid #2D323D;
@@ -246,6 +251,11 @@ QStatusBar {
     background-color: #FFFFFF;
     border-top: 1px solid #E5E7EB;
     color: #4B5563;
+}
+QLabel#ffmpegAlertBadge {
+    color: #DC2626;
+    font-weight: 600;
+    padding-right: 8px;
 }
 QGroupBox {
     background-color: #FFFFFF;
