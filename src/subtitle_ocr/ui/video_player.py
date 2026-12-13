@@ -541,7 +541,7 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         self.btn_subtitle_overlay.setCheckable(True)
         self.btn_subtitle_overlay.setEnabled(False)
         self.btn_subtitle_overlay.setToolTip(
-            "完成 OCR 后点击播放将自动在画面叠加已识别字幕（主字幕在主框上方，注释在注释框下方）"
+            "完成 OCR 或导入 SRT 后点击播放将自动在画面叠加字幕（主字幕在主框上方，注释在注释框下方）"
         )
         self.combo_subtitle_font_size = QtWidgets.QComboBox()
         self.combo_subtitle_font_size.setObjectName("subtitleFontSizeCombo")

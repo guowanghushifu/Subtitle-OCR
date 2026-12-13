@@ -133,6 +133,11 @@ ROLE_LABELS = {
     "top_note": "顶部注释",
 }
 
+ROLE_BADGE_LABELS = {
+    "main": "主",
+    "top_note": "注",
+}
+
 ROLE_COLORS = {
     "main": "#3B82F6",      # Blue
     "top_note": "#F59E0B",  # Amber

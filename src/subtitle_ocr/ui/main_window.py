@@ -21,7 +21,7 @@ from ..constants import (
 from ..core.coreml_static import is_metal_gpu_available
 from ..core.ffmpeg import find_ffmpeg, probe_video
 from ..core.ocr_engine import OcrEngine
-from ..core.srt import write_srt
+from ..core.srt import read_srt, write_srt
 from ..core.updater import ReleaseInfo, UpdateCheckResult, UpdateStatus, normalize_version
 from ..models import (
     BatchItemStatus,
@@ -38,7 +38,7 @@ from ..models import (
 from .batch_panel import BatchQueuePanel
 from .settings_dialog import SettingsDialog
 from .subtitle_table import SubtitleTableWidget
-from .theme import apply_theme
+from .theme import apply_theme, is_dark_theme_active
 from .update_dialog import UpdateCheckController, UpdateDialog
 from .video_player import VideoPlayerWidget
 from .worker import BatchOcrWorker, FrameTestWorker, SingleOcrWorker
@@ -111,6 +111,84 @@ class DurationTimeEdit(QtWidgets.QTimeEdit):
             self.setCurrentSection(section)
 
 
+class _CleanSplitterHandle(QtWidgets.QSplitterHandle):
+    """Frameless splitter handle rendering only a centered minimal grip pill."""
+
+    def __init__(
+        self,
+        orientation: QtCore.Qt.Orientation,
+        parent: QtWidgets.QSplitter,
+    ) -> None:
+        super().__init__(orientation, parent)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_Hover, True)
+        self._hovered = False
+        self._pressed = False
+
+    def enterEvent(self, event: QtGui.QEnterEvent) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QtCore.QEvent) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
+        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            self._pressed = True
+            self.update()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event: QtGui.QMouseEvent) -> None:
+        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            self._pressed = False
+            self.update()
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        del event
+        rect = self.rect()
+        if rect.width() <= 0 or rect.height() <= 0:
+            return
+
+        dark = is_dark_theme_active()
+        if self._pressed:
+            color = QtGui.QColor("#60A5FA" if dark else "#2563EB")
+        elif self._hovered:
+            color = QtGui.QColor("#3B82F6")
+        else:
+            color = QtGui.QColor("#373D4A" if dark else "#CBD5E1")
+
+        active = self._hovered or self._pressed
+        if self.orientation() == QtCore.Qt.Orientation.Horizontal:
+            pill_w = 2.0
+            pill_h = min(float(rect.height()), 44.0 if active else 32.0)
+        else:
+            pill_w = min(float(rect.width()), 44.0 if active else 32.0)
+            pill_h = 2.0
+
+        pill_rect = QtCore.QRectF(
+            (rect.width() - pill_w) * 0.5,
+            (rect.height() - pill_h) * 0.5,
+            pill_w,
+            pill_h,
+        )
+
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(QtCore.Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        painter.drawRoundedRect(pill_rect, 1.0, 1.0)
+
+
+class _CleanSplitter(QtWidgets.QSplitter):
+    """Horizontal/vertical splitter using _CleanSplitterHandle."""
+
+    def createHandle(self) -> QtWidgets.QSplitterHandle:
+        return _CleanSplitterHandle(self.orientation(), self)
+
+
 class MainWindow(QtWidgets.QMainWindow):
     """SubtitleOCR desktop main window."""
 
@@ -131,6 +209,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._batch_worker: BatchOcrWorker | None = None
         self._test_worker: FrameTestWorker | None = None
         self._current_meta: VideoMeta | None = None
+        self._last_imported_srt_path: Path | None = None
         self._rois_dirty: bool = False
         self._syncing_quick_ocr = False
         self._available_update: ReleaseInfo | None = None
@@ -158,6 +237,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.act_open = QtGui.QAction("打开视频", self)
         self.act_batch_add = QtGui.QAction("批量添加", self)
+        self.act_import = QtGui.QAction("导入 SRT", self)
         self.act_export = QtGui.QAction("导出 SRT", self)
         self.act_export.setEnabled(False)
         self.act_settings = QtGui.QAction("设置", self)
@@ -165,6 +245,7 @@ class MainWindow(QtWidgets.QMainWindow):
         tb.addAction(self.act_open)
         tb.addAction(self.act_batch_add)
         tb.addSeparator()
+        tb.addAction(self.act_import)
         tb.addAction(self.act_export)
         tb.addSeparator()
 
@@ -186,11 +267,11 @@ class MainWindow(QtWidgets.QMainWindow):
 
         quick_layout.addSpacing(10)
         quick_layout.addWidget(QtWidgets.QLabel("置信度≥(低于丢弃):"))
-        self.spin_quick_conf = QtWidgets.QDoubleSpinBox()
-        self.spin_quick_conf.setRange(0.00, 1.00)
-        self.spin_quick_conf.setSingleStep(0.05)
-        self.spin_quick_conf.setDecimals(2)
-        self.spin_quick_conf.setFixedWidth(74)
+        self.spin_quick_conf = QtWidgets.QSpinBox()
+        self.spin_quick_conf.setRange(0, 100)
+        self.spin_quick_conf.setSingleStep(1)
+        self.spin_quick_conf.setSuffix("%")
+        self.spin_quick_conf.setFixedWidth(84)
         self.spin_quick_conf.setToolTip("识别置信度低于该阈值的结果将被直接丢弃")
         quick_layout.addWidget(self.spin_quick_conf)
         self.act_quick_ocr = tb.addWidget(quick_ocr_widget)
@@ -219,13 +300,16 @@ class MainWindow(QtWidgets.QMainWindow):
         outer.setContentsMargins(10, 8, 10, 8)
         outer.setSpacing(8)
 
-        splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
+        splitter = _CleanSplitter(QtCore.Qt.Orientation.Horizontal)
+        splitter.setHandleWidth(10)
+        splitter.setChildrenCollapsible(False)
+        self.main_splitter = splitter
         outer.addWidget(splitter, stretch=1)
 
         # Left pane: video preview + OCR execution bar
         left_pane = QtWidgets.QWidget()
         left_layout = QtWidgets.QVBoxLayout(left_pane)
-        left_layout.setContentsMargins(0, 0, 4, 0)
+        left_layout.setContentsMargins(0, 0, 0, 0)
         left_layout.setSpacing(8)
 
         self.player_widget = VideoPlayerWidget(left_pane)
@@ -345,6 +429,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _connect_signals(self) -> None:
         self.act_open.triggered.connect(self._on_open_video_dialog)
         self.act_batch_add.triggered.connect(self._on_batch_add_dialog)
+        self.act_import.triggered.connect(self.import_srt_dialog)
         self.act_export.triggered.connect(self.export_current_srt)
         self.act_settings.triggered.connect(self.open_settings_dialog)
 
@@ -356,6 +441,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_cancel_ocr.clicked.connect(self.cancel_active_ocr)
 
         self.subtitle_table.seekRequested.connect(lambda sec: self.player_widget.seek_to_sec(sec, pause=True))
+        self.subtitle_table.importRequested.connect(self.import_srt_dialog)
         self.subtitle_table.exportRequested.connect(self.export_current_srt)
         self.subtitle_table.entriesChanged.connect(self._on_entries_count_changed)
         self.subtitle_table.entryEdited.connect(self._on_subtitle_entry_edited)
@@ -380,7 +466,9 @@ class MainWindow(QtWidgets.QMainWindow):
             idx = self.combo_quick_model.findData(self.config.ocr_settings.model_variant)
             if idx >= 0:
                 self.combo_quick_model.setCurrentIndex(idx)
-            self.spin_quick_conf.setValue(self.config.ocr_settings.min_confidence)
+            self.spin_quick_conf.setValue(
+                max(0, min(100, int(round(self.config.ocr_settings.min_confidence * 100))))
+            )
         finally:
             self._syncing_quick_ocr = False
 
@@ -486,10 +574,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._refresh_backend_badge()
         self._save_config_quietly()
 
-    def _on_quick_conf_changed(self, value: float) -> None:
+    def _on_quick_conf_changed(self, value: int) -> None:
         if self._syncing_quick_ocr:
             return
-        self.config.ocr_settings.min_confidence = round(float(value), 2)
+        self.config.ocr_settings.min_confidence = round(int(value) / 100.0, 2)
         self._save_config_quietly()
 
     def _refresh_ffmpeg_badge(self) -> Path | None:
@@ -611,6 +699,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._save_config_quietly()
 
         self._current_meta = meta
+        self._last_imported_srt_path = None
         if override_rois is not None:
             rois = clone_rois(override_rois)
             roi_source = "独立字幕框"
@@ -666,7 +755,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.spin_range_start.setEnabled(not busy)
         self.spin_range_end.setEnabled(not busy)
         self.act_open.setEnabled(not busy)
+        self.act_import.setEnabled(not busy)
         self.act_settings.setEnabled(not busy)
+        self.subtitle_table.set_import_enabled(not busy)
         self.batch_panel.set_running(busy)
 
     def _on_rois_changed(self, rois: dict[RoiRole, NormalizedRect]) -> None:
@@ -735,7 +826,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 if txt:
                     lines.append(f"【{role.label}】(置信度 {conf * 100:.1f}%):\n{txt}")
                 else:
-                    lines.append(f"【{role.label}】: （未检测到文本或低于置信度阈值 {min_conf:.2f}）")
+                    lines.append(
+                        f"【{role.label}】: （未检测到文本或低于置信度阈值 {int(round(min_conf * 100))}%）"
+                    )
 
         QtWidgets.QMessageBox.information(self, "当前帧试识别结果", "\n\n".join(lines))
 
@@ -775,6 +868,7 @@ class MainWindow(QtWidgets.QMainWindow):
         settings = copy.deepcopy(self.config.ocr_settings)
         settings.start_sec, settings.end_sec = self._resolve_ocr_range_seconds()
 
+        self._last_imported_srt_path = None
         self.subtitle_table.clear()
         self.player_widget.clear_subtitles()
         self.right_tabs.setCurrentIndex(0)
@@ -929,17 +1023,72 @@ class MainWindow(QtWidgets.QMainWindow):
             self._batch_worker.cancel()
         self.lbl_stage.setText("正在取消...")
 
+    def _srt_dialog_initial_dir(self) -> str:
+        if self._current_meta is not None and self._current_meta.path.parent.is_dir():
+            return str(self._current_meta.path.parent)
+        if self._last_imported_srt_path is not None and self._last_imported_srt_path.parent.is_dir():
+            return str(self._last_imported_srt_path.parent)
+        return self._video_dialog_initial_dir()
+
+    def import_srt_dialog(self) -> bool:
+        if self._is_busy():
+            return False
+        file_path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "导入 SRT 字幕",
+            self._srt_dialog_initial_dir(),
+            "SRT 字幕 (*.srt);;所有文件 (*)",
+        )
+        if not file_path:
+            return False
+        return self.import_srt_file(Path(file_path))
+
+    def import_srt_file(self, srt_path: Path) -> bool:
+        if self._is_busy():
+            return False
+        try:
+            entries = read_srt(srt_path)
+        except Exception as exc:
+            QtWidgets.QMessageBox.critical(self, "导入 SRT 失败", str(exc))
+            return False
+
+        if not entries:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "未检测到有效字幕",
+                f"在 {srt_path.name} 中未解析到任何有效字幕条目。",
+            )
+            return False
+
+        self._last_imported_srt_path = srt_path
+        self.subtitle_table.set_entries(entries)
+        self.right_tabs.setCurrentIndex(0)
+        if self._current_meta is not None:
+            self.player_widget.set_completed_subtitles(entries)
+        else:
+            self.player_widget.clear_subtitles()
+
+        top_count = sum(1 for entry in entries if entry.role == RoiRole.TOP_NOTE)
+        main_count = len(entries) - top_count
+        if top_count > 0:
+            summary = f"共 {len(entries)} 条：主字幕 {main_count} 条，注释字幕 {top_count} 条"
+        else:
+            summary = f"共 {len(entries)} 条主字幕"
+        self.statusBar().showMessage(f"已导入 SRT：{srt_path.name}（{summary}）")
+        return True
+
     def export_current_srt(self) -> None:
         entries = self.subtitle_table.entries()
         if not entries:
             QtWidgets.QMessageBox.information(self, "暂无字幕", "当前没有可导出的字幕内容。")
             return
 
-        default_path = (
-            self._current_meta.path.with_suffix(".srt")
-            if self._current_meta is not None
-            else Path("subtitles.srt")
-        )
+        if self._current_meta is not None:
+            default_path = self._current_meta.path.with_suffix(".srt")
+        elif self._last_imported_srt_path is not None:
+            default_path = self._last_imported_srt_path
+        else:
+            default_path = Path("subtitles.srt")
         out_file, _ = QtWidgets.QFileDialog.getSaveFileName(
             self, "导出标准 UTF-8 SRT 字幕", str(default_path), "SRT 字幕 (*.srt)"
         )
@@ -1066,19 +1215,24 @@ class MainWindow(QtWidgets.QMainWindow):
     def dropEvent(self, event: QtGui.QDropEvent) -> None:
         if self._is_busy():
             return
-        files = [
+        local_paths = [
             Path(url.toLocalFile())
             for url in event.mimeData().urls()
-            if url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in VIDEO_EXTENSIONS
+            if url.isLocalFile()
         ]
-        if not files:
+        video_files = [p for p in local_paths if p.suffix.lower() in VIDEO_EXTENSIONS]
+        srt_files = [p for p in local_paths if p.suffix.lower() == ".srt"]
+        if not video_files and not srt_files:
             return
-        if len(files) == 1:
-            self.load_video_file(files[0])
-        else:
-            self.batch_panel.add_videos(files)
+        if len(video_files) == 1:
+            if self.load_video_file(video_files[0]) and srt_files:
+                self.import_srt_file(srt_files[0])
+        elif len(video_files) > 1:
+            self.batch_panel.add_videos(video_files)
             self.right_tabs.setCurrentIndex(1)
-            self.load_video_file(files[0])
+            self.load_video_file(video_files[0])
+        elif srt_files:
+            self.import_srt_file(srt_files[0])
         event.acceptProposedAction()
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:

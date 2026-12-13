@@ -186,6 +186,10 @@ QTableWidget::item:selected {
     background-color: rgba(59, 130, 246, 0.30);
     color: #FFFFFF;
 }
+QTableWidget#subtitleTable QHeaderView::section {
+    padding: 5px 3px;
+    font-size: 12px;
+}
 QSlider::groove:horizontal {
     height: 6px;
     background: #2D323D;
@@ -225,7 +229,7 @@ QProgressBar#ocrProgressBar::chunk {
     border-radius: 4px;
 }
 QSplitter::handle {
-    background-color: #262A34;
+    background-color: transparent;
 }
 QGraphicsView {
     background-color: #0D0F13;
@@ -418,6 +422,10 @@ QTableWidget::item:selected {
     background-color: #DBEAFE;
     color: #111827;
 }
+QTableWidget#subtitleTable QHeaderView::section {
+    padding: 5px 3px;
+    font-size: 12px;
+}
 QProgressBar {
     background-color: #E5E7EB;
     border: 1px solid #D1D5DB;
@@ -438,6 +446,9 @@ QProgressBar#ocrProgressBar {
 QProgressBar#ocrProgressBar::chunk {
     background-color: #2563EB;
     border-radius: 4px;
+}
+QSplitter::handle {
+    background-color: transparent;
 }
 QGraphicsView {
     background-color: #111827;
@@ -483,7 +494,18 @@ def resolve_effective_dark(app: QtWidgets.QApplication, mode: str) -> bool:
     return palette.color(QtGui.QPalette.ColorRole.Window).lightness() < 128
 
 
+def is_dark_theme_active(app: QtWidgets.QApplication | None = None) -> bool:
+    inst = app or QtWidgets.QApplication.instance()
+    if isinstance(inst, QtWidgets.QApplication):
+        prop = inst.property("subtitleOcrDarkTheme")
+        if isinstance(prop, bool):
+            return prop
+        return resolve_effective_dark(inst, "system")
+    return True
+
+
 def apply_theme(app: QtWidgets.QApplication, mode: str = "dark") -> None:
     app.setStyle("Fusion")
     is_dark = resolve_effective_dark(app, mode)
+    app.setProperty("subtitleOcrDarkTheme", is_dark)
     app.setStyleSheet(DARK_QSS if is_dark else LIGHT_QSS)

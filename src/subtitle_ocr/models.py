@@ -15,6 +15,7 @@ from .constants import (
     DEFAULT_OCR_MODEL_VARIANT,
     DEFAULT_SIMILARITY_THRESHOLD,
     OCR_MODEL_VARIANTS,
+    ROLE_BADGE_LABELS,
     ROLE_COLORS,
     ROLE_LABELS,
 )
@@ -29,6 +30,10 @@ class RoiRole(str, Enum):
     @property
     def label(self) -> str:
         return ROLE_LABELS[self.value]
+
+    @property
+    def badge_label(self) -> str:
+        return ROLE_BADGE_LABELS[self.value]
 
     @property
     def color_hex(self) -> str:
@@ -187,13 +192,13 @@ class OcrSettings:
 
 @dataclass(slots=True)
 class SubtitleEntry:
-    """Single recognized subtitle cue."""
+    """Single recognized or imported subtitle cue."""
 
     role: RoiRole
     start_sec: float
     end_sec: float
     text: str
-    confidence: float
+    confidence: float | None = None
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
 
 

@@ -45,7 +45,7 @@ from subtitle_ocr.ui.subtitle_overlay import (  # noqa: E402
     DEFAULT_SUBTITLE_OVERLAY_FONT_SIZE,
     SubtitleOverlayItem,
 )
-from subtitle_ocr.ui.subtitle_table import SubtitleTableWidget  # noqa: E402
+from subtitle_ocr.ui.subtitle_table import SubtitleTableWidget, layout_two_line_text  # noqa: E402
 from subtitle_ocr.ui.theme import apply_theme  # noqa: E402
 from subtitle_ocr.ui.update_dialog import UpdateDialog  # noqa: E402
 from subtitle_ocr.ui.video_player import VideoCanvasView, VideoPlayerWidget  # noqa: E402
@@ -132,7 +132,11 @@ def test_batch_panel_and_settings_dialog(qapp: QtWidgets.QApplication, tmp_path:
     assert dlg.spin_threads.isEnabled() is True
     dlg.spin_threads.setValue(3)
     dlg.spin_fps.setValue(4.5)
-    dlg.spin_conf.setValue(0.85)
+    assert isinstance(dlg.spin_conf, QtWidgets.QSpinBox)
+    assert (dlg.spin_conf.minimum(), dlg.spin_conf.maximum()) == (0, 100)
+    assert dlg.spin_conf.suffix() == "%"
+    assert dlg.spin_conf.value() == 95
+    dlg.spin_conf.setValue(85)
     dlg.chk_filter_bg.setChecked(False)
     updated = dlg.result_config()
     assert updated.ocr_settings.model_variant == "small"
@@ -167,12 +171,20 @@ def test_main_window_offscreen_instantiation(
     assert "下次识别切换" not in initial_badge
     assert initial_badge.startswith("模型：PP-OCRv6 medium | 后端：")
 
+    assert isinstance(win.spin_quick_conf, QtWidgets.QSpinBox)
+    assert (win.spin_quick_conf.minimum(), win.spin_quick_conf.maximum()) == (0, 100)
+    assert win.spin_quick_conf.suffix() == "%"
+    assert win.spin_quick_conf.value() == 95
+
     small_idx = win.combo_quick_model.findData("small")
     assert small_idx >= 0
     win.combo_quick_model.setCurrentIndex(small_idx)
-    win.spin_quick_conf.setValue(0.82)
+    win.spin_quick_conf.setValue(82)
     assert win.config.ocr_settings.model_variant == "small"
     assert win.config.ocr_settings.min_confidence == 0.82
+    dlg_check = SettingsDialog(win.config, active_backend="CPU")
+    assert dlg_check.spin_conf.value() == 82
+    dlg_check.close()
     assert "下次识别切换" not in win.lbl_backend_badge.text()
     assert win.lbl_backend_badge.text().startswith("模型：PP-OCRv6 small | 后端：")
 
@@ -1703,3 +1715,431 @@ def test_settings_dialog_update_section_and_manual_check(
     assert updated.update_check_etag == '"etag-015"'
     assert updated.cached_latest_release is not None
     dlg.close()
+
+
+def test_subtitle_table_compact_columns_badges_and_two_line_cap(
+    qapp: QtWidgets.QApplication,
+) -> None:
+    long_text = (
+        "这是一段非常长的单行硬字幕测试文本用来验证当一行无法完整容纳时会自动换行到第二行"
+        "并且超过两行后会在末尾加上省略号截断而不会无限撑高表格行高"
+    ) * 2
+    entries = [
+        SubtitleEntry(role=RoiRole.MAIN, start_sec=1.0, end_sec=2.0, text="好的", confidence=0.99),
+        SubtitleEntry(
+            role=RoiRole.MAIN,
+            start_sec=2.5,
+            end_sec=4.5,
+            text="有些人天生就爱瞎操心\nSome people are just natural-born worriers.",
+            confidence=0.98,
+        ),
+        SubtitleEntry(role=RoiRole.MAIN, start_sec=5.0, end_sec=8.0, text=long_text, confidence=0.96),
+        SubtitleEntry(
+            role=RoiRole.TOP_NOTE,
+            start_sec=9.0,
+            end_sec=11.0,
+            text="第一行注释\n第二行注释\n第三行注释",
+            confidence=0.97,
+        ),
+        SubtitleEntry(
+            role=RoiRole.TOP_NOTE,
+            start_sec=12.0,
+            end_sec=13.5,
+            text="低置信度注释",
+            confidence=0.65,
+        ),
+    ]
+
+    for mode in ("dark", "light"):
+        apply_theme(qapp, mode)
+        tw = SubtitleTableWidget()
+        tw.resize(500, 600)
+        tw.show()
+        qapp.processEvents()
+        tw.set_entries(entries)
+        qapp.processEvents()
+
+        meta_cols = (
+            SubtitleTableWidget.COL_INDEX,
+            SubtitleTableWidget.COL_ROLE,
+            SubtitleTableWidget.COL_START,
+            SubtitleTableWidget.COL_END,
+            SubtitleTableWidget.COL_CONF,
+        )
+        meta_sum = sum(tw.table.columnWidth(col) for col in meta_cols)
+        assert meta_sum <= 320
+        assert tw.table.columnWidth(SubtitleTableWidget.COL_TEXT) > 150
+
+        mfm = QtGui.QFontMetrics(tw._meta_font)
+        hfm = tw._header_font_metrics()
+        assert tw.table.columnWidth(SubtitleTableWidget.COL_INDEX) >= max(
+            hfm.horizontalAdvance("#"), mfm.horizontalAdvance("999")
+        )
+        assert tw.table.columnWidth(SubtitleTableWidget.COL_ROLE) >= hfm.horizontalAdvance("角色")
+        assert tw.table.columnWidth(SubtitleTableWidget.COL_START) >= max(
+            hfm.horizontalAdvance("开始时间"), mfm.horizontalAdvance("00:00:00,000")
+        )
+        assert tw.table.columnWidth(SubtitleTableWidget.COL_END) >= max(
+            hfm.horizontalAdvance("结束时间"), mfm.horizontalAdvance("00:00:00,000")
+        )
+        assert tw.table.columnWidth(SubtitleTableWidget.COL_CONF) >= max(
+            hfm.horizontalAdvance("置信度"), mfm.horizontalAdvance("100%")
+        )
+
+        role0 = tw.table.item(0, SubtitleTableWidget.COL_ROLE)
+        role3 = tw.table.item(3, SubtitleTableWidget.COL_ROLE)
+        assert role0 is not None and role0.text() == "主"
+        assert role0.data(QtCore.Qt.ItemDataRole.UserRole) == RoiRole.MAIN
+        assert role0.toolTip() == "主字幕"
+        assert role3 is not None and role3.text() == "注"
+        assert role3.data(QtCore.Qt.ItemDataRole.UserRole) == RoiRole.TOP_NOTE
+        assert role3.toolTip() == "顶部注释"
+
+        col_font = tw.table.font()
+        text_w = tw._text_col_width()
+        assert layout_two_line_text("", col_font, text_w) == ([], False)
+        assert layout_two_line_text("\nSecond", col_font, text_w) == (["", "Second"], False)
+        assert layout_two_line_text("好的", col_font, text_w) == (["好的"], False)
+        assert layout_two_line_text("第一行中文\nShort English", col_font, 400) == (
+            ["第一行中文", "Short English"],
+            False,
+        )
+        lines_bilingual_both, trunc_bilingual_both = layout_two_line_text(
+            "档案显示您第一次来我们国家是02年11月\nOur records show your first visit was in November 2002.",
+            col_font,
+            text_w,
+        )
+        assert len(lines_bilingual_both) == 2 and trunc_bilingual_both is True
+        assert lines_bilingual_both[0].startswith("档案显示") and lines_bilingual_both[0].endswith("\u2026")
+        assert lines_bilingual_both[1].startswith("Our records") and lines_bilingual_both[1].endswith("\u2026")
+
+        lines_bilingual_l1, trunc_bilingual_l1 = layout_two_line_text(
+            "档案显示您第一次来我们国家是02年11月\nNov 2002.",
+            col_font,
+            text_w,
+        )
+        assert len(lines_bilingual_l1) == 2 and trunc_bilingual_l1 is True
+        assert lines_bilingual_l1[0].endswith("\u2026")
+        assert lines_bilingual_l1[1] == "Nov 2002."
+
+        lines_single_wrap, trunc_single_wrap = layout_two_line_text(
+            "档案显示您第一次来我们国家是02年11月",
+            col_font,
+            text_w,
+        )
+        assert len(lines_single_wrap) == 2 and trunc_single_wrap is False
+        assert not lines_single_wrap[0].endswith("\u2026")
+        assert not lines_single_wrap[1].endswith("\u2026")
+
+        lines3, trunc3 = layout_two_line_text(entries[3].text, col_font, text_w)
+        assert len(lines3) == 2 and trunc3 is True and lines3[1].endswith("\u2026")
+        assert "\u2028" not in lines3[1]
+        lines3_u2028, trunc3_u2028 = layout_two_line_text(
+            entries[3].text.replace("\n", "\u2028"), col_font, text_w
+        )
+        assert lines3_u2028 == lines3 and trunc3_u2028 is True
+        lines_long, trunc_long = layout_two_line_text(long_text, col_font, text_w)
+        assert len(lines_long) == 2 and trunc_long is True and lines_long[1].endswith("\u2026")
+
+        base_h = tw._base_row_height()
+        two_line_h = tw._two_line_row_height()
+        assert tw.table.rowHeight(0) == base_h
+        assert tw.table.rowHeight(1) == two_line_h
+        assert tw.table.rowHeight(2) == two_line_h
+        assert tw.table.rowHeight(3) == two_line_h
+        assert tw.table.rowHeight(4) == base_h
+
+        text2_item = tw.table.item(2, SubtitleTableWidget.COL_TEXT)
+        text3_item = tw.table.item(3, SubtitleTableWidget.COL_TEXT)
+        assert text2_item is not None and text2_item.text() == long_text
+        assert text2_item.toolTip() == long_text
+        assert text3_item is not None and text3_item.text() == entries[3].text
+        assert tw.entries()[2].text == long_text
+
+        tw.table.selectRow(1)
+        img = QtGui.QImage(tw.size(), QtGui.QImage.Format.Format_ARGB32)
+        tw.render(img)
+        assert not img.isNull()
+        tw.close()
+
+
+def test_main_window_splitter_symmetry_and_test_frame_percent_text(
+    qapp: QtWidgets.QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("subtitle_ocr.config.get_app_config_dir", lambda: tmp_path / "cfg")
+    info_messages: list[str] = []
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox,
+        "information",
+        staticmethod(lambda _parent, _title, text: info_messages.append(text) or QtWidgets.QMessageBox.StandardButton.Ok),
+    )
+
+    for mode in ("dark", "light"):
+        apply_theme(qapp, mode)
+        win = MainWindow(check_ffmpeg_on_start=False)
+        win.show()
+        qapp.processEvents()
+
+        left_pane = win.main_splitter.widget(0)
+        right_tabs = win.main_splitter.widget(1)
+        assert left_pane.layout().contentsMargins().right() == 0
+        assert win.main_splitter.handleWidth() == 10
+
+        handle_geo = win.main_splitter.handle(1).geometry()
+        left_geo = left_pane.geometry()
+        right_geo = right_tabs.geometry()
+        handle_center = handle_geo.x() + handle_geo.width() * 0.5
+        dist_left = handle_center - (left_geo.x() + left_geo.width())
+        dist_right = right_geo.x() - handle_center
+        assert abs(dist_left - dist_right) <= 1.0
+
+        img = QtGui.QImage(win.size(), QtGui.QImage.Format.Format_ARGB32)
+        win.render(img)
+        assert not img.isNull()
+
+        if mode == "dark":
+            win._on_test_frame_completed({RoiRole.MAIN: ("", 0.0)}, "CPU")
+            assert len(info_messages) == 1
+            assert "95%" in info_messages[0]
+            assert "0.95" not in info_messages[0]
+
+        win.close()
+
+
+def test_subtitle_table_header_fit_and_imported_confidence_display(
+    qapp: QtWidgets.QApplication,
+) -> None:
+    entries = [
+        SubtitleEntry(role=RoiRole.MAIN, start_sec=1.0, end_sec=2.0, text="导入主字幕", confidence=None),
+        SubtitleEntry(role=RoiRole.TOP_NOTE, start_sec=1.2, end_sec=2.5, text="导入注释字幕", confidence=None),
+        SubtitleEntry(role=RoiRole.MAIN, start_sec=3.0, end_sec=4.0, text="低置信识别", confidence=0.65),
+    ]
+    for mode in ("dark", "light"):
+        apply_theme(qapp, mode)
+        tw = SubtitleTableWidget()
+        tw.resize(500, 600)
+        tw.show()
+        qapp.processEvents()
+
+        assert tw.btn_import.isEnabled() is True
+        assert tw.btn_export.isEnabled() is False
+        assert tw.btn_delete.geometry().right() < tw.btn_import.geometry().left()
+        assert tw.btn_import.geometry().right() < tw.btn_export.geometry().left()
+        assert tw.btn_export.geometry().right() <= tw.width()
+        assert tw.btn_import.width() >= tw.btn_import.sizeHint().width()
+
+        tw.set_entries(entries)
+        qapp.processEvents()
+
+        assert tw.lbl_count.text().startswith("共 3 条")
+        conf0 = tw.table.item(0, SubtitleTableWidget.COL_CONF)
+        conf1 = tw.table.item(1, SubtitleTableWidget.COL_CONF)
+        conf2 = tw.table.item(2, SubtitleTableWidget.COL_CONF)
+        text0 = tw.table.item(0, SubtitleTableWidget.COL_TEXT)
+        text2 = tw.table.item(2, SubtitleTableWidget.COL_TEXT)
+        assert conf0 is not None and conf0.text() == "—"
+        assert conf0.toolTip() == "导入字幕无置信度信息"
+        assert conf1 is not None and conf1.text() == "—"
+        assert conf2 is not None and conf2.text() == "65%"
+        assert text0 is not None and text0.background() == QtGui.QBrush()
+        assert text2 is not None and text2.background() == tw._low_conf_brush
+        tw.close()
+
+
+def test_main_window_import_srt_workflow_overlay_edit_reexport_and_drag_drop(
+    qapp: QtWidgets.QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from subtitle_ocr.core.srt import parse_srt
+
+    monkeypatch.setattr("subtitle_ocr.config.get_app_config_dir", lambda: tmp_path / "cfg")
+    fake_ffmpeg = tmp_path / "ffmpeg"
+    fake_ffmpeg.write_bytes(b"")
+    monkeypatch.setattr("subtitle_ocr.ui.main_window.find_ffmpeg", lambda _custom=None: fake_ffmpeg)
+    monkeypatch.setattr(
+        "subtitle_ocr.ui.main_window.probe_video",
+        lambda path, _ff: VideoMeta(path=path, width=1280, height=720, fps=25.0, duration_sec=20.0),
+    )
+
+    video_dir = tmp_path / "videos"
+    other_dir = tmp_path / "other"
+    video_dir.mkdir(parents=True, exist_ok=True)
+    other_dir.mkdir(parents=True, exist_ok=True)
+
+    demo_video = video_dir / "episode.mp4"
+    demo_video.write_bytes(b"")
+    srt_path = video_dir / "previous_ocr.srt"
+    srt_path.write_text(
+        "1\n"
+        "00:00:01,000 --> 00:00:03,000\n"
+        "第一句主字幕\n"
+        "Main line one\n\n"
+        "2\n"
+        "00:00:01,500 --> 00:00:02,800\n"
+        "{\\an8}顶部注释一\n\n"
+        "3\n"
+        "00:00:05,000 --> 00:00:07,000\n"
+        "第二句主字幕\n",
+        encoding="utf-8",
+    )
+    standalone_srt = other_dir / "standalone.srt"
+    standalone_srt.write_text(
+        "1\n"
+        "00:00:02,000 --> 00:00:04,000\n"
+        "无视频导入字幕\n",
+        encoding="utf-8",
+    )
+    empty_srt = video_dir / "empty.srt"
+    empty_srt.write_text("   \n\n", encoding="utf-8")
+    corrupt_srt = video_dir / "corrupt.srt"
+    corrupt_srt.write_bytes(b"\xff\xfe\x00\xd8")
+
+    open_dialog_calls: list[str] = []
+    save_dialog_calls: list[str] = []
+    next_open_srt = ""
+    next_save_srt = ""
+
+    def fake_get_open(_parent, _title, directory, _filter):  # noqa: ANN001, ANN202
+        open_dialog_calls.append(directory)
+        return next_open_srt, ""
+
+    def fake_get_save(_parent, _title, default_target, _filter):  # noqa: ANN001, ANN202
+        save_dialog_calls.append(default_target)
+        return next_save_srt, ""
+
+    warnings: list[str] = []
+    criticals: list[str] = []
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getOpenFileName", fake_get_open)
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getSaveFileName", fake_get_save)
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox,
+        "warning",
+        staticmethod(lambda _p, _t, text: warnings.append(text) or QtWidgets.QMessageBox.StandardButton.Ok),
+    )
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox,
+        "critical",
+        staticmethod(lambda _p, _t, text: criticals.append(text) or QtWidgets.QMessageBox.StandardButton.Ok),
+    )
+
+    win = MainWindow(check_ffmpeg_on_start=False)
+    actions = win.toolbar.actions()
+    assert actions.index(win.act_import) < actions.index(win.act_export) < actions.index(win.act_quick_ocr)
+
+    # Busy state disables both toolbar action and table import button.
+    win._set_busy_ui(True)
+    assert win.act_import.isEnabled() is False
+    assert win.subtitle_table.btn_import.isEnabled() is False
+    win._set_busy_ui(False)
+    assert win.act_import.isEnabled() is True
+    assert win.subtitle_table.btn_import.isEnabled() is True
+
+    # 1) Import without loaded video works, allows editing, and defaults export path to imported SRT.
+    next_open_srt = str(standalone_srt)
+    win.act_import.trigger()
+    assert win.subtitle_table.table.rowCount() == 1
+    assert win.player_widget.has_completed_subtitles() is False
+    assert win.subtitle_table.btn_export.isEnabled() is True
+    assert win.act_export.isEnabled() is True
+    item_no_vid = win.subtitle_table.table.item(0, SubtitleTableWidget.COL_TEXT)
+    assert item_no_vid is not None
+    item_no_vid.setText("修改后无视频字幕")
+
+    out_no_vid = other_dir / "reexported_standalone.srt"
+    next_save_srt = str(out_no_vid)
+    win.export_current_srt()
+    assert save_dialog_calls[-1] == str(standalone_srt)
+    assert "修改后无视频字幕" in out_no_vid.read_text(encoding="utf-8")
+
+    # 2) Load video and import mixed MAIN + {\an8} TOP_NOTE SRT from table button.
+    assert win.load_video_file(demo_video) is True
+    assert win.subtitle_table.table.rowCount() == 0
+    win.player_widget.set_rois(
+        {
+            RoiRole.MAIN: NormalizedRect(0.10, 0.78, 0.80, 0.17),
+            RoiRole.TOP_NOTE: NormalizedRect(0.12, 0.04, 0.76, 0.14),
+        }
+    )
+
+    next_open_srt = str(srt_path)
+    win.subtitle_table.btn_import.click()
+    assert open_dialog_calls[-1] == str(video_dir)
+    assert win.subtitle_table.table.rowCount() == 3
+    assert win.subtitle_table.btn_export.isEnabled() is True
+    assert win.act_export.isEnabled() is True
+    assert "主字幕 2 条，注释字幕 1 条" in win.statusBar().currentMessage()
+
+    role0 = win.subtitle_table.table.item(0, SubtitleTableWidget.COL_ROLE)
+    role1 = win.subtitle_table.table.item(1, SubtitleTableWidget.COL_ROLE)
+    text1 = win.subtitle_table.table.item(1, SubtitleTableWidget.COL_TEXT)
+    conf1 = win.subtitle_table.table.item(1, SubtitleTableWidget.COL_CONF)
+    assert role0 is not None and role0.text() == "主"
+    assert role1 is not None and role1.text() == "注"
+    assert text1 is not None and text1.text() == "顶部注释一"
+    assert conf1 is not None and conf1.text() == "—"
+
+    # 3) Player overlay activates on Play, renders MAIN & TOP_NOTE, syncs edits, and re-exports {\an8}.
+    assert win.player_widget.has_completed_subtitles() is True
+    assert win.player_widget.btn_subtitle_overlay.isEnabled() is True
+    win.player_widget.seek_to_sec(2.0, pause=True)
+    win.player_widget.btn_play.click()
+    assert win.player_widget.is_subtitle_overlay_enabled() is True
+    assert win.player_widget.canvas.subtitle_texts() == {
+        RoiRole.MAIN: "第一句主字幕\nMain line one",
+        RoiRole.TOP_NOTE: "顶部注释一",
+    }
+    win.player_widget.player.pause()
+
+    text1.setText("修订后的顶部注释")
+    assert win.player_widget.canvas.subtitle_texts()[RoiRole.TOP_NOTE] == "修订后的顶部注释"
+
+    out_with_vid = video_dir / "edited_export.srt"
+    next_save_srt = str(out_with_vid)
+    win.export_current_srt()
+    assert save_dialog_calls[-1] == str(demo_video.with_suffix(".srt"))
+    exported_text = out_with_vid.read_text(encoding="utf-8")
+    assert "{\\an8}修订后的顶部注释" in exported_text
+    assert "{\\an8}第一句主字幕" not in exported_text
+    reparsed = parse_srt(exported_text)
+    assert [e.role for e in reparsed] == [RoiRole.MAIN, RoiRole.TOP_NOTE, RoiRole.MAIN]
+
+    # 4) Importing empty or corrupt SRT preserves existing entries and alerts the user.
+    next_open_srt = str(empty_srt)
+    win.import_srt_dialog()
+    assert len(warnings) == 1
+    assert win.subtitle_table.table.rowCount() == 3
+
+    next_open_srt = str(corrupt_srt)
+    win.import_srt_dialog()
+    assert len(criticals) == 1
+    assert win.subtitle_table.table.rowCount() == 3
+
+    # 5) Drag & drop .srt (and video + .srt) imports; busy drop is ignored.
+    def _drop_paths(paths: list[Path]) -> None:
+        mime = QtCore.QMimeData()
+        mime.setUrls([QtCore.QUrl.fromLocalFile(str(p)) for p in paths])
+        event = QtGui.QDropEvent(
+            QtCore.QPointF(10.0, 10.0),
+            QtCore.Qt.DropAction.CopyAction,
+            mime,
+            QtCore.Qt.MouseButton.LeftButton,
+            QtCore.Qt.KeyboardModifier.NoModifier,
+        )
+        win.dropEvent(event)
+
+    _drop_paths([standalone_srt])
+    assert win.subtitle_table.table.rowCount() == 1
+    assert win.subtitle_table.entries()[0].text == "无视频导入字幕"
+
+    _drop_paths([demo_video, srt_path])
+    assert win.subtitle_table.table.rowCount() == 3
+    assert win.player_widget.has_completed_subtitles() is True
+
+    monkeypatch.setattr(win, "_is_busy", lambda: True)
+    _drop_paths([standalone_srt])
+    assert win.subtitle_table.table.rowCount() == 3
+
+    win.close()

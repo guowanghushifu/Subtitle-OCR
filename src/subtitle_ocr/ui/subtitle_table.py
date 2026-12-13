@@ -7,12 +7,242 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from ..constants import LOW_CONFIDENCE_HIGHLIGHT_THRESHOLD
 from ..core.srt import format_srt_timestamp
 from ..models import RoiRole, SubtitleEntry
+from .theme import is_dark_theme_active
+
+
+def layout_two_line_text(
+    text: str,
+    font: QtGui.QFont,
+    max_width: int,
+) -> tuple[list[str], bool]:
+    """Format subtitle text for 2-line display: wrap single-line text, elide each line if multi-line."""
+    normalized = (
+        text.replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .replace("\u2028", "\n")
+        .replace("\u2029", "\n")
+    )
+    if not normalized:
+        return [], False
+
+    w = max(1, int(max_width))
+    fm = QtGui.QFontMetrics(font)
+    paragraphs = normalized.split("\n")
+
+    def _elide(s: str, force_ellipsis: bool) -> tuple[str, bool]:
+        if not force_ellipsis:
+            if fm.horizontalAdvance(s) <= w:
+                return s, False
+            return fm.elidedText(s, QtCore.Qt.TextElideMode.ElideRight, w), True
+        base = s.rstrip()
+        cand = base if base.endswith("\u2026") else f"{base}\u2026"
+        if fm.horizontalAdvance(cand) <= w:
+            return cand, True
+        return fm.elidedText(cand, QtCore.Qt.TextElideMode.ElideRight, w), True
+
+    def _split_first_line(para: str) -> tuple[str, str]:
+        if not para:
+            return "", ""
+        if fm.horizontalAdvance(para) <= w:
+            return para, ""
+        text_opt = QtGui.QTextOption()
+        text_opt.setWrapMode(QtGui.QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        tl = QtGui.QTextLayout(para, font)
+        tl.setTextOption(text_opt)
+        tl.beginLayout()
+        line = tl.createLine()
+        if line.isValid():
+            line.setLineWidth(w)
+        tl.endLayout()
+        if not line.isValid():
+            return para[:1], para[1:]
+        start = line.textStart()
+        length = line.textLength()
+        if length <= 0:
+            return para[:1], para[1:]
+        end = start + length
+        return para[start:end].rstrip(), para[end:].lstrip()
+
+    if len(paragraphs) == 1:
+        line1, rest0 = _split_first_line(paragraphs[0])
+        if not rest0:
+            return [line1], False
+        line2, truncated = _elide(rest0, force_ellipsis=False)
+        return [line1, line2], truncated
+
+    line1, trunc1 = _elide(paragraphs[0], force_ellipsis=False)
+    line2, trunc2 = _elide(paragraphs[1], force_ellipsis=(len(paragraphs) > 2))
+    return [line1, line2], (trunc1 or trunc2)
+
+
+class _RoleBadgeDelegate(QtWidgets.QStyledItemDelegate):
+    """Paints compact rounded-square role badges ('主' / '注') centered in the cell."""
+
+    def paint(
+        self,
+        painter: QtGui.QPainter,
+        option: QtWidgets.QStyleOptionViewItem,
+        index: QtCore.QModelIndex,
+    ) -> None:
+        opt = QtWidgets.QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        role = index.data(QtCore.Qt.ItemDataRole.UserRole)
+        if not isinstance(role, RoiRole):
+            role = RoiRole.MAIN if opt.text == "主" else RoiRole.TOP_NOTE
+        badge_text = opt.text or role.badge_label
+        opt.text = ""
+
+        style = opt.widget.style() if opt.widget is not None else QtWidgets.QApplication.style()
+        style.drawControl(QtWidgets.QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)
+
+        is_dark = is_dark_theme_active()
+        selected = bool(opt.state & QtWidgets.QStyle.StateFlag.State_Selected)
+        if role == RoiRole.MAIN:
+            if is_dark:
+                fill_color, border_color, text_color = (
+                    (QtGui.QColor("#2563EB"), QtGui.QColor("#60A5FA"), QtGui.QColor("#FFFFFF"))
+                    if selected
+                    else (
+                        QtGui.QColor(59, 130, 246, 56),
+                        QtGui.QColor(59, 130, 246, 185),
+                        QtGui.QColor("#93C5FD"),
+                    )
+                )
+            else:
+                fill_color, border_color, text_color = (
+                    (QtGui.QColor("#2563EB"), QtGui.QColor("#1D4ED8"), QtGui.QColor("#FFFFFF"))
+                    if selected
+                    else (
+                        QtGui.QColor("#DBEAFE"),
+                        QtGui.QColor("#3B82F6"),
+                        QtGui.QColor("#1D4ED8"),
+                    )
+                )
+        else:
+            if is_dark:
+                fill_color, border_color, text_color = (
+                    (QtGui.QColor("#D97706"), QtGui.QColor("#FBBF24"), QtGui.QColor("#FFFFFF"))
+                    if selected
+                    else (
+                        QtGui.QColor(245, 158, 11, 56),
+                        QtGui.QColor(245, 158, 11, 185),
+                        QtGui.QColor("#FCD34D"),
+                    )
+                )
+            else:
+                fill_color, border_color, text_color = (
+                    (QtGui.QColor("#D97706"), QtGui.QColor("#B45309"), QtGui.QColor("#FFFFFF"))
+                    if selected
+                    else (
+                        QtGui.QColor("#FEF3C7"),
+                        QtGui.QColor("#D97706"),
+                        QtGui.QColor("#B45309"),
+                    )
+                )
+
+        badge_font = QtGui.QFont(opt.font)
+        badge_font.setPixelSize(11)
+        badge_font.setWeight(QtGui.QFont.Weight.DemiBold)
+        fm = QtGui.QFontMetrics(badge_font)
+
+        badge_h = min(20, max(16, option.rect.height() - 6))
+        badge_w = min(
+            option.rect.width() - 4,
+            max(badge_h, fm.horizontalAdvance(badge_text) + 8),
+        )
+        if badge_w <= 2 or badge_h <= 2:
+            return
+
+        x = option.rect.x() + (option.rect.width() - badge_w) * 0.5
+        y = option.rect.y() + (option.rect.height() - badge_h) * 0.5
+        badge_rect = QtCore.QRectF(x, y, float(badge_w), float(badge_h)).adjusted(
+            0.5, 0.5, -0.5, -0.5
+        )
+
+        painter.save()
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        painter.setBrush(fill_color)
+        painter.setPen(QtGui.QPen(border_color, 1.0))
+        painter.drawRoundedRect(badge_rect, 5.0, 5.0)
+        painter.setFont(badge_font)
+        painter.setPen(text_color)
+        painter.drawText(badge_rect, QtCore.Qt.AlignmentFlag.AlignCenter, badge_text)
+        painter.restore()
+
+
+class _TwoLineTextDelegate(QtWidgets.QStyledItemDelegate):
+    """Paints subtitle text capped to at most 2 lines while preserving full text for editing."""
+
+    H_PAD = 6
+    V_PAD = 4
+
+    def paint(
+        self,
+        painter: QtGui.QPainter,
+        option: QtWidgets.QStyleOptionViewItem,
+        index: QtCore.QModelIndex,
+    ) -> None:
+        opt = QtWidgets.QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        raw_data = index.data(QtCore.Qt.ItemDataRole.DisplayRole)
+        text = raw_data if isinstance(raw_data, str) else opt.text
+        opt.text = ""
+
+        style = opt.widget.style() if opt.widget is not None else QtWidgets.QApplication.style()
+        style.drawControl(QtWidgets.QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)
+
+        if not text:
+            return
+
+        text_rect = option.rect.adjusted(self.H_PAD, self.V_PAD, -self.H_PAD, -self.V_PAD)
+        if text_rect.width() <= 0 or text_rect.height() <= 0:
+            return
+
+        lines, _ = layout_two_line_text(text, opt.font, text_rect.width())
+        if not lines:
+            return
+
+        selected = bool(opt.state & QtWidgets.QStyle.StateFlag.State_Selected)
+        if selected:
+            text_color = QtGui.QColor("#FFFFFF" if is_dark_theme_active() else "#111827")
+        else:
+            fg = index.data(QtCore.Qt.ItemDataRole.ForegroundRole)
+            if isinstance(fg, QtGui.QBrush):
+                text_color = fg.color()
+            elif isinstance(fg, QtGui.QColor):
+                text_color = fg
+            else:
+                text_color = opt.palette.color(QtGui.QPalette.ColorRole.Text)
+
+        fm = QtGui.QFontMetrics(opt.font)
+        line_h = fm.lineSpacing()
+        total_h = line_h * len(lines)
+        top_y = text_rect.y() + max(0, (text_rect.height() - total_h) // 2)
+
+        painter.save()
+        painter.setClipRect(text_rect)
+        painter.setFont(opt.font)
+        painter.setPen(text_color)
+        for i, line_str in enumerate(lines):
+            line_rect = QtCore.QRect(
+                text_rect.x(),
+                top_y + i * line_h,
+                text_rect.width(),
+                line_h,
+            )
+            painter.drawText(
+                line_rect,
+                QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                line_str,
+            )
+        painter.restore()
 
 
 class SubtitleTableWidget(QtWidgets.QWidget):
     """Displays extracted cues with click-to-seek, inline text edit, and delete."""
 
     seekRequested = QtCore.Signal(float)
+    importRequested = QtCore.Signal()
     exportRequested = QtCore.Signal()
     entriesChanged = QtCore.Signal(int)
     entryEdited = QtCore.Signal(int)
@@ -32,10 +262,13 @@ class SubtitleTableWidget(QtWidgets.QWidget):
         super().__init__(parent)
         self._entries: list[SubtitleEntry] = []
         self._populating = False
-        self._role_brushes = {
-            role: QtGui.QBrush(QtGui.QColor(role.color_hex)) for role in RoiRole
-        }
+        self._index_digits = 3
+        self._meta_font = QtGui.QFont()
         self._low_conf_brush = QtGui.QBrush(QtGui.QColor(245, 158, 11, 36))
+        self._relayout_timer = QtCore.QTimer(self)
+        self._relayout_timer.setSingleShot(True)
+        self._relayout_timer.setInterval(15)
+        self._relayout_timer.timeout.connect(self._relayout_row_heights)
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -44,19 +277,28 @@ class SubtitleTableWidget(QtWidgets.QWidget):
         layout.setSpacing(6)
 
         header = QtWidgets.QHBoxLayout()
-        self.lbl_count = QtWidgets.QLabel("共 0 条字幕（点击跳帧，双击字幕内容可改字）")
+        self.lbl_count = QtWidgets.QLabel("共 0 条（点击跳帧，双击改字）")
+        self.lbl_count.setToolTip("共 0 条字幕（点击跳帧，双击字幕内容可改字）")
+        self.lbl_count.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Ignored,
+            QtWidgets.QSizePolicy.Policy.Preferred,
+        )
         self.btn_delete = QtWidgets.QPushButton("删除选中")
         self.btn_delete.setEnabled(False)
+        self.btn_import = QtWidgets.QPushButton("导入 SRT")
+        self.btn_import.setToolTip("导入已有 SRT 字幕（含 {\\an8} 标记为注释字幕，其余为主字幕）")
         self.btn_export = QtWidgets.QPushButton("导出 SRT")
         self.btn_export.setObjectName("primaryBtn")
         self.btn_export.setEnabled(False)
 
         header.addWidget(self.lbl_count, stretch=1)
         header.addWidget(self.btn_delete)
+        header.addWidget(self.btn_import)
         header.addWidget(self.btn_export)
         layout.addLayout(header)
 
         self.table = QtWidgets.QTableWidget(0, 6)
+        self.table.setObjectName("subtitleTable")
         self.table.setHorizontalHeaderLabels(["#", "角色", "开始时间", "结束时间", "字幕内容", "置信度"])
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
@@ -66,17 +308,23 @@ class SubtitleTableWidget(QtWidgets.QWidget):
             | QtWidgets.QAbstractItemView.EditTrigger.EditKeyPressed
         )
         self.table.verticalHeader().setVisible(False)
-        self.table.setWordWrap(True)
+        self.table.setWordWrap(False)
+        self.table.setTextElideMode(QtCore.Qt.TextElideMode.ElideNone)
+        self.table.setItemDelegateForColumn(self.COL_ROLE, _RoleBadgeDelegate(self.table))
+        self.table.setItemDelegateForColumn(self.COL_TEXT, _TwoLineTextDelegate(self.table))
 
         hdr = self.table.horizontalHeader()
+        hdr.setMinimumSectionSize(24)
         for col in (self.COL_INDEX, self.COL_ROLE, self.COL_START, self.COL_END, self.COL_CONF):
             hdr.setSectionResizeMode(col, QtWidgets.QHeaderView.ResizeMode.Interactive)
         hdr.setSectionResizeMode(self.COL_TEXT, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        hdr.sectionResized.connect(self._on_section_resized)
         self._apply_column_widths()
 
         layout.addWidget(self.table, stretch=1)
 
         self.btn_delete.clicked.connect(self.delete_selected)
+        self.btn_import.clicked.connect(self.importRequested)
         self.btn_export.clicked.connect(self.exportRequested)
         self.table.itemSelectionChanged.connect(self._on_selection_changed)
         self.table.cellClicked.connect(self._on_cell_clicked)
@@ -89,20 +337,72 @@ class SubtitleTableWidget(QtWidgets.QWidget):
         bs_shortcut.setContext(QtCore.Qt.ShortcutContext.WidgetShortcut)
         bs_shortcut.activated.connect(self.delete_selected)
 
+    def _build_meta_font(self) -> QtGui.QFont:
+        f = QtGui.QFont(self.table.font())
+        f.setPixelSize(12)
+        return f
+
+    def _header_font_metrics(self) -> QtGui.QFontMetrics:
+        f = QtGui.QFont(self.table.horizontalHeader().font())
+        f.setPixelSize(12)
+        f.setWeight(QtGui.QFont.Weight.DemiBold)
+        return QtGui.QFontMetrics(f)
+
     def _base_row_height(self, fm: QtGui.QFontMetrics | None = None) -> int:
         metrics = fm or self.table.fontMetrics()
         return max(28, metrics.lineSpacing() + 10)
 
+    def _two_line_row_height(self, fm: QtGui.QFontMetrics | None = None) -> int:
+        metrics = fm or self.table.fontMetrics()
+        base_h = self._base_row_height(metrics)
+        return max(base_h, metrics.lineSpacing() * 2 + 12)
+
     def _apply_column_widths(self) -> None:
+        self._meta_font = self._build_meta_font()
+        mfm = QtGui.QFontMetrics(self._meta_font)
+        hfm = self._header_font_metrics()
         fm = self.table.fontMetrics()
-        self.table.setColumnWidth(self.COL_INDEX, max(44, fm.horizontalAdvance("9999") + 20))
-        self.table.setColumnWidth(self.COL_ROLE, max(72, fm.horizontalAdvance("顶部注释") + 22))
-        ts_w = max(106, fm.horizontalAdvance("00:00:00,000") + 22)
+
+        hdr_pad = 10
+        cell_pad = 10
+        self._index_digits = max(3, len(str(max(1, len(self._entries)))))
+        idx_w = max(
+            28,
+            hfm.horizontalAdvance("#") + hdr_pad,
+            mfm.horizontalAdvance("9" * self._index_digits) + cell_pad,
+        )
+        role_w = max(32, hfm.horizontalAdvance("角色") + hdr_pad, 20 + cell_pad)
+        ts_w = max(
+            78,
+            hfm.horizontalAdvance("开始时间") + hdr_pad,
+            mfm.horizontalAdvance("00:00:00,000") + cell_pad,
+        )
+        conf_w = max(
+            44,
+            hfm.horizontalAdvance("置信度") + hdr_pad,
+            mfm.horizontalAdvance("100%") + cell_pad,
+        )
+
+        self.table.setColumnWidth(self.COL_INDEX, idx_w)
+        self.table.setColumnWidth(self.COL_ROLE, role_w)
         self.table.setColumnWidth(self.COL_START, ts_w)
         self.table.setColumnWidth(self.COL_END, ts_w)
-        conf_w = max(60, max(fm.horizontalAdvance("置信度"), fm.horizontalAdvance("100%")) + 22)
         self.table.setColumnWidth(self.COL_CONF, conf_w)
         self.table.verticalHeader().setDefaultSectionSize(self._base_row_height(fm))
+
+    def _update_index_column_width(self) -> None:
+        digits = max(3, len(str(max(1, len(self._entries)))))
+        if digits == self._index_digits:
+            return
+        self._index_digits = digits
+        mfm = QtGui.QFontMetrics(self._meta_font)
+        hfm = self._header_font_metrics()
+        idx_w = max(
+            28,
+            hfm.horizontalAdvance("#") + 10,
+            mfm.horizontalAdvance("9" * digits) + 10,
+        )
+        self.table.setColumnWidth(self.COL_INDEX, idx_w)
 
     def changeEvent(self, event: QtCore.QEvent) -> None:
         super().changeEvent(event)
@@ -111,10 +411,12 @@ class SubtitleTableWidget(QtWidgets.QWidget):
             QtCore.QEvent.Type.StyleChange,
         ):
             self._apply_column_widths()
+            if self._entries:
+                self._relayout_row_heights()
 
     def _text_col_width(self) -> int:
         w = self.table.columnWidth(self.COL_TEXT)
-        if w <= 120:
+        if w <= 80:
             vp_w = self.table.viewport().width()
             if vp_w > 0:
                 fixed_sum = sum(
@@ -127,61 +429,111 @@ class SubtitleTableWidget(QtWidgets.QWidget):
                         self.COL_CONF,
                     )
                 )
-                w = max(180, vp_w - fixed_sum)
+                w = max(120, vp_w - fixed_sum)
             else:
                 w = 240
-        return max(120, w - 16)
+        return max(80, w - 2 * _TwoLineTextDelegate.H_PAD)
 
     @staticmethod
     def _compute_row_height(
         text: str,
         fm: QtGui.QFontMetrics,
         base_h: int,
+        two_line_h: int,
         cjk_w: int,
         text_col_w: int,
     ) -> int:
-        if "\n" not in text and len(text) * cjk_w <= text_col_w:
-            return base_h
-        rect = fm.boundingRect(
-            QtCore.QRect(0, 0, text_col_w, 10000),
-            QtCore.Qt.TextFlag.TextWordWrap,
-            text,
+        normalized = (
+            text.replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .replace("\u2028", "\n")
+            .replace("\u2029", "\n")
         )
-        return max(base_h, rect.height() + 12)
+        if "\n" in normalized:
+            return two_line_h
+        if len(normalized) * cjk_w <= text_col_w:
+            return base_h
+        if fm.horizontalAdvance(normalized) <= text_col_w:
+            return base_h
+        return two_line_h
+
+    def _on_section_resized(self, logical_index: int, old_size: int, new_size: int) -> None:
+        if (
+            logical_index == self.COL_TEXT
+            and old_size != new_size
+            and not self._populating
+            and self._entries
+        ):
+            self._relayout_timer.start()
+
+    def _relayout_row_heights(self) -> None:
+        if self._populating or not self._entries:
+            return
+        fm = self.table.fontMetrics()
+        base_h = self._base_row_height(fm)
+        two_line_h = self._two_line_row_height(fm)
+        cjk_w = max(1, fm.horizontalAdvance("汉"))
+        text_col_w = self._text_col_width()
+
+        self.table.verticalHeader().setDefaultSectionSize(base_h)
+        row_count = min(len(self._entries), self.table.rowCount())
+        for row in range(row_count):
+            target_h = self._compute_row_height(
+                self._entries[row].text,
+                fm,
+                base_h,
+                two_line_h,
+                cjk_w,
+                text_col_w,
+            )
+            if self.table.rowHeight(row) != target_h:
+                self.table.setRowHeight(row, target_h)
 
     def _populate_row_items(self, row: int, entry: SubtitleEntry) -> None:
         idx_item = QtWidgets.QTableWidgetItem(str(row + 1))
         idx_item.setFlags(self._RO_FLAGS)
         idx_item.setTextAlignment(self._CENTER_ALIGN)
+        idx_item.setFont(self._meta_font)
 
-        role_item = QtWidgets.QTableWidgetItem(entry.role.label)
+        role_item = QtWidgets.QTableWidgetItem(entry.role.badge_label)
         role_item.setFlags(self._RO_FLAGS)
         role_item.setTextAlignment(self._CENTER_ALIGN)
-        role_item.setForeground(self._role_brushes[entry.role])
+        role_item.setData(QtCore.Qt.ItemDataRole.UserRole, entry.role)
+        role_item.setToolTip(entry.role.label)
 
         start_item = QtWidgets.QTableWidgetItem(format_srt_timestamp(entry.start_sec))
         start_item.setFlags(self._RO_FLAGS)
         start_item.setTextAlignment(self._CENTER_ALIGN)
+        start_item.setFont(self._meta_font)
 
         end_item = QtWidgets.QTableWidgetItem(format_srt_timestamp(entry.end_sec))
         end_item.setFlags(self._RO_FLAGS)
         end_item.setTextAlignment(self._CENTER_ALIGN)
+        end_item.setFont(self._meta_font)
 
         text_item = QtWidgets.QTableWidgetItem(entry.text)
         text_item.setFlags(self._EDIT_FLAGS)
+        text_item.setToolTip(entry.text)
 
-        conf_item = QtWidgets.QTableWidgetItem(f"{entry.confidence * 100:.0f}%")
+        conf_text = "—" if entry.confidence is None else f"{entry.confidence * 100:.0f}%"
+        conf_item = QtWidgets.QTableWidgetItem(conf_text)
         conf_item.setFlags(self._RO_FLAGS)
         conf_item.setTextAlignment(self._CENTER_ALIGN)
+        conf_item.setFont(self._meta_font)
 
         row_items = (idx_item, role_item, start_item, end_item, text_item, conf_item)
-        if entry.confidence < LOW_CONFIDENCE_HIGHLIGHT_THRESHOLD:
+        if entry.confidence is None:
+            conf_item.setToolTip("导入字幕无置信度信息")
+        elif entry.confidence < LOW_CONFIDENCE_HIGHLIGHT_THRESHOLD:
             for it in row_items:
                 it.setBackground(self._low_conf_brush)
             conf_item.setToolTip("低置信度条目，建议点击跳转核对")
 
         for col, it in enumerate(row_items):
             self.table.setItem(row, col, it)
+
+    def set_import_enabled(self, enabled: bool) -> None:
+        self.btn_import.setEnabled(bool(enabled))
 
     def clear(self) -> None:
         self._entries.clear()
@@ -193,9 +545,11 @@ class SubtitleTableWidget(QtWidgets.QWidget):
 
     def append_live_entry(self, entry: SubtitleEntry) -> None:
         self._entries.append(entry)
+        self._update_index_column_width()
         row = len(self._entries) - 1
         fm = self.table.fontMetrics()
         base_h = self._base_row_height(fm)
+        two_line_h = self._two_line_row_height(fm)
         cjk_w = max(1, fm.horizontalAdvance("汉"))
         text_col_w = self._text_col_width()
 
@@ -205,7 +559,9 @@ class SubtitleTableWidget(QtWidgets.QWidget):
         try:
             self.table.insertRow(row)
             self._populate_row_items(row, entry)
-            row_h = self._compute_row_height(entry.text, fm, base_h, cjk_w, text_col_w)
+            row_h = self._compute_row_height(
+                entry.text, fm, base_h, two_line_h, cjk_w, text_col_w
+            )
             if row_h != base_h:
                 self.table.setRowHeight(row, row_h)
         finally:
@@ -217,8 +573,10 @@ class SubtitleTableWidget(QtWidgets.QWidget):
         return list(self._entries)
 
     def _refresh_table(self) -> None:
+        self._update_index_column_width()
         fm = self.table.fontMetrics()
         base_h = self._base_row_height(fm)
+        two_line_h = self._two_line_row_height(fm)
         cjk_w = max(1, fm.horizontalAdvance("汉"))
         text_col_w = self._text_col_width()
 
@@ -237,7 +595,9 @@ class SubtitleTableWidget(QtWidgets.QWidget):
                 self.table.setRowCount(total)
                 for row, entry in enumerate(self._entries):
                     self._populate_row_items(row, entry)
-                    row_h = self._compute_row_height(entry.text, fm, base_h, cjk_w, text_col_w)
+                    row_h = self._compute_row_height(
+                        entry.text, fm, base_h, two_line_h, cjk_w, text_col_w
+                    )
                     if row_h != base_h:
                         self.table.setRowHeight(row, row_h)
         finally:
@@ -250,7 +610,8 @@ class SubtitleTableWidget(QtWidgets.QWidget):
 
     def _update_summary(self) -> None:
         count = len(self._entries)
-        self.lbl_count.setText(f"共 {count} 条字幕（点击跳帧，双击字幕内容可改字）")
+        self.lbl_count.setText(f"共 {count} 条（点击跳帧，双击改字）")
+        self.lbl_count.setToolTip(f"共 {count} 条字幕（点击跳帧，双击字幕内容可改字）")
         self.btn_export.setEnabled(count > 0)
         self._on_selection_changed()
         self.entriesChanged.emit(count)
@@ -274,10 +635,14 @@ class SubtitleTableWidget(QtWidgets.QWidget):
         if 0 <= row < len(self._entries):
             text = item.text().strip()
             self._entries[row].text = text
+            item.setToolTip(text)
             fm = self.table.fontMetrics()
             base_h = self._base_row_height(fm)
+            two_line_h = self._two_line_row_height(fm)
             cjk_w = max(1, fm.horizontalAdvance("汉"))
-            row_h = self._compute_row_height(text, fm, base_h, cjk_w, self._text_col_width())
+            row_h = self._compute_row_height(
+                text, fm, base_h, two_line_h, cjk_w, self._text_col_width()
+            )
             self.table.setRowHeight(row, row_h)
             self.entryEdited.emit(row)
 
@@ -323,6 +688,7 @@ class SubtitleTableWidget(QtWidgets.QWidget):
                 if idx_item is not None:
                     idx_item.setText(str(r + 1))
             sel_model.clearSelection()
+            self._update_index_column_width()
         finally:
             sel_model.blockSignals(prev_sel_sig)
             self.table.blockSignals(prev_sig)

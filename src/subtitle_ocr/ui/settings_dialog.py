@@ -136,10 +136,10 @@ class SettingsDialog(QtWidgets.QDialog):
         )
         form.addRow(self.chk_filter_bg)
 
-        self.spin_conf = QtWidgets.QDoubleSpinBox()
-        self.spin_conf.setRange(0.00, 1.00)
-        self.spin_conf.setSingleStep(0.05)
-        self.spin_conf.setDecimals(2)
+        self.spin_conf = QtWidgets.QSpinBox()
+        self.spin_conf.setRange(0, 100)
+        self.spin_conf.setSingleStep(1)
+        self.spin_conf.setSuffix("%")
         self.spin_conf.setToolTip(
             "阶段3/3 多视图融合识别置信度低于该阈值的结果将被丢弃（启用背景过滤且匹配字幕带画像时，自动适度放宽短台词门槛）"
         )
@@ -214,7 +214,7 @@ class SettingsDialog(QtWidgets.QDialog):
         self.spin_fps.setValue(s.sample_fps)
         self.chk_refine.setChecked(s.enable_boundary_refine)
         self.chk_filter_bg.setChecked(s.filter_background_text)
-        self.spin_conf.setValue(s.min_confidence)
+        self.spin_conf.setValue(max(0, min(100, int(round(s.min_confidence * 100)))))
         self.spin_min_dur.setValue(s.min_duration_sec)
         idx = self.combo_theme.findData(self._config.theme_mode)
         if idx >= 0:
@@ -337,7 +337,7 @@ class SettingsDialog(QtWidgets.QDialog):
         cfg.ocr_settings.sample_fps = float(self.spin_fps.value())
         cfg.ocr_settings.enable_boundary_refine = self.chk_refine.isChecked()
         cfg.ocr_settings.filter_background_text = self.chk_filter_bg.isChecked()
-        cfg.ocr_settings.min_confidence = float(self.spin_conf.value())
+        cfg.ocr_settings.min_confidence = round(int(self.spin_conf.value()) / 100.0, 2)
         cfg.ocr_settings.min_duration_sec = float(self.spin_min_dur.value())
         return cfg
 
