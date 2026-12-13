@@ -9,7 +9,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from ..models import RoiRole
 
 SUBTITLE_OVERLAY_FONT_SIZES: tuple[int, ...] = (10, 11, 12, 14, 16, 18, 20, 24, 28)
-DEFAULT_SUBTITLE_OVERLAY_FONT_SIZE = 16
+DEFAULT_SUBTITLE_OVERLAY_FONT_SIZE = 20
 _SUBTITLE_FONT_FAMILIES: list[str] = [
     "PingFang SC",
     "Microsoft YaHei UI",

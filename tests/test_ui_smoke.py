@@ -545,6 +545,7 @@ def test_subtitle_overlay_positioning_and_passthrough(qapp: QtWidgets.QApplicati
     assert main_roi is not None and top_roi is not None
     assert main_ov.isVisible() is True
     assert top_ov.isVisible() is True
+    assert DEFAULT_SUBTITLE_OVERLAY_FONT_SIZE == 20
     assert main_ov.font_size() == DEFAULT_SUBTITLE_OVERLAY_FONT_SIZE
     assert main_ov.line_count() == 2
 
@@ -576,7 +577,7 @@ def test_subtitle_overlay_positioning_and_passthrough(qapp: QtWidgets.QApplicati
         }
     )
     base_rect = main_ov.overlay_scene_rect()
-    canvas.set_subtitle_font_size(20)
+    canvas.set_subtitle_font_size(24)
     larger_rect = main_ov.overlay_scene_rect()
     assert larger_rect.width() > base_rect.width()
     assert larger_rect.height() > base_rect.height()
@@ -701,10 +702,10 @@ def test_player_loads_completed_subtitles_on_play_and_syncs_edits(
     assert top_ov_rect.top() >= top_roi_rect.bottom()
 
     # Changing font-size dropdown immediately updates overlay size.
-    idx_18 = win.player_widget.combo_subtitle_font_size.findData(18)
-    assert idx_18 >= 0
-    win.player_widget.combo_subtitle_font_size.setCurrentIndex(idx_18)
-    assert win.player_widget.subtitle_font_size() == 18
+    idx_24 = win.player_widget.combo_subtitle_font_size.findData(24)
+    assert idx_24 >= 0
+    win.player_widget.combo_subtitle_font_size.setCurrentIndex(idx_24)
+    assert win.player_widget.subtitle_font_size() == 24
     resized_rect = win.player_widget.canvas.subtitle_overlay_item(RoiRole.MAIN).overlay_scene_rect()
     assert resized_rect.width() > main_ov_rect.width()
     assert resized_rect.height() > main_ov_rect.height()
@@ -746,7 +747,7 @@ def test_player_loads_completed_subtitles_on_play_and_syncs_edits(
     win.player_widget.btn_subtitle_overlay.click()
     assert win.player_widget.is_subtitle_overlay_enabled() is True
     assert win.player_widget.combo_subtitle_font_size.isHidden() is False
-    assert win.player_widget.subtitle_font_size() == 18
+    assert win.player_widget.subtitle_font_size() == 24
     assert win.player_widget.canvas.subtitle_texts() == {
         RoiRole.MAIN: "有些人天生就爱瞎操心\nSome people are just natural-born worriers.",
         RoiRole.TOP_NOTE: "顶部注释第一条",
@@ -765,7 +766,7 @@ def test_player_loads_completed_subtitles_on_play_and_syncs_edits(
     win.player_widget.btn_play.click()
     assert win.player_widget.is_subtitle_overlay_enabled() is True
     assert win.player_widget.combo_subtitle_font_size.isHidden() is False
-    assert win.player_widget.subtitle_font_size() == 18
+    assert win.player_widget.subtitle_font_size() == 24
     assert win.player_widget.canvas.subtitle_texts()[RoiRole.MAIN] == "批量完成条目"
 
     win.player_widget.player.stop()
