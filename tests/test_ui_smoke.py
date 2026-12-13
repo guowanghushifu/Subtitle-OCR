@@ -39,7 +39,11 @@ from subtitle_ocr.core.updater import (  # noqa: E402
     parse_semver,
 )
 from subtitle_ocr.ui.batch_panel import BatchQueuePanel  # noqa: E402
-from subtitle_ocr.ui.main_window import DurationTimeEdit, MainWindow  # noqa: E402
+from subtitle_ocr.ui.main_window import (  # noqa: E402
+    DurationTimeEdit,
+    MainWindow,
+    format_ocr_elapsed,
+)
 from subtitle_ocr.ui.roi_overlay import RoiOverlayItem  # noqa: E402
 from subtitle_ocr.ui.settings_dialog import SettingsDialog  # noqa: E402
 from subtitle_ocr.ui.subtitle_overlay import (  # noqa: E402
@@ -2428,4 +2432,57 @@ def test_auto_detect_main_roi_button_layout_lifecycle_and_flows(
     assert win.player_widget.btn_play.isEnabled() is True
     assert win.player_widget.canvas.isInteractive() is True
     del play_calls
+    win.close()
+
+
+def test_ocr_finished_status_bar_shows_elapsed_minutes_and_seconds(
+    qapp: QtWidgets.QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subtitle_ocr.ui.main_window as main_window_mod
+
+    del qapp
+    monkeypatch.setattr("subtitle_ocr.config.get_app_config_dir", lambda: tmp_path / "cfg")
+
+    assert format_ocr_elapsed(-1.0) == "0 分 0 秒"
+    assert format_ocr_elapsed(0.0) == "0 分 0 秒"
+    assert format_ocr_elapsed(45.97) == "0 分 46 秒"
+    assert format_ocr_elapsed(59.6) == "1 分 0 秒"
+    assert format_ocr_elapsed(65.2) == "1 分 5 秒"
+    assert format_ocr_elapsed(125.0) == "2 分 5 秒"
+
+    now = [100.0]
+    monkeypatch.setattr(main_window_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(QtWidgets.QMessageBox, "critical", lambda *args, **kwargs: None)
+
+    win = MainWindow(check_ffmpeg_on_start=False)
+    entries = [
+        SubtitleEntry(RoiRole.MAIN, 1.0, 2.0, "第一句", 0.98),
+        SubtitleEntry(RoiRole.MAIN, 3.0, 4.0, "第二句", 0.97),
+    ]
+
+    win._single_ocr_started_at = 100.0
+    now[0] = 165.2
+    win._on_single_finished(entries, "CPU")
+    assert win.statusBar().currentMessage() == "识别完成：共提取 2 条字幕，用时 1 分 5 秒"
+    assert win._single_ocr_started_at is None
+
+    win._on_single_finished(entries, "CPU")
+    assert win.statusBar().currentMessage() == "识别完成：共提取 2 条字幕"
+
+    win._single_ocr_started_at = 100.0
+    win._on_single_cancelled()
+    assert win._single_ocr_started_at is None
+
+    win._single_ocr_started_at = 100.0
+    win._on_single_failed("boom")
+    assert win._single_ocr_started_at is None
+
+    win._batch_ocr_started_at = 200.0
+    now[0] = 330.0
+    win._on_batch_finished("CPU")
+    assert win.statusBar().currentMessage() == "批量队列处理完成，用时 2 分 10 秒"
+    assert win._batch_ocr_started_at is None
+
     win.close()

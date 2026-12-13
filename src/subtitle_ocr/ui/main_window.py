@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import sys
 import threading
+import time
 from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -58,6 +59,21 @@ def get_default_downloads_dir() -> Path:
     if fallback.is_dir():
         return fallback
     return Path.home()
+
+
+def format_ocr_elapsed(seconds: float) -> str:
+    """Format elapsed OCR duration as 'M 分 S 秒' (clamped >= 0, rounded to nearest second)."""
+    total_sec = max(0, int(round(float(seconds))))
+    minutes, secs = divmod(total_sec, 60)
+    return f"{minutes} 分 {secs} 秒"
+
+
+def _append_elapsed_text(base_msg: str, started_at: float | None) -> str:
+    """Append '，用时 M 分 S 秒' when ``started_at`` holds a monotonic timestamp."""
+    if started_at is None:
+        return base_msg
+    elapsed_sec = time.monotonic() - started_at
+    return f"{base_msg}，用时 {format_ocr_elapsed(elapsed_sec)}"
 
 
 class DurationTimeEdit(QtWidgets.QTimeEdit):
@@ -208,6 +224,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._engine_lock = threading.Lock()
         self._single_worker: SingleOcrWorker | None = None
         self._batch_worker: BatchOcrWorker | None = None
+        self._single_ocr_started_at: float | None = None
+        self._batch_ocr_started_at: float | None = None
         self._test_worker: FrameTestWorker | None = None
         self._test_frame_active: bool = False
         self._detect_roi_worker: AutoDetectRoiWorker | None = None
@@ -1016,6 +1034,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._single_worker.finishedEntries.connect(self._on_single_finished)
         self._single_worker.failed.connect(self._on_single_failed)
         self._single_worker.cancelled.connect(self._on_single_cancelled)
+        self._single_ocr_started_at = time.monotonic()
         self._single_worker.start()
 
     def _on_single_progress(self, pct: float, msg: str) -> None:
@@ -1023,21 +1042,27 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lbl_stage.setText(msg)
 
     def _on_single_finished(self, entries: list[SubtitleEntry], active_backend: str) -> None:
+        started_at = self._single_ocr_started_at
+        self._single_ocr_started_at = None
         self._set_busy_ui(False)
         self.progress_bar.setValue(100)
         self.lbl_stage.setText(f"完成（共 {len(entries)} 条）")
         self._on_engine_ready(self._current_model_label(), active_backend)
         self.subtitle_table.set_entries(entries)
         self.player_widget.set_completed_subtitles(entries)
-        self.statusBar().showMessage(f"识别完成：共提取 {len(entries)} 条字幕")
+        self.statusBar().showMessage(
+            _append_elapsed_text(f"识别完成：共提取 {len(entries)} 条字幕", started_at)
+        )
 
     def _on_single_failed(self, err: str) -> None:
+        self._single_ocr_started_at = None
         self._set_busy_ui(False)
         self.lbl_stage.setText("识别出错")
         self._refresh_backend_badge()
         QtWidgets.QMessageBox.critical(self, "OCR 识别失败", err)
 
     def _on_single_cancelled(self) -> None:
+        self._single_ocr_started_at = None
         self._set_busy_ui(False)
         self.lbl_stage.setText("已取消")
         self._refresh_backend_badge()
@@ -1101,6 +1126,7 @@ class MainWindow(QtWidgets.QMainWindow):
             lambda idx: self.batch_panel.update_item_state(idx, BatchItemStatus.CANCELLED, 0.0)
         )
         self._batch_worker.batchFinished.connect(self._on_batch_finished)
+        self._batch_ocr_started_at = time.monotonic()
         self._batch_worker.start()
 
     def _on_batch_item_progress(self, idx: int, pct: float, msg: str) -> None:
@@ -1115,13 +1141,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.batch_panel.update_item_state(idx, BatchItemStatus.DONE, 1.0)
 
     def _on_batch_finished(self, active_backend: str) -> None:
+        started_at = self._batch_ocr_started_at
+        self._batch_ocr_started_at = None
         self._set_busy_ui(False)
         if active_backend:
             self._on_engine_ready(self._current_model_label(), active_backend)
         else:
             self._refresh_backend_badge()
         self.lbl_stage.setText("批量队列完成")
-        self.statusBar().showMessage("批量队列处理完成")
+        self.statusBar().showMessage(_append_elapsed_text("批量队列处理完成", started_at))
 
     def _on_open_batch_item(self, idx: int) -> None:
         if self._is_any_ocr_task_running():
