@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 import pytest
-from PySide6 import QtCore, QtGui, QtWidgets
+from PySide6 import QtCore, QtGui, QtMultimedia, QtWidgets
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -923,3 +923,82 @@ def test_ffmpeg_badge_only_visible_when_missing(
     assert win.lbl_ffmpeg_badge.isVisible() is False
     assert win.lbl_ffmpeg_badge.text() == ""
     win.close()
+
+
+def test_player_follows_default_audio_output_changes(
+    qapp: QtWidgets.QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeAudioDevice:
+        def __init__(self, device_id: str) -> None:
+            self._id = device_id
+
+        def isNull(self) -> bool:  # noqa: N802
+            return not self._id
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, _FakeAudioDevice) and self._id == other._id
+
+    speakers = _FakeAudioDevice("builtin-speakers")
+    bluetooth = _FakeAudioDevice("bluetooth-headphones")
+    null_dev = _FakeAudioDevice("")
+
+    active_device = speakers
+    default_device = speakers
+    switched_to: list[str] = []
+
+    player = VideoPlayerWidget()
+    assert isinstance(player._media_devices, QtMultimedia.QMediaDevices)
+
+    monkeypatch.setattr(
+        QtMultimedia.QMediaDevices,
+        "defaultAudioOutput",
+        staticmethod(lambda: default_device),
+    )
+    monkeypatch.setattr(player.audio_output, "device", lambda: active_device)
+
+    def _fake_set_device(dev: _FakeAudioDevice) -> None:
+        nonlocal active_device
+        active_device = dev
+        switched_to.append(dev._id)
+
+    monkeypatch.setattr(player.audio_output, "setDevice", _fake_set_device)
+
+    # 1) Unchanged default device does not rebind audio output
+    player._media_devices.audioOutputsChanged.emit()
+    qapp.processEvents()
+    assert switched_to == []
+
+    # 2) Connecting Bluetooth headphones hot-switches output and preserves volume
+    player.vol_slider.setValue(45)
+    default_device = bluetooth
+    player._media_devices.audioOutputsChanged.emit()
+    qapp.processEvents()
+    assert switched_to == ["bluetooth-headphones"]
+    assert player.audio_output.isMuted() is False
+    assert abs(player.audio_output.volume() - 0.45) < 1e-3
+
+    # 3) Switching back to speakers while muted preserves muted state
+    player.btn_mute.click()
+    assert player.audio_output.isMuted() is True
+    default_device = speakers
+    player._media_devices.audioOutputsChanged.emit()
+    qapp.processEvents()
+    assert switched_to == ["bluetooth-headphones", "builtin-speakers"]
+    assert player.audio_output.isMuted() is True
+
+    # 4) Null default device is safely ignored
+    default_device = null_dev
+    player._media_devices.audioOutputsChanged.emit()
+    qapp.processEvents()
+    assert switched_to == ["bluetooth-headphones", "builtin-speakers"]
+
+    # 5) Starting playback also syncs to latest default device as a fallback
+    demo_video = tmp_path / "demo.mp4"
+    demo_video.write_bytes(b"")
+    player.load_video(VideoMeta(path=demo_video, width=1280, height=720, fps=25.0, duration_sec=5.0))
+    default_device = bluetooth
+    player.toggle_play()
+    assert switched_to[-1] == "bluetooth-headphones"
+    player.player.stop()

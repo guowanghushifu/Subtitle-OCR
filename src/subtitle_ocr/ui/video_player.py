@@ -339,6 +339,7 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         self._subtitle_timer.timeout.connect(self._on_subtitle_poll_tick)
 
         self.player = QtMultimedia.QMediaPlayer(self)
+        self._media_devices = QtMultimedia.QMediaDevices(self)
         self.audio_output = QtMultimedia.QAudioOutput(self)
         self.audio_output.setVolume(0.8)
         self.player.setAudioOutput(self.audio_output)
@@ -504,6 +505,7 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         self.combo_subtitle_font_size.currentIndexChanged.connect(self._on_subtitle_font_size_changed)
         self.btn_mute.toggled.connect(self._on_mute_toggled)
         self.vol_slider.valueChanged.connect(self._on_volume_changed)
+        self._media_devices.audioOutputsChanged.connect(self._sync_default_audio_output)
 
         self.player.positionChanged.connect(self._on_position_changed)
         self.player.durationChanged.connect(self._on_duration_changed)
@@ -524,6 +526,7 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         self._subtitle_timer.stop()
         self._last_pos_ms = 0
         self.clear_subtitles()
+        self._sync_default_audio_output()
         self.player.setSource(QtCore.QUrl.fromLocalFile(str(meta.path)))
         self._duration_ms = int(round(meta.duration_sec * 1000))
         self.seek_slider.setRange(0, max(0, self._duration_ms))
@@ -596,6 +599,7 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         if self.player.playbackState() == QtMultimedia.QMediaPlayer.PlaybackState.PlayingState:
             self.player.pause()
         else:
+            self._sync_default_audio_output()
             self._activate_subtitles_for_playback()
             self.player.play()
 
@@ -874,6 +878,21 @@ class VideoPlayerWidget(QtWidgets.QWidget):
 
     def _update_time_label(self, pos_ms: int, dur_ms: int) -> None:
         self.lbl_time.setText(f"{_format_tc_dot(pos_ms / 1000.0)} / {_format_tc_dot(dur_ms / 1000.0)}")
+
+    def _sync_default_audio_output(self) -> bool:
+        """Route QAudioOutput to the current OS default audio output device."""
+        default_dev = QtMultimedia.QMediaDevices.defaultAudioOutput()
+        if default_dev.isNull():
+            return False
+        if self.audio_output.device() == default_dev:
+            return False
+        self.audio_output.setDevice(default_dev)
+        if self.btn_mute.isChecked() or self.vol_slider.value() <= 0:
+            self.audio_output.setMuted(True)
+        else:
+            self.audio_output.setVolume(self.vol_slider.value() / 100.0)
+            self.audio_output.setMuted(False)
+        return True
 
     def _on_mute_toggled(self, muted: bool) -> None:
         if self._syncing_volume:
