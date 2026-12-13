@@ -815,7 +815,7 @@ class SubtitleProfile:
             and box_fg_chroma <= 24.0
             and med_fg_chroma <= 75.0
             and v.p95 >= 145.0
-            and v.contrast >= max(130.0, 0.72 * med_con)
+            and v.contrast >= max(130.0, 0.58 * med_con)
             and v.grad95 >= 0.50 * med_grad95
         )
 
@@ -1278,7 +1278,7 @@ def _greedily_append_bands(
         cy_bins.setdefault(int(round(b.cy * 100.0)), []).append(b)  # type: ignore[attr-defined]
 
     # Score candidate cy bins once, then pop highest non-overlapping bins greedily
-    scored_bins: list[tuple[float, float]] = []
+    scored_bins: list[tuple[float, int, float]] = []
     for c_bin in sorted(cy_bins):
         cand = c_bin / 100.0
         cand_cluster: list[_T] = []
@@ -1293,25 +1293,40 @@ def _greedily_append_bands(
         if weight_by_height and deduped:
             cand_bh = max(0.02, float(np.median([b.bh for b in deduped])))  # type: ignore[attr-defined]
             score *= math.sqrt(max(0.05, cand_bh))
-        scored_bins.append((score, cand))
+        med_cy = float(np.median([b.cy for b in deduped])) if deduped else cand  # type: ignore[attr-defined]
+        center_factor = max(0.25, 1.0 - 0.75 * min(1.0, abs(med_cy - cand) / 0.08))
+        score *= center_factor
+        scored_bins.append((score, len(cand_cluster), cand))
 
-    scored_bins.sort(key=lambda item: item[0], reverse=True)
+    scored_bins.sort(key=lambda item: (item[0], item[1]), reverse=True)
     remaining = list(candidates)
-    for _, best_cy in scored_bins:
+    for _, _, best_cy in scored_bins:
         if len(bands) >= _MAX_TOTAL_BANDS or not remaining:
             break
         if any(abs(best_cy - existing.cy) <= 0.08 for existing in bands):
             continue
-        cluster = [b for b in remaining if abs(b.cy - best_cy) <= 0.08]  # type: ignore[attr-defined]
+        init_cluster = [b for b in remaining if abs(b.cy - best_cy) <= 0.08]  # type: ignore[attr-defined]
+        if len(init_cluster) < min_cluster_count:
+            continue
+        center_cy = float(np.median([b.cy for b in init_cluster]))  # type: ignore[attr-defined]
+        cluster = [b for b in remaining if abs(b.cy - center_cy) <= 0.08]  # type: ignore[attr-defined]
         if len(cluster) < min_cluster_count or distinct_count_fn(cluster, 2) < 2:
             continue
-        remaining = [b for b in remaining if abs(b.cy - best_cy) > 0.08]  # type: ignore[attr-defined]
         cand_band = build_band_fn(cluster)
+        if any(
+            abs(cand_band.cy - existing.cy)
+            <= max(0.08, 0.45 * min(cand_band.bh, existing.bh))
+            for existing in bands
+        ):
+            continue
         if min_tallest_ratio is not None:
             tallest_bh = max(band.bh for band in bands)
             if cand_band.bh < min_tallest_ratio * tallest_bh:
+                remaining = [b for b in remaining if abs(b.cy - cand_band.cy) > 0.08]  # type: ignore[attr-defined]
                 continue
         bands.append(cand_band)
+        prune_rad = max(0.08, 0.45 * cand_band.bh)
+        remaining = [b for b in remaining if abs(b.cy - cand_band.cy) > prune_rad]  # type: ignore[attr-defined]
 
 
 def _fit_profile_core(
@@ -1385,11 +1400,14 @@ def _fit_profile_core(
             )
         else:
             eff_count = float(len(cboxes_dedup))
+        med_cy_cand = float(np.median([b.cy for b in cboxes_dedup]))  # type: ignore[attr-defined]
+        center_factor = max(0.25, 1.0 - 0.75 * min(1.0, abs(med_cy_cand - cand) / 0.06))
         score = (
             eff_count
             * (1.0 + 0.4 * min(distinct_cnt, 16))
             * coh_bonus
             * vis_score
+            * center_factor
         )
         if score > best_score:
             best_score = score
@@ -1745,14 +1763,26 @@ def filter_moving_scene_boxes(
             if end_k - k >= 2:
                 b_start = nodes[k][2]
                 b_end = nodes[end_k][2]
-                disp = math.hypot(b_end.cx - b_start.cx, b_end.cy - b_start.cy)
+                dx_c = abs(b_end.cx - b_start.cx)
+                dy_c = abs(b_end.cy - b_start.cy)
+                disp = math.hypot(dx_c, dy_c)
                 dx1 = abs(b_end.x1 - b_start.x1)
                 dx2 = abs(b_end.x2 - b_start.x2)
-                dy_c = abs(b_end.cy - b_start.cy)
+                avg_bh = 0.5 * (b_start.bh + b_end.bh)
                 is_pinned_expansion = (
                     dy_c < 0.005 and (dx1 < 0.004 or dx2 < 0.004) and max(dx1, dx2) > 0.02
                 )
-                if disp >= 0.025 - 1e-6 and not is_pinned_expansion:
+                # Subtitle ROIs are wide strips (~10:1 aspect), so normalized vertical
+                # displacement of 0.025 on a tall subtitle box (bh ~ 0.42) is only ~6%
+                # of box height (a few pixels of DBNet edge jitter). Scale strictly with
+                # box height (no fixed floor) so smaller vertically scrolling credits
+                # (bh ~ 0.24, dy_c ~ 0.03-0.06) are still rejected.
+                is_vertical_box_jitter = dx_c < 0.015 and dy_c < 0.10 * avg_bh
+                if (
+                    disp >= 0.025 - 1e-6
+                    and not is_pinned_expansion
+                    and not is_vertical_box_jitter
+                ):
                     # Preserve preceding stationary subtitle frames if a moving sign crossed over
                     drop_start = (
                         k + 1

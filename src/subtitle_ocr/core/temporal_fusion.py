@@ -318,6 +318,60 @@ def _pad_and_clamp_box(
     return x1, y1, x2, y2
 
 
+@dataclass(slots=True)
+class _ConsensusTrackCandidate:
+    band_idx: int
+    polarity: str
+    members: list[_FrameCluster]
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+
+
+def _merge_and_dedup_consensus_tracks(
+    candidates: list[_ConsensusTrackCandidate],
+) -> list[_ConsensusTrackCandidate]:
+    """Deduplicate overlapping same-row tracks across/within bands, merging disjoint cross-band splits."""
+    if len(candidates) <= 1:
+        return list(candidates)
+
+    ordered = sorted(
+        candidates,
+        key=lambda c: (-len(c.members), -(c.x2 - c.x1), c.band_idx),
+    )
+    kept: list[_ConsensusTrackCandidate] = []
+    for cand in ordered:
+        cw = max(1e-4, cand.x2 - cand.x1)
+        ch = max(1e-4, cand.y2 - cand.y1)
+        matched = False
+        for k in kept:
+            kw = max(1e-4, k.x2 - k.x1)
+            kh = max(1e-4, k.y2 - k.y1)
+            v_ov = min(cand.y2, k.y2) - max(cand.y1, k.y1)
+            if v_ov < 0.5 * min(ch, kh):
+                continue
+
+            h_ov = max(0.0, min(cand.x2, k.x2) - max(cand.x1, k.x1))
+            inter = h_ov * max(0.0, v_ov)
+            iou = inter / max(1e-4, cw * ch + kw * kh - inter)
+            if iou >= 0.45 or (h_ov / min(cw, kw)) >= 0.50:
+                if cand.band_idx != k.band_idx and (h_ov / max(cw, kw)) >= 0.70:
+                    cand_fids = {m.frame_idx for m in cand.members}
+                    kept_fids = {m.frame_idx for m in k.members}
+                    if len(cand_fids & kept_fids) * 2 < len(cand_fids):
+                        k.members.extend(cand.members)
+                        k.x1 = float(np.median([m.px1 for m in k.members]))
+                        k.y1 = float(np.median([m.py1 for m in k.members]))
+                        k.x2 = float(np.median([m.px2 for m in k.members]))
+                        k.y2 = float(np.median([m.py2 for m in k.members]))
+                matched = True
+                break
+        if not matched:
+            kept.append(cand)
+    return kept
+
+
 def compute_consensus_line_boxes(
     band_boxes_per_frame: list[dict[int, list[Any]]],
     roi_width: int,
@@ -339,7 +393,7 @@ def compute_consensus_line_boxes(
     if not band_indices:
         return []
 
-    raw_boxes: list[ConsensusLineBox] = []
+    candidates: list[_ConsensusTrackCandidate] = []
     for band_idx in band_indices:
         frame_clusters_list: list[list[_FrameCluster]] = []
         for frame_idx, frame_map in enumerate(band_boxes_per_frame):
@@ -359,24 +413,38 @@ def compute_consensus_line_boxes(
             else "light"
         )
         for track in tracks:
-            med_x1 = float(np.median([m.px1 for m in track.members]))
-            med_y1 = float(np.median([m.py1 for m in track.members]))
-            med_x2 = float(np.median([m.px2 for m in track.members]))
-            med_y2 = float(np.median([m.py2 for m in track.members]))
-            x1, y1, x2, y2 = _pad_and_clamp_box(
-                med_x1, med_y1, med_x2, med_y2, roi_width, roi_height
-            )
-            raw_boxes.append(
-                ConsensusLineBox(
+            candidates.append(
+                _ConsensusTrackCandidate(
                     band_idx=band_idx,
-                    line_order=0,
-                    x1=x1,
-                    y1=y1,
-                    x2=x2,
-                    y2=y2,
                     polarity=polarity,
+                    members=list(track.members),
+                    x1=float(np.median([m.px1 for m in track.members])),
+                    y1=float(np.median([m.py1 for m in track.members])),
+                    x2=float(np.median([m.px2 for m in track.members])),
+                    y2=float(np.median([m.py2 for m in track.members])),
                 )
             )
+
+    if not candidates:
+        return []
+
+    deduped_tracks = _merge_and_dedup_consensus_tracks(candidates)
+    raw_boxes: list[ConsensusLineBox] = []
+    for cand in deduped_tracks:
+        x1, y1, x2, y2 = _pad_and_clamp_box(
+            cand.x1, cand.y1, cand.x2, cand.y2, roi_width, roi_height
+        )
+        raw_boxes.append(
+            ConsensusLineBox(
+                band_idx=cand.band_idx,
+                line_order=0,
+                x1=x1,
+                y1=y1,
+                x2=x2,
+                y2=y2,
+                polarity=cand.polarity,
+            )
+        )
 
     if not raw_boxes:
         return []

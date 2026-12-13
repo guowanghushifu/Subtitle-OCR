@@ -1210,5 +1210,59 @@ def test_v2_stage1_progress_monotonic_under_out_of_order_shards(monkeypatch) -> 
     assert scanned_secs == sorted(scanned_secs)
 
 
+def test_build_probe_boxes_for_event_merges_cross_band_overlapping_rows() -> None:
+    from subtitle_ocr.core.box_filter import BoxVisualStats, build_det_box
+    from subtitle_ocr.core.visual_tracker import VisualSubtitleEvent
+
+    rw, rh = 1705, 120
+    vis = BoxVisualStats(
+        p95=250.0,
+        p05=10.0,
+        p50=30.0,
+        contrast=240.0,
+        grad95=800.0,
+        light_fg_bgr=np.array([240.0, 240.0, 240.0], dtype=np.float32),
+        dark_fg_bgr=np.array([15.0, 15.0, 15.0], dtype=np.float32),
+        pixel_samples=np.zeros((4, 3), dtype=np.uint8),
+        v_p95=250.0,
+        outline_score=0.8,
+        edge_hash=123,
+    )
+
+    def _det(px1: float, py1: float, px2: float, py2: float):
+        quad = np.array([[px1, py1], [px2, py1], [px2, py2], [px1, py2]], dtype=np.float32)
+        db = build_det_box(quad, rw, rh, vis)
+        assert db is not None
+        return db
+
+    ev = VisualSubtitleEvent(
+        role=RoiRole.MAIN,
+        event_idx=0,
+        start_sec=0.0,
+        end_sec=0.8,
+        first_seen_t=0.1,
+        last_seen_t=0.7,
+        prev_diff_t=None,
+        next_diff_t=None,
+        abut_prev=False,
+        abut_next=False,
+        frame_indices=[0, 1, 2, 3],
+        timestamps=[0.1, 0.3, 0.5, 0.7],
+        band_boxes_per_frame=[
+            {0: [_det(686, 0, 1038, 72)], 1: [_det(550, 65, 1167, 120)]},
+            {0: [_det(686, 0, 1038, 72)], 1: [_det(550, 65, 1167, 120)]},
+            {0: [_det(686, 0, 1038, 72)], 1: [_det(550, 65, 1167, 120)]},
+            {0: [_det(686, 0, 1038, 72)], 2: [_det(554, 69, 1169, 120)]},
+        ],
+        band_polarities={0: "light", 1: "light", 2: "light"},
+        interior_timestamps=[0.3, 0.5],
+    )
+
+    probe_boxes = SubtitleOcrPipeline._build_probe_boxes_for_event(ev, rw, rh, [])
+    assert len(probe_boxes) == 2
+    assert probe_boxes[0].band_idx == 0 and probe_boxes[0].y2 <= 74
+    assert probe_boxes[1].band_idx == 1 and probe_boxes[1].y1 >= 63
+
+
 
 

@@ -546,3 +546,65 @@ def test_stratified_raw_view_selection_and_conflict_detection() -> None:
     assert detect_raw_view_text_conflict([p_71, p_71, p_71, p_low, p_71], 2, (0, 10, 5), chars) is False
     # 5) CJK variant difference (减 vs 減) folds equal -> False
     assert detect_raw_view_text_conflict([p_var, p_var, p_var, p_var_trad], 2, (0, 10), chars) is False
+
+
+def test_compute_consensus_line_boxes_dedups_cross_band_and_same_band_overlaps() -> None:
+    rw, rh = 1705, 120
+
+    # 1) Cross-band asymmetric 5:3 split on the English row + top Chinese line -> 2 boxes total
+    asym_frames: list[dict[int, list[_FakeDetBox]]] = []
+    for fi in range(8):
+        en_box = (
+            _make_det_box(550, 65, 1167, 120, rw, rh)
+            if fi < 5
+            else _make_det_box(554, 69, 1169, 120, rw, rh)
+        )
+        en_band = 1 if fi < 5 else 2
+        asym_frames.append(
+            {
+                0: [_make_det_box(686, 0, 1038, 72, rw, rh)],
+                en_band: [en_box],
+            }
+        )
+    asym_boxes = compute_consensus_line_boxes(
+        asym_frames, roi_width=rw, roi_height=rh, band_polarities={0: "light", 1: "light", 2: "light"}
+    )
+    assert len(asym_boxes) == 2
+    assert asym_boxes[0].band_idx == 0 and asym_boxes[0].y2 <= 74
+    assert asym_boxes[1].band_idx == 1 and asym_boxes[1].y1 >= 63
+
+    # 2) Tied 1:1 cross-band split -> still merged to 1 bottom box
+    tied_frames = [
+        {0: [_make_det_box(700, 0, 983, 73, rw, rh)], 1: [_make_det_box(722, 66, 992, 120, rw, rh)]},
+        {0: [_make_det_box(700, 0, 983, 73, rw, rh)], 2: [_make_det_box(727, 68, 992, 120, rw, rh)]},
+    ]
+    tied_boxes = compute_consensus_line_boxes(tied_frames, roi_width=rw, roi_height=rh)
+    assert len(tied_boxes) == 2
+    assert tied_boxes[1].y1 >= 64
+
+    # 3) Same-band overlapping fragment when len(big) < 2 * len(small) (3 full vs 2 half) -> 1 full box
+    same_band_frames = [
+        {0: [_make_det_box(200, 20, 800, 70, rw, rh)]},
+        {0: [_make_det_box(200, 20, 800, 70, rw, rh)]},
+        {0: [_make_det_box(200, 20, 800, 70, rw, rh)]},
+        {0: [_make_det_box(200, 20, 450, 70, rw, rh)]},
+        {0: [_make_det_box(200, 20, 450, 70, rw, rh)]},
+    ]
+    same_band_res = compute_consensus_line_boxes(same_band_frames, roi_width=rw, roi_height=rh)
+    assert len(same_band_res) == 1
+    assert same_band_res[0].x1 == 196 and same_band_res[0].x2 == 804
+
+    # 4) Tightly stacked bilingual lines (v_ov < 0.5 * min_h) and disjoint same-row dual-speaker stay separate
+    stacked_dual = [
+        {
+            0: [_make_det_box(686, 0, 1038, 76, rw, rh)],
+            1: [
+                _make_det_box(50, 65, 250, 115, rw, rh),
+                _make_det_box(600, 65, 900, 115, rw, rh),
+            ],
+        }
+    ]
+    stacked_res = compute_consensus_line_boxes(stacked_dual, roi_width=rw, roi_height=rh)
+    assert len(stacked_res) == 3
+    assert stacked_res[0].band_idx == 0
+    assert stacked_res[1].x2 < 300 and stacked_res[2].x1 > 550

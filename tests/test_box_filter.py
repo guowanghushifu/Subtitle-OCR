@@ -1643,3 +1643,232 @@ def test_greedily_append_bands_filters_tiny_credit_cluster_when_primary_dense() 
     assert prof is not None
     assert len(prof.bands) == 2
     assert all(b.cy >= 0.35 for b in prof.bands)
+
+
+def test_dense_bilingual_tight_roi_avoids_phantom_duplicate_band() -> None:
+    # Simulate long-video dense tight-ROI bilingual distribution (>256 unique hashes saturating
+    # _cluster_by_edge_hash), where a fringe bin near 0.71 or 0.87 previously split English into
+    # two ~2px-apart bands.
+    white_bgr = (240.0, 240.0, 240.0)
+    frames: list[list[DetBox]] = []
+    for i in range(1600):
+        h_cn = _distinct_edge_hash(100 + (i // 2))
+        h_en = _distinct_edge_hash(5000 + (i // 2))
+        cn_w = 0.24 + 0.03 * (i % 4)
+        en_w = 0.30 + 0.04 * (i % 5)
+        cn_box = _make_det(
+            0.50 - 0.5 * cn_w,
+            0.50 + 0.5 * cn_w,
+            0.00,
+            0.575,
+            edge_hash=h_cn,
+            p95=255.0,
+            p05=2.0,
+            grad95=896.0,
+            fg_bgr=white_bgr,
+        )
+        if i % 40 == 0:
+            # Sparse upper fringe outliers around cy=0.71, bh=0.48
+            en_box = _make_det(
+                0.50 - 0.5 * en_w,
+                0.50 + 0.5 * en_w,
+                0.470,
+                0.950,
+                edge_hash=h_en,
+                p95=255.0,
+                p05=9.0,
+                grad95=874.0,
+                fg_bgr=white_bgr,
+            )
+        elif i % 40 == 20:
+            # Sparse lower fringe outliers around cy=0.87, bh=0.26
+            en_box = _make_det(
+                0.50 - 0.5 * en_w,
+                0.50 + 0.5 * en_w,
+                0.740,
+                1.000,
+                edge_hash=h_en,
+                p95=255.0,
+                p05=9.0,
+                grad95=886.0,
+                fg_bgr=white_bgr,
+            )
+        elif i % 3 == 0:
+            # Secondary jitter mode around cy=0.800, bh=0.400
+            en_box = _make_det(
+                0.50 - 0.5 * en_w,
+                0.50 + 0.5 * en_w,
+                0.600,
+                1.000,
+                edge_hash=h_en,
+                p95=255.0,
+                p05=9.0,
+                grad95=886.0,
+                fg_bgr=white_bgr,
+            )
+        else:
+            # Dominant English mode around cy=0.779, bh=0.442
+            en_box = _make_det(
+                0.50 - 0.5 * en_w,
+                0.50 + 0.5 * en_w,
+                0.558,
+                1.000,
+                edge_hash=h_en,
+                p95=255.0,
+                p05=9.0,
+                grad95=874.0,
+                fg_bgr=white_bgr,
+            )
+        frames.append([cn_box, en_box])
+
+    prof = fit_visual_subtitle_profile(RoiRole.MAIN, frames)
+    assert prof is not None
+    assert len(prof.bands) == 2
+    assert abs(prof.bands[0].cy - 0.2875) <= 0.02
+    assert abs(prof.bands[1].cy - 0.785) <= 0.03
+
+
+def test_hdr_full_episode_saturated_profile_keeps_dark_scene_subtitles() -> None:
+    prof = SubtitleProfile(
+        role=RoiRole.MAIN,
+        bands=[VerticalBand(cy=0.56, bh=0.38, count=6000)],
+        align_mode="center",
+        align_anchor=0.50,
+        align_tol=0.09,
+        polarity="light",
+        med_p95=255.0,
+        med_p05=0.0,
+        med_con=255.0,
+        med_grad95=855.0,
+        med_fg_bgr=np.array([255.0, 255.0, 255.0], dtype=np.float32),
+    )
+
+    dark_cues = [
+        _make_feat(
+            "暗场台词一",
+            0.36,
+            0.64,
+            0.37,
+            0.75,
+            p95=167.0,
+            p05=0.0,
+            grad95=625.0,
+            fg_bgr=(166.5, 166.5, 166.5),
+            match_ratio=0.0,
+        ),
+        _make_feat(
+            "暗场台词二",
+            0.36,
+            0.64,
+            0.37,
+            0.75,
+            p95=179.0,
+            p05=0.0,
+            grad95=704.0,
+            fg_bgr=(178.0, 177.5, 177.0),
+            match_ratio=0.0,
+        ),
+        _make_feat(
+            "暗场台词三",
+            0.36,
+            0.64,
+            0.37,
+            0.75,
+            p95=182.0,
+            p05=0.0,
+            grad95=646.5,
+            fg_bgr=(174.0, 175.0, 175.0),
+            match_ratio=0.0,
+        ),
+    ]
+    for cue in dark_cues:
+        assert prof.matches_box(cue) is True
+
+    hazy_bg = _make_feat(
+        "HAZY",
+        0.36,
+        0.64,
+        0.37,
+        0.75,
+        p95=170.0,
+        p05=40.0,
+        grad95=500.0,
+        fg_bgr=(170.0, 170.0, 170.0),
+        sample_bgr=(40.0, 40.0, 40.0),
+        match_ratio=0.0,
+    )
+    colored_sign = _make_feat(
+        "EXIT",
+        0.36,
+        0.64,
+        0.37,
+        0.75,
+        p95=167.0,
+        p05=0.0,
+        grad95=625.0,
+        fg_bgr=(90.0, 140.0, 210.0),
+        sample_bgr=(90.0, 140.0, 210.0),
+        match_ratio=0.0,
+    )
+    flame_glare = _make_feat(
+        "GLARE",
+        0.36,
+        0.64,
+        0.37,
+        0.75,
+        p95=232.0,
+        p05=153.0,
+        grad95=206.0,
+        fg_bgr=(255.0, 253.5, 177.2),
+        sample_bgr=(255.0, 253.5, 177.2),
+        match_ratio=0.0,
+    )
+    assert prof.matches_box(hazy_bg) is False
+    assert prof.matches_box(colored_sign) is False
+    assert prof.matches_box(flame_glare) is False
+
+
+def test_dim1_filter_moving_scene_boxes_preserves_vertical_dbnet_jitter() -> None:
+    # Case A (3-frame vertical DBNet jitter matching stationary dark-scene cue):
+    # cy drifts slightly (-0.013, -0.012 => dy_c = 0.025) over a tall subtitle box (bh = 0.45)
+    case_a = [
+        [_make_det(0.359, 0.639, 0.351, 0.801, edge_hash=_distinct_edge_hash(0))],
+        [_make_det(0.360, 0.640, 0.338, 0.788, edge_hash=_distinct_edge_hash(1))],
+        [_make_det(0.358, 0.638, 0.326, 0.776, edge_hash=_distinct_edge_hash(2))],
+    ]
+    out_a = filter_moving_scene_boxes(case_a, [0.0, 0.2, 0.4])
+    assert [len(fb) for fb in out_a] == [1, 1, 1]
+
+    # Case B (4-frame vertical DBNet jitter): cy 0.545 -> 0.556 -> 0.563 -> 0.570, bh = 0.41
+    case_b = [
+        [_make_det(0.360, 0.640, 0.340, 0.750, edge_hash=_distinct_edge_hash(3))],
+        [_make_det(0.361, 0.641, 0.351, 0.761, edge_hash=_distinct_edge_hash(4))],
+        [_make_det(0.360, 0.640, 0.358, 0.768, edge_hash=_distinct_edge_hash(5))],
+        [_make_det(0.359, 0.639, 0.365, 0.775, edge_hash=_distinct_edge_hash(6))],
+    ]
+    out_b = filter_moving_scene_boxes(case_b, [0.0, 0.2, 0.4, 0.6])
+    assert [len(fb) for fb in out_b] == [1, 1, 1, 1]
+
+    # Case C (real vertical scroll): bh = 0.12, cy 0.16 -> 0.20 -> 0.24 -> 0.28 (dy_c = 0.12 >= 0.06)
+    case_c = [
+        [_make_det(0.69, 0.81, 0.10 + 0.04 * i, 0.22 + 0.04 * i, edge_hash=_distinct_edge_hash(7 + i))]
+        for i in range(4)
+    ]
+    out_c = filter_moving_scene_boxes(case_c, [0.0, 0.2, 0.4, 0.6])
+    assert [len(fb) for fb in out_c] == [0, 0, 0, 0]
+
+    # Case D (real diagonal drift): bh = 0.35, dx_c = 0.02 >= 0.015, disp = 0.0283 >= 0.025
+    case_d = [
+        [_make_det(0.12 + 0.01 * i, 0.28 + 0.01 * i, 0.325 + 0.01 * i, 0.675 + 0.01 * i, edge_hash=_distinct_edge_hash(11 + i))]
+        for i in range(3)
+    ]
+    out_d = filter_moving_scene_boxes(case_d, [0.0, 0.2, 0.4])
+    assert [len(fb) for fb in out_d] == [0, 0, 0]
+
+    # Case E (moderate vertically scrolling credit line): bh = 0.24, dy_c = 0.036 (0.15 * bh >= 0.10 * bh)
+    case_e = [
+        [_make_det(0.47, 0.53, 0.60 + 0.018 * i, 0.84 + 0.018 * i, edge_hash=_distinct_edge_hash(14 + i))]
+        for i in range(3)
+    ]
+    out_e = filter_moving_scene_boxes(case_e, [0.0, 0.2, 0.4])
+    assert [len(fb) for fb in out_e] == [0, 0, 0]

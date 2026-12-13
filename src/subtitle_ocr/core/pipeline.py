@@ -1608,7 +1608,7 @@ class SubtitleOcrPipeline:
         base_lboxes: list[ConsensusLineBox],
     ) -> list[ConsensusLineBox]:
         """Build padded per-row union crop boxes covering all text shifts inside ``ev``."""
-        band_items: dict[int, list[tuple[float, float, float, float, int]]] = {}
+        all_items: list[tuple[float, float, float, float, int]] = []
         for frame_map in ev.band_boxes_per_frame:
             for band_idx, boxes in frame_map.items():
                 for box in boxes:
@@ -1634,36 +1634,38 @@ class SubtitleOcrPipeline:
                             float(box.x2) * roi_w,
                             float(box.y2) * roi_h,
                         )
-                    band_items.setdefault(band_idx, []).append(
-                        (px1, py1, px2, py2, band_idx)
-                    )
+                    all_items.append((px1, py1, px2, py2, band_idx))
 
-        if not band_items:
+        if not all_items:
             return list(base_lboxes)
 
         probe_boxes: list[ConsensusLineBox] = []
-        for band_idx, items in band_items.items():
-            for row_items in group_items_into_lines(items):
-                bx1 = min(it[0] for it in row_items)
-                by1 = min(it[1] for it in row_items)
-                bx2 = max(it[2] for it in row_items)
-                by2 = max(it[3] for it in row_items)
-                x1 = max(0, min(roi_w - 1, int(np.floor(bx1)) - 4))
-                y1 = max(0, min(roi_h - 1, int(np.floor(by1)) - 2))
-                x2 = max(min(roi_w, x1 + 4), min(roi_w, int(np.ceil(bx2)) + 4))
-                y2 = max(min(roi_h, y1 + 4), min(roi_h, int(np.ceil(by2)) + 2))
-                if x2 > x1 and y2 > y1:
-                    probe_boxes.append(
-                        ConsensusLineBox(
-                            band_idx=band_idx,
-                            line_order=0,
-                            x1=x1,
-                            y1=y1,
-                            x2=x2,
-                            y2=y2,
-                            polarity=ev.band_polarities.get(band_idx, "light"),
-                        )
+        for row_items in group_items_into_lines(all_items):
+            bx1 = min(it[0] for it in row_items)
+            by1 = min(it[1] for it in row_items)
+            bx2 = max(it[2] for it in row_items)
+            by2 = max(it[3] for it in row_items)
+            x1 = max(0, min(roi_w - 1, int(np.floor(bx1)) - 4))
+            y1 = max(0, min(roi_h - 1, int(np.floor(by1)) - 2))
+            x2 = max(min(roi_w, x1 + 4), min(roi_w, int(np.ceil(bx2)) + 4))
+            y2 = max(min(roi_h, y1 + 4), min(roi_h, int(np.ceil(by2)) + 2))
+            if x2 > x1 and y2 > y1:
+                band_counts: dict[int, int] = {}
+                for it in row_items:
+                    b_idx = it[4]
+                    band_counts[b_idx] = band_counts.get(b_idx, 0) + 1
+                dom_band = min(band_counts.keys(), key=lambda b: (-band_counts[b], b))
+                probe_boxes.append(
+                    ConsensusLineBox(
+                        band_idx=dom_band,
+                        line_order=0,
+                        x1=x1,
+                        y1=y1,
+                        x2=x2,
+                        y2=y2,
+                        polarity=ev.band_polarities.get(dom_band, "light"),
                     )
+                )
 
         if not probe_boxes:
             return list(base_lboxes)
