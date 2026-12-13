@@ -103,6 +103,9 @@ QPushButton#dangerBtn {
 QPushButton#dangerBtn:hover {
     background-color: #B91C1C;
 }
+QWidget#roiToolbar QPushButton {
+    padding: 5px 9px;
+}
 QPushButton#mainRoiBtn:checked {
     background-color: rgba(59, 130, 246, 0.25);
     border-color: #3B82F6;
@@ -229,6 +232,31 @@ QGraphicsView {
     border: 1px solid #2A2E39;
     border-radius: 6px;
 }
+QPushButton#updateBadgeBtn {
+    background-color: rgba(16, 185, 129, 0.20);
+    border: 1px solid #10B981;
+    border-radius: 12px;
+    padding: 3px 10px;
+    color: #6EE7B7;
+    font-size: 12px;
+    font-weight: 600;
+}
+QPushButton#updateBadgeBtn:hover {
+    background-color: rgba(16, 185, 129, 0.32);
+    border-color: #34D399;
+    color: #A7F3D0;
+}
+QPushButton#updateBadgeBtn:pressed {
+    background-color: rgba(16, 185, 129, 0.40);
+}
+QTextBrowser#updateNotesBrowser {
+    background-color: #14161B;
+    border: 1px solid #323744;
+    border-radius: 6px;
+    padding: 8px;
+    color: #E5E7EB;
+    selection-background-color: #2563EB;
+}
 """
 
 LIGHT_QSS = """
@@ -310,6 +338,9 @@ QPushButton#dangerBtn {
     background-color: #DC2626;
     border-color: #B91C1C;
     color: #FFFFFF;
+}
+QWidget#roiToolbar QPushButton {
+    padding: 5px 9px;
 }
 QPushButton#mainRoiBtn:checked {
     background-color: #DBEAFE;
@@ -412,6 +443,30 @@ QGraphicsView {
     background-color: #111827;
     border: 1px solid #D1D5DB;
     border-radius: 6px;
+}
+QPushButton#updateBadgeBtn {
+    background-color: #D1FAE5;
+    border: 1px solid #059669;
+    border-radius: 12px;
+    padding: 3px 10px;
+    color: #047857;
+    font-size: 12px;
+    font-weight: 600;
+}
+QPushButton#updateBadgeBtn:hover {
+    background-color: #A7F3D0;
+    border-color: #047857;
+    color: #065F46;
+}
+QPushButton#updateBadgeBtn:pressed {
+    background-color: #6EE7B7;
+}
+QTextBrowser#updateNotesBrowser {
+    background-color: #FFFFFF;
+    border: 1px solid #D1D5DB;
+    border-radius: 6px;
+    padding: 8px;
+    color: #111827;
 }
 """
 

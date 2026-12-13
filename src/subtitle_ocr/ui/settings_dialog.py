@@ -2,33 +2,52 @@
 
 from __future__ import annotations
 
+import html
 import sys
+from collections.abc import Callable
 from copy import deepcopy
+from datetime import datetime
 
-from PySide6 import QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..config import AppConfig
 from ..constants import (
+    APP_VERSION,
     DEFAULT_OCR_MODEL_VARIANT,
+    GITHUB_RELEASES_URL,
     MODEL_VARIANT_LABELS,
 )
 from ..core.ffmpeg import find_ffmpeg
+from ..core.updater import (
+    ReleaseInfo,
+    UpdateCheckResult,
+    UpdateStatus,
+    is_newer_version,
+    normalize_version,
+)
+from .update_dialog import UpdateCheckController, UpdateDialog
 
 
 class SettingsDialog(QtWidgets.QDialog):
-    """Configures FFmpeg path, GPU acceleration, OCR parameters, and UI theme."""
+    """Configures FFmpeg path, GPU acceleration, OCR parameters, UI theme, and updates."""
+
+    updateCheckFinished = QtCore.Signal(object)  # UpdateCheckResult
+    updateVersionIgnored = QtCore.Signal(str)    # normalized version string
 
     def __init__(
         self,
         config: AppConfig,
         active_backend: str = "未初始化",
         parent: QtWidgets.QWidget | None = None,
+        update_check_fn: Callable[..., UpdateCheckResult] | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("设置")
         self.setMinimumWidth(520)
         self._config = deepcopy(config)
         self._active_backend = active_backend
+        self._update_controller = UpdateCheckController(check_fn=update_check_fn, parent=self)
+        self._update_controller.checkCompleted.connect(self._on_manual_update_completed)
         self._build_ui()
         self._load_values()
 
@@ -145,6 +164,30 @@ class SettingsDialog(QtWidgets.QDialog):
         ui_form.addRow("界面主题：", self.combo_theme)
         root.addWidget(ui_group)
 
+        # Software update group
+        update_group = QtWidgets.QGroupBox("软件更新")
+        update_layout = QtWidgets.QVBoxLayout(update_group)
+        update_layout.setSpacing(8)
+
+        update_top = QtWidgets.QHBoxLayout()
+        self.lbl_current_version = QtWidgets.QLabel(f"当前版本：v{APP_VERSION}")
+        self.btn_check_update = QtWidgets.QPushButton("立即检查更新")
+        self.btn_check_update.clicked.connect(self._on_check_update_clicked)
+        update_top.addWidget(self.lbl_current_version)
+        update_top.addStretch(1)
+        update_top.addWidget(self.btn_check_update)
+        update_layout.addLayout(update_top)
+
+        self.chk_auto_update = QtWidgets.QCheckBox("启动时在后台自动检查更新（GitHub Releases）")
+        update_layout.addWidget(self.chk_auto_update)
+
+        self.lbl_update_status = QtWidgets.QLabel()
+        self.lbl_update_status.setWordWrap(True)
+        self.lbl_update_status.setOpenExternalLinks(True)
+        update_layout.addWidget(self.lbl_update_status)
+
+        root.addWidget(update_group)
+
         buttons = QtWidgets.QDialogButtonBox(
             QtWidgets.QDialogButtonBox.StandardButton.Ok
             | QtWidgets.QDialogButtonBox.StandardButton.Cancel
@@ -176,7 +219,84 @@ class SettingsDialog(QtWidgets.QDialog):
         idx = self.combo_theme.findData(self._config.theme_mode)
         if idx >= 0:
             self.combo_theme.setCurrentIndex(idx)
+        self.chk_auto_update.setChecked(bool(self._config.auto_check_updates))
+        self._refresh_initial_update_status()
         self._refresh_ffmpeg_status()
+
+    def _refresh_initial_update_status(self) -> None:
+        ts = float(self._config.last_update_check_ts or 0.0)
+        if ts <= 0:
+            self.lbl_update_status.setStyleSheet("color: #9CA3AF;")
+            self.lbl_update_status.setText("尚未检查更新")
+            return
+
+        try:
+            ts_str = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+        except (OSError, OverflowError, ValueError):
+            ts_str = ""
+
+        prefix = f"最近检查：{ts_str}" if ts_str else "已检查更新"
+        cached = ReleaseInfo.from_dict(self._config.cached_latest_release)
+        if cached is not None and is_newer_version(cached.version, APP_VERSION):
+            ignored = normalize_version(self._config.ignored_update_version)
+            if ignored == cached.version:
+                self.lbl_update_status.setStyleSheet("color: #9CA3AF;")
+                self.lbl_update_status.setText(f"{prefix}（已忽略 v{cached.version}）")
+            else:
+                self.lbl_update_status.setStyleSheet("color: #10B981;")
+                self.lbl_update_status.setText(f"{prefix} · 发现新版本 v{cached.version}")
+        else:
+            self.lbl_update_status.setStyleSheet("color: #9CA3AF;")
+            self.lbl_update_status.setText(prefix)
+
+    def _on_check_update_clicked(self) -> None:
+        if self._update_controller.is_checking():
+            return
+        self.btn_check_update.setEnabled(False)
+        self.btn_check_update.setText("正在检查...")
+        self.lbl_update_status.setStyleSheet("color: #9CA3AF;")
+        self.lbl_update_status.setText("正在连接 GitHub Releases 检查最新版本...")
+        self._update_controller.start_check(current_version=APP_VERSION, manual=True)
+
+    @QtCore.Slot(object, bool)
+    def _on_manual_update_completed(self, result: UpdateCheckResult, is_manual: bool) -> None:
+        del is_manual
+        self.btn_check_update.setEnabled(True)
+        self.btn_check_update.setText("立即检查更新")
+
+        if result.checked_at > 0:
+            self._config.last_update_check_ts = result.checked_at
+        if result.status != UpdateStatus.ERROR:
+            if not result.from_cache:
+                self._config.update_check_etag = result.etag
+                if result.release is not None:
+                    self._config.cached_latest_release = result.release.to_dict()
+                elif not result.etag:
+                    self._config.cached_latest_release = None
+            elif result.etag:
+                self._config.update_check_etag = result.etag
+
+        self.updateCheckFinished.emit(result)
+
+        if result.status == UpdateStatus.UPDATE_AVAILABLE and result.release is not None:
+            self.lbl_update_status.setStyleSheet("color: #10B981;")
+            self.lbl_update_status.setText(f"发现新版本 v{result.release.version}")
+            dlg = UpdateDialog(result.release, current_version=APP_VERSION, parent=self)
+            dlg.exec()
+            if dlg.ignored_requested:
+                self._config.ignored_update_version = result.release.version
+                self.lbl_update_status.setStyleSheet("color: #9CA3AF;")
+                self.lbl_update_status.setText(f"已忽略版本 v{result.release.version}")
+                self.updateVersionIgnored.emit(result.release.version)
+        elif result.status == UpdateStatus.UP_TO_DATE:
+            self.lbl_update_status.setStyleSheet("color: #10B981;")
+            self.lbl_update_status.setText(f"当前已是最新版本（v{APP_VERSION}）")
+        else:
+            err = html.escape(result.error_message or "检查更新失败")
+            self.lbl_update_status.setStyleSheet("color: #EF4444;")
+            self.lbl_update_status.setText(
+                f'{err} · <a href="{GITHUB_RELEASES_URL}">前往 Releases 页面查看</a>'
+            )
 
     def _refresh_ffmpeg_status(self) -> None:
         found = find_ffmpeg(self.edit_ffmpeg.text().strip())
@@ -208,6 +328,7 @@ class SettingsDialog(QtWidgets.QDialog):
         cfg = deepcopy(self._config)
         cfg.custom_ffmpeg_path = self.edit_ffmpeg.text().strip()
         cfg.theme_mode = str(self.combo_theme.currentData() or "dark")
+        cfg.auto_check_updates = self.chk_auto_update.isChecked()
         cfg.ocr_settings.model_variant = str(
             self.combo_model.currentData() or DEFAULT_OCR_MODEL_VARIANT
         )
@@ -219,3 +340,11 @@ class SettingsDialog(QtWidgets.QDialog):
         cfg.ocr_settings.min_confidence = float(self.spin_conf.value())
         cfg.ocr_settings.min_duration_sec = float(self.spin_min_dur.value())
         return cfg
+
+    def done(self, result: int) -> None:
+        self._update_controller.cancel()
+        super().done(result)
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        self._update_controller.cancel()
+        super().closeEvent(event)

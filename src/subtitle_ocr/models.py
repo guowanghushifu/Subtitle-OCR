@@ -240,3 +240,31 @@ def resolve_cpu_threads(cpu_threads: int) -> int:
 
 def default_main_roi() -> NormalizedRect:
     return NormalizedRect(*DEFAULT_MAIN_ROI)
+
+
+def default_rois() -> dict[RoiRole, NormalizedRect]:
+    return {RoiRole.MAIN: default_main_roi()}
+
+
+def clone_rois(rois: dict[RoiRole, NormalizedRect]) -> dict[RoiRole, NormalizedRect]:
+    """Return a defensive copy of ROI mappings with RoiRole keys and clamped rects."""
+    return {
+        (role if isinstance(role, RoiRole) else RoiRole(role)): NormalizedRect(
+            rect.x, rect.y, rect.w, rect.h
+        ).clamped()
+        for role, rect in rois.items()
+    }
+
+
+def is_default_rois(rois: dict[RoiRole, NormalizedRect], tol: float = 1e-4) -> bool:
+    """Return True if rois contains only MAIN matching default_main_roi within tol."""
+    if set(rois.keys()) != {RoiRole.MAIN}:
+        return False
+    main_rect = rois[RoiRole.MAIN]
+    default_rect = default_main_roi()
+    return (
+        abs(main_rect.x - default_rect.x) <= tol
+        and abs(main_rect.y - default_rect.y) <= tol
+        and abs(main_rect.w - default_rect.w) <= tol
+        and abs(main_rect.h - default_rect.h) <= tol
+    )

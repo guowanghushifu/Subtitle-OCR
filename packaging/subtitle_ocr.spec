@@ -15,6 +15,10 @@ REPO_ROOT = Path(SPECPATH).resolve().parent
 with (REPO_ROOT / "pyproject.toml").open("rb") as _pyproject_file:
     _PYPROJECT_VERSION = str(tomllib.load(_pyproject_file)["project"]["version"])
 APP_VERSION = (os.environ.get("APP_VERSION") or "").strip().lstrip("v") or _PYPROJECT_VERSION
+_VERSION_STAGE_DIR = Path(workpath) if "workpath" in globals() else (REPO_ROOT / "build")
+_VERSION_STAGE_DIR.mkdir(parents=True, exist_ok=True)
+_BUNDLED_VERSION_FILE = _VERSION_STAGE_DIR / "APP_VERSION"
+_BUNDLED_VERSION_FILE.write_text(f"{APP_VERSION}\n", encoding="utf-8")
 SRC_DIR = REPO_ROOT / "src"
 MODEL_SMALL_SRC = REPO_ROOT / "assets" / "models" / "ppocrv6_small"
 MODEL_MEDIUM_SRC = REPO_ROOT / "assets" / "models" / "ppocrv6_medium"
@@ -46,6 +50,8 @@ datas = [
 if ICON_PNG.exists():
     datas.append((str(ICON_PNG), "icons"))
 datas += collect_data_files("rapidocr", includes=["*.yaml", "**/*.yaml"])
+datas += collect_data_files("certifi")
+datas.append((str(_BUNDLED_VERSION_FILE), "."))
 
 binaries = []
 if sys.platform == "win32":
@@ -54,6 +60,7 @@ if sys.platform == "win32":
 hiddenimports = [
     "subtitle_ocr",
     "subtitle_ocr.__main__",
+    "certifi",
     "omegaconf",
     "yaml",
     "pyclipper",

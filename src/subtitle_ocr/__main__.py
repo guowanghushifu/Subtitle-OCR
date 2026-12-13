@@ -14,10 +14,11 @@ import numpy as np
 def run_self_check() -> int:
     """Verify offline PP-OCRv6 small & medium models, OCR inference, latency, and FFmpeg."""
     from .config import get_bundled_model_dir, load_config
-    from .constants import OCR_MODEL_VARIANTS
+    from .constants import APP_VERSION, OCR_MODEL_VARIANTS
     from .core.ffmpeg import find_ffmpeg
     from .core.ocr_engine import OcrEngine
 
+    print(f"[CHECK] App version: v{APP_VERSION}")
     cfg = load_config()
     img = np.full((120, 560, 3), 245, dtype=np.uint8)
     cv2.putText(img, "SubtitleOCR SelfCheck 2026", (24, 76), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (10, 10, 10), 2)

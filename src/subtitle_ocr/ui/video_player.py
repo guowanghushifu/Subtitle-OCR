@@ -13,7 +13,15 @@ from ..constants import DEFAULT_TOP_NOTE_ROI
 from ..core.ffmpeg import build_hdr_to_sdr_lut, extract_single_frame
 from ..core.power_sleep import DisplaySleepInhibitor
 from ..core.srt import format_srt_timestamp
-from ..models import NormalizedRect, RoiRole, SubtitleEntry, VideoMeta, default_main_roi
+from ..models import (
+    NormalizedRect,
+    RoiRole,
+    SubtitleEntry,
+    VideoMeta,
+    default_main_roi,
+    default_rois,
+    is_default_rois,
+)
 from .hdr_tonemap import (
     convert_hdr_video_frame_to_rgb,
     is_hdr_video_frame,
@@ -435,8 +443,11 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         root.setSpacing(6)
 
         # ROI toolbar
-        roi_bar = QtWidgets.QHBoxLayout()
-        roi_bar.setSpacing(6)
+        roi_toolbar = QtWidgets.QWidget(self)
+        roi_toolbar.setObjectName("roiToolbar")
+        roi_bar = QtWidgets.QHBoxLayout(roi_toolbar)
+        roi_bar.setContentsMargins(0, 0, 0, 0)
+        roi_bar.setSpacing(5)
 
         self.btn_draw_main = QtWidgets.QPushButton("框选主字幕")
         self.btn_draw_main.setObjectName("mainRoiBtn")
@@ -452,13 +463,17 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         self.btn_clear_top = QtWidgets.QPushButton("清除注释框")
         self.btn_clear_top.setEnabled(False)
 
+        self.btn_reset_roi = QtWidgets.QPushButton("重置默认")
+        self.btn_reset_roi.setEnabled(False)
+        self.btn_reset_roi.setToolTip("恢复默认主字幕框位置并清除顶部注释框")
+
         self.spin_x = QtWidgets.QSpinBox()
         self.spin_y = QtWidgets.QSpinBox()
         self.spin_w = QtWidgets.QSpinBox()
         self.spin_h = QtWidgets.QSpinBox()
         for sp in (self.spin_x, self.spin_y, self.spin_w, self.spin_h):
             sp.setRange(0, 9999)
-            sp.setFixedWidth(64)
+            sp.setFixedWidth(60)
 
         self.btn_test_frame = QtWidgets.QPushButton("试识别当前帧")
         self.btn_test_frame.setEnabled(False)
@@ -467,7 +482,8 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         roi_bar.addWidget(self.btn_draw_main)
         roi_bar.addWidget(self.btn_draw_top)
         roi_bar.addWidget(self.btn_clear_top)
-        roi_bar.addSpacing(6)
+        roi_bar.addWidget(self.btn_reset_roi)
+        roi_bar.addSpacing(4)
         roi_bar.addWidget(QtWidgets.QLabel("X:"))
         roi_bar.addWidget(self.spin_x)
         roi_bar.addWidget(QtWidgets.QLabel("Y:"))
@@ -478,7 +494,7 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         roi_bar.addWidget(self.spin_h)
         roi_bar.addStretch(1)
         roi_bar.addWidget(self.btn_test_frame)
-        root.addLayout(roi_bar)
+        root.addWidget(roi_toolbar)
 
         # Video canvas
         self.canvas.setMinimumHeight(320)
@@ -554,12 +570,13 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         ctrl_row.addWidget(self.vol_slider)
         root.addLayout(ctrl_row)
 
-        self._refresh_spinboxes()
+        self._sync_roi_toolbar_state()
 
     def _connect_signals(self) -> None:
         self.btn_draw_main.clicked.connect(lambda: self._activate_draw_role(RoiRole.MAIN))
         self.btn_draw_top.clicked.connect(lambda: self._activate_draw_role(RoiRole.TOP_NOTE))
         self.btn_clear_top.clicked.connect(self.canvas.remove_top_note)
+        self.btn_reset_roi.clicked.connect(lambda: self.reset_rois_to_default(emit_signal=True))
         self.btn_test_frame.clicked.connect(self.testCurrentFrameRequested)
 
         for sp in (self.spin_x, self.spin_y, self.spin_w, self.spin_h):
@@ -632,7 +649,7 @@ class VideoPlayerWidget(QtWidgets.QWidget):
 
         # Render initial frame promptly
         self.player.pause()
-        self._on_canvas_rois_changed(self.canvas.rois())
+        self._sync_roi_toolbar_state()
 
     def current_video_meta(self) -> VideoMeta | None:
         return self._video_meta
@@ -643,8 +660,16 @@ class VideoPlayerWidget(QtWidgets.QWidget):
     def rois(self) -> dict[RoiRole, NormalizedRect]:
         return self.canvas.rois()
 
-    def set_rois(self, rois: dict[RoiRole, NormalizedRect]) -> None:
-        self.canvas.set_rois(rois, emit_signal=True)
+    def set_rois(self, rois: dict[RoiRole, NormalizedRect], emit_signal: bool = True) -> None:
+        self.canvas.set_rois(rois, emit_signal=emit_signal)
+        if not emit_signal:
+            self._sync_roi_toolbar_state()
+
+    def reset_rois_to_default(self, emit_signal: bool = True) -> None:
+        self.canvas.set_draw_armed(False)
+        self.canvas.set_rois(default_rois(), emit_signal=emit_signal)
+        if not emit_signal:
+            self._sync_roi_toolbar_state()
 
     def seek_to_sec(self, seconds: float, pause: bool = True) -> None:
         if self._video_meta is None:
@@ -924,9 +949,17 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         self.btn_draw_top.setChecked(role == RoiRole.TOP_NOTE)
         self._refresh_spinboxes()
 
-    def _on_canvas_rois_changed(self, rois: dict[RoiRole, NormalizedRect]) -> None:
-        self.btn_clear_top.setEnabled(RoiRole.TOP_NOTE in rois)
+    def _sync_roi_toolbar_state(self, rois: dict[RoiRole, NormalizedRect] | None = None) -> None:
+        current = rois if rois is not None else self.canvas.rois()
+        active_role = self.canvas.active_role()
+        self.btn_draw_main.setChecked(active_role == RoiRole.MAIN)
+        self.btn_draw_top.setChecked(active_role == RoiRole.TOP_NOTE)
+        self.btn_clear_top.setEnabled(RoiRole.TOP_NOTE in current)
+        self.btn_reset_roi.setEnabled(not is_default_rois(current))
         self._refresh_spinboxes()
+
+    def _on_canvas_rois_changed(self, rois: dict[RoiRole, NormalizedRect]) -> None:
+        self._sync_roi_toolbar_state(rois)
         self.roisChanged.emit(rois)
 
     def _refresh_spinboxes(self) -> None:

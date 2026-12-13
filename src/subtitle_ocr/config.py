@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 from dataclasses import dataclass, field
@@ -14,10 +15,11 @@ from .constants import (
     DEFAULT_MIN_CONFIDENCE,
     DEFAULT_OCR_MODEL_VARIANT,
     DEFAULT_SIMILARITY_THRESHOLD,
+    MAX_REMEMBERED_VIDEO_ROIS,
     MODEL_VARIANT_DIRS,
     OCR_MODEL_VARIANTS,
 )
-from .models import NormalizedRect, OcrSettings, RoiRole, default_main_roi
+from .models import NormalizedRect, OcrSettings, RoiRole, clone_rois, default_main_roi
 
 
 def get_app_config_dir() -> Path:
@@ -67,6 +69,16 @@ def get_app_icon_path() -> Path | None:
     return icon_path if icon_path.is_file() else None
 
 
+def normalize_video_roi_key(video_path: Path | str) -> str:
+    """Normalize a video file path into a canonical lookup key."""
+    p = Path(video_path).expanduser()
+    try:
+        resolved = p.resolve()
+    except OSError:
+        resolved = p
+    return str(resolved)
+
+
 @dataclass
 class AppConfig:
     """Persisted user application configuration."""
@@ -75,10 +87,46 @@ class AppConfig:
     custom_ffmpeg_path: str = ""
     theme_mode: str = "dark"  # "system" | "dark" | "light"
     last_video_dir: str = ""
+    auto_check_updates: bool = True
+    ignored_update_version: str = ""
+    last_update_check_ts: float = 0.0
+    update_check_etag: str = ""
+    cached_latest_release: dict[str, Any] | None = None
     ocr_settings: OcrSettings = field(default_factory=OcrSettings)
-    last_rois: dict[RoiRole, NormalizedRect] = field(
-        default_factory=lambda: {RoiRole.MAIN: default_main_roi()}
-    )
+    video_rois: dict[str, dict[RoiRole, NormalizedRect]] = field(default_factory=dict)
+
+    def get_video_rois(
+        self, video_path: Path | str, *, touch: bool = True
+    ) -> dict[RoiRole, NormalizedRect] | None:
+        key = normalize_video_roi_key(video_path)
+        entry = self.video_rois.get(key)
+        if entry is None:
+            return None
+        if touch:
+            self.video_rois.pop(key)
+            self.video_rois[key] = entry
+        return clone_rois(entry)
+
+    def set_video_rois(
+        self,
+        video_path: Path | str,
+        rois: dict[RoiRole, NormalizedRect],
+        *,
+        max_entries: int = MAX_REMEMBERED_VIDEO_ROIS,
+    ) -> None:
+        normalized = clone_rois(rois)
+        if RoiRole.MAIN not in normalized:
+            normalized[RoiRole.MAIN] = default_main_roi()
+        key = normalize_video_roi_key(video_path)
+        self.video_rois.pop(key, None)
+        self.video_rois[key] = normalized
+        limit = max(1, int(max_entries))
+        while len(self.video_rois) > limit:
+            self.video_rois.pop(next(iter(self.video_rois)))
+
+    def clear_video_rois(self, video_path: Path | str) -> bool:
+        key = normalize_video_roi_key(video_path)
+        return self.video_rois.pop(key, None) is not None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -86,32 +134,52 @@ class AppConfig:
             "custom_ffmpeg_path": self.custom_ffmpeg_path,
             "theme_mode": self.theme_mode,
             "last_video_dir": self.last_video_dir,
+            "auto_check_updates": bool(self.auto_check_updates),
+            "ignored_update_version": self.ignored_update_version,
+            "last_update_check_ts": float(self.last_update_check_ts),
+            "update_check_etag": self.update_check_etag,
+            "cached_latest_release": self.cached_latest_release,
             "ocr_settings": self.ocr_settings.to_persisted_dict(),
-            "last_rois": {
-                (role.value if isinstance(role, RoiRole) else str(role)): rect.to_dict()
-                for role, rect in self.last_rois.items()
+            "video_rois": {
+                path_key: {
+                    (role.value if isinstance(role, RoiRole) else str(role)): rect.to_dict()
+                    for role, rect in role_map.items()
+                }
+                for path_key, role_map in self.video_rois.items()
             },
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "AppConfig":
+        from .core.updater import ReleaseInfo, normalize_version
+
         if not data:
             return cls()
         theme_mode = str(data.get("theme_mode", "dark"))
         if theme_mode not in {"system", "dark", "light"}:
             theme_mode = "dark"
 
-        raw_rois = data.get("last_rois") or {}
-        last_rois: dict[RoiRole, NormalizedRect] = {}
-        for role in RoiRole:
-            raw_rect = raw_rois.get(role.value)
-            if isinstance(raw_rect, dict):
-                try:
-                    last_rois[role] = NormalizedRect.from_dict(raw_rect)
-                except (KeyError, TypeError, ValueError):
-                    pass
-        if RoiRole.MAIN not in last_rois:
-            last_rois[RoiRole.MAIN] = default_main_roi()
+        raw_video_rois = data.get("video_rois")
+        video_rois: dict[str, dict[RoiRole, NormalizedRect]] = {}
+        if isinstance(raw_video_rois, dict):
+            for raw_path, raw_roles in raw_video_rois.items():
+                if not isinstance(raw_path, str) or not raw_path.strip() or not isinstance(raw_roles, dict):
+                    continue
+                parsed_roles: dict[RoiRole, NormalizedRect] = {}
+                for role in RoiRole:
+                    raw_rect = raw_roles.get(role.value)
+                    if isinstance(raw_rect, dict):
+                        try:
+                            parsed_roles[role] = NormalizedRect.from_dict(raw_rect)
+                        except (KeyError, TypeError, ValueError):
+                            pass
+                if not parsed_roles:
+                    continue
+                if RoiRole.MAIN not in parsed_roles:
+                    parsed_roles[RoiRole.MAIN] = default_main_roi()
+                video_rois[raw_path] = parsed_roles
+            if len(video_rois) > MAX_REMEMBERED_VIDEO_ROIS:
+                video_rois = dict(list(video_rois.items())[-MAX_REMEMBERED_VIDEO_ROIS:])
 
         raw_ver = int(data.get("config_version", 1) or 1)
         ocr_settings = OcrSettings.from_persisted_dict(data.get("ocr_settings"))
@@ -134,13 +202,36 @@ class AppConfig:
             if abs(ocr_settings.similarity_threshold - 0.80) < 1e-6:
                 ocr_settings.similarity_threshold = DEFAULT_SIMILARITY_THRESHOLD
 
+        raw_auto = data.get("auto_check_updates")
+        auto_check_updates = True if raw_auto is None else bool(raw_auto)
+        ignored_update_version = normalize_version(str(data.get("ignored_update_version") or ""))
+        try:
+            last_update_check_ts = float(data.get("last_update_check_ts") or 0.0)
+            if not math.isfinite(last_update_check_ts) or last_update_check_ts < 0.0:
+                last_update_check_ts = 0.0
+        except (TypeError, ValueError):
+            last_update_check_ts = 0.0
+
+        update_check_etag = str(data.get("update_check_etag") or "").strip()
+        parsed_cached_release = ReleaseInfo.from_dict(data.get("cached_latest_release"))
+        if parsed_cached_release is not None:
+            cached_latest_release: dict[str, Any] | None = parsed_cached_release.to_dict()
+        else:
+            cached_latest_release = None
+            update_check_etag = ""
+
         return cls(
             config_version=5,
             custom_ffmpeg_path=str(data.get("custom_ffmpeg_path", "") or ""),
             theme_mode=theme_mode,
             last_video_dir=str(data.get("last_video_dir", "") or ""),
+            auto_check_updates=auto_check_updates,
+            ignored_update_version=ignored_update_version,
+            last_update_check_ts=last_update_check_ts,
+            update_check_etag=update_check_etag,
+            cached_latest_release=cached_latest_release,
             ocr_settings=ocr_settings,
-            last_rois=last_rois,
+            video_rois=video_rois,
         )
 
 

@@ -1,3 +1,5 @@
 """SubtitleOCR package."""
 
-__version__ = "0.1.4"
+from .constants import APP_VERSION
+
+__version__ = APP_VERSION

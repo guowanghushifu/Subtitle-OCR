@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import os
+import sys
+import threading
 import time
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -12,9 +15,28 @@ from PySide6 import QtCore, QtGui, QtMultimedia, QtWidgets
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from subtitle_ocr import __version__  # noqa: E402
-from subtitle_ocr.config import AppConfig, get_app_icon_path, load_config  # noqa: E402
-from subtitle_ocr.constants import APP_VERSION  # noqa: E402
-from subtitle_ocr.models import NormalizedRect, RoiRole, SubtitleEntry, VideoMeta  # noqa: E402
+from subtitle_ocr.config import (  # noqa: E402
+    AppConfig,
+    get_app_icon_path,
+    load_config,
+    normalize_video_roi_key,
+    save_config,
+)
+from subtitle_ocr.constants import APP_VERSION, MAX_REMEMBERED_VIDEO_ROIS  # noqa: E402
+from subtitle_ocr.models import (  # noqa: E402
+    NormalizedRect,
+    RoiRole,
+    SubtitleEntry,
+    VideoMeta,
+    is_default_rois,
+)
+from subtitle_ocr.core.updater import (  # noqa: E402
+    ReleaseAsset,
+    ReleaseInfo,
+    UpdateCheckResult,
+    UpdateStatus,
+    parse_semver,
+)
 from subtitle_ocr.ui.batch_panel import BatchQueuePanel  # noqa: E402
 from subtitle_ocr.ui.main_window import DurationTimeEdit, MainWindow  # noqa: E402
 from subtitle_ocr.ui.roi_overlay import RoiOverlayItem  # noqa: E402
@@ -25,6 +47,7 @@ from subtitle_ocr.ui.subtitle_overlay import (  # noqa: E402
 )
 from subtitle_ocr.ui.subtitle_table import SubtitleTableWidget  # noqa: E402
 from subtitle_ocr.ui.theme import apply_theme  # noqa: E402
+from subtitle_ocr.ui.update_dialog import UpdateDialog  # noqa: E402
 from subtitle_ocr.ui.video_player import VideoCanvasView, VideoPlayerWidget  # noqa: E402
 
 
@@ -88,8 +111,11 @@ def test_batch_panel_and_settings_dialog(qapp: QtWidgets.QApplication, tmp_path:
     assert panel.items()[0].output_srt_path == v1.with_suffix(".srt")
 
     cfg = AppConfig()
-    assert APP_VERSION == "0.1.4"
-    assert __version__ == "0.1.4"
+    pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    expected_version = str(tomllib.loads(pyproject_path.read_text(encoding="utf-8"))["project"]["version"])
+    assert APP_VERSION == expected_version
+    assert __version__ == APP_VERSION
+    assert parse_semver(APP_VERSION) is not None
     assert cfg.ocr_settings.model_variant == "medium"
     assert cfg.ocr_settings.min_confidence == 0.95
     assert cfg.ocr_settings.similarity_threshold == 0.90
@@ -158,8 +184,13 @@ def test_main_window_offscreen_instantiation(
     assert "初始化中" not in cancelled_badge
     assert "待初始化" not in cancelled_badge
 
+    assert win.player_widget.btn_reset_roi.isEnabled() is False
     win.player_widget.set_rois({RoiRole.MAIN: NormalizedRect(0.12, 0.80, 0.76, 0.15)})
-    assert all(isinstance(k, RoiRole) for k in win.config.last_rois.keys())
+    assert win.config.video_rois == {}
+    assert win.player_widget.btn_reset_roi.isEnabled() is True
+    win.player_widget.btn_reset_roi.click()
+    assert is_default_rois(win.player_widget.rois())
+    assert win.player_widget.btn_reset_roi.isEnabled() is False
     win.close()
     cfg_path = tmp_path / "cfg" / "config.json"
     assert cfg_path.exists()
@@ -1151,3 +1182,524 @@ def test_player_inhibits_display_sleep_only_while_playing(
     win.close()
     assert win.player_widget.is_sleep_inhibited() is False
     assert state_calls == [True, False, True, False, True, False]
+
+
+def test_config_video_rois_lru_cap_and_serialization(tmp_path: Path) -> None:
+    assert MAX_REMEMBERED_VIDEO_ROIS == 50
+    cfg = AppConfig()
+    files = [tmp_path / f"video_{i:02d}.mp4" for i in range(51)]
+    for f in files:
+        f.write_bytes(b"")
+
+    for i in range(50):
+        cfg.set_video_rois(
+            files[i],
+            {RoiRole.MAIN: NormalizedRect(0.05 + i * 0.002, 0.75, 0.80, 0.15)},
+        )
+    assert len(cfg.video_rois) == 50
+    keys = list(cfg.video_rois.keys())
+    assert keys[0] == normalize_video_roi_key(files[0])
+    assert keys[-1] == normalize_video_roi_key(files[49])
+
+    # Touching video_00 promotes it to MRU so inserting video_50 evicts video_01.
+    restored_0 = cfg.get_video_rois(files[0], touch=True)
+    assert restored_0 is not None
+    assert abs(restored_0[RoiRole.MAIN].x - 0.05) < 1e-6
+    assert list(cfg.video_rois.keys())[-1] == normalize_video_roi_key(files[0])
+
+    cfg.set_video_rois(
+        files[50],
+        {
+            RoiRole.MAIN: NormalizedRect(0.15, 0.72, 0.70, 0.18),
+            RoiRole.TOP_NOTE: NormalizedRect(0.10, 0.05, 0.80, 0.12),
+        },
+    )
+    assert len(cfg.video_rois) == 50
+    assert cfg.get_video_rois(files[0], touch=False) is not None
+    assert cfg.get_video_rois(files[1], touch=False) is None
+    assert list(cfg.video_rois.keys())[-1] == normalize_video_roi_key(files[50])
+
+    # Unnormalized relative path resolves to the same canonical key.
+    unnormalized = files[50].parent / "." / files[50].name
+    same_50 = cfg.get_video_rois(unnormalized, touch=False)
+    assert same_50 is not None
+    assert RoiRole.TOP_NOTE in same_50
+
+    # Clearing an entry removes it cleanly.
+    assert cfg.clear_video_rois(files[0]) is True
+    assert cfg.clear_video_rois(files[0]) is False
+    assert cfg.get_video_rois(files[0], touch=False) is None
+    assert len(cfg.video_rois) == 49
+
+    # JSON round-trip preserves exact LRU order and values.
+    cfg_path = tmp_path / "config.json"
+    save_config(cfg, cfg_path)
+    reloaded = load_config(cfg_path)
+    assert list(reloaded.video_rois.keys()) == list(cfg.video_rois.keys())
+    reloaded_50 = reloaded.get_video_rois(files[50], touch=False)
+    assert reloaded_50 is not None
+    assert abs(reloaded_50[RoiRole.MAIN].x - 0.15) < 1e-6
+    assert RoiRole.TOP_NOTE in reloaded_50
+
+    # from_dict ignores legacy last_rois, skips malformed entries, and trims >50 entries keeping last 50.
+    raw_many = {
+        str(tmp_path / f"legacy_{i:02d}.mp4"): {
+            "main": {"x": 0.10 + i * 0.001, "y": 0.76, "w": 0.80, "h": 0.16}
+        }
+        for i in range(55)
+    }
+    raw_many[""] = {"main": {"x": 0.1, "y": 0.7, "w": 0.8, "h": 0.2}}
+    raw_many[str(tmp_path / "bad_entry.mp4")] = {"main": {"x": "oops"}}
+    raw_many[str(tmp_path / "not_a_dict.mp4")] = "invalid"  # type: ignore[assignment]
+    parsed = AppConfig.from_dict(
+        {
+            "config_version": 5,
+            "last_rois": {"main": {"x": 0.3, "y": 0.3, "w": 0.4, "h": 0.2}},
+            "video_rois": raw_many,
+        }
+    )
+    assert len(parsed.video_rois) == 50
+    parsed_keys = list(parsed.video_rois.keys())
+    assert parsed_keys[0] == str(tmp_path / "legacy_05.mp4")
+    assert parsed_keys[-1] == str(tmp_path / "legacy_54.mp4")
+
+
+def test_per_video_roi_isolation_persistence_reset_and_batch_preview(
+    qapp: QtWidgets.QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del qapp
+    import json
+
+    monkeypatch.setattr("subtitle_ocr.config.get_app_config_dir", lambda: tmp_path / "cfg")
+    fake_ffmpeg = tmp_path / "ffmpeg"
+    fake_ffmpeg.write_bytes(b"")
+    monkeypatch.setattr("subtitle_ocr.ui.main_window.find_ffmpeg", lambda _custom=None: fake_ffmpeg)
+    monkeypatch.setattr(
+        "subtitle_ocr.ui.main_window.probe_video",
+        lambda path, _ff: VideoMeta(path=path, width=1920, height=1080, fps=24.0, duration_sec=60.0),
+    )
+
+    vid_a = tmp_path / "movie_a.mp4"
+    vid_b = tmp_path / "movie_b.mp4"
+    vid_c = tmp_path / "movie_c.mp4"
+    for f in (vid_a, vid_b, vid_c):
+        f.write_bytes(b"")
+
+    custom_a = {
+        RoiRole.MAIN: NormalizedRect(0.14, 0.72, 0.72, 0.16),
+        RoiRole.TOP_NOTE: NormalizedRect(0.18, 0.06, 0.64, 0.11),
+    }
+
+    win = MainWindow(check_ffmpeg_on_start=False)
+    # 1) Unseen vid_a loads default ROIs and does not persist anything yet.
+    assert win.load_video_file(vid_a) is True
+    assert is_default_rois(win.player_widget.rois())
+    assert win.player_widget.btn_reset_roi.isEnabled() is False
+    assert win.player_widget.btn_clear_top.isEnabled() is False
+    assert win.config.video_rois == {}
+
+    # 2) Adjust vid_a ROIs -> recorded for vid_a only.
+    win.player_widget.set_rois(custom_a)
+    assert win.player_widget.btn_reset_roi.isEnabled() is True
+    assert win.player_widget.btn_clear_top.isEnabled() is True
+    assert win.config.get_video_rois(vid_a, touch=False) is not None
+
+    # 3) Open unseen vid_b -> resets to default MAIN only (no leak of vid_a's MAIN or TOP_NOTE),
+    #    flushes vid_a's custom ROIs to config.json, and does not insert vid_b.
+    assert win.load_video_file(vid_b) is True
+    assert is_default_rois(win.player_widget.rois())
+    assert RoiRole.TOP_NOTE not in win.player_widget.rois()
+    assert win.player_widget.btn_reset_roi.isEnabled() is False
+    assert win.player_widget.btn_clear_top.isEnabled() is False
+    assert win.config.get_video_rois(vid_b, touch=False) is None
+
+    cfg_path = tmp_path / "cfg" / "config.json"
+    assert cfg_path.exists()
+    persisted_now = load_config(cfg_path)
+    assert persisted_now.get_video_rois(vid_a, touch=False) is not None
+    assert persisted_now.get_video_rois(vid_b, touch=False) is None
+
+    # 4) Reopen vid_a -> restores vid_a's exact custom MAIN + TOP_NOTE.
+    assert win.load_video_file(vid_a) is True
+    restored_a = win.player_widget.rois()
+    assert set(restored_a.keys()) == {RoiRole.MAIN, RoiRole.TOP_NOTE}
+    assert abs(restored_a[RoiRole.MAIN].x - custom_a[RoiRole.MAIN].x) < 1e-5
+    assert abs(restored_a[RoiRole.MAIN].y - custom_a[RoiRole.MAIN].y) < 1e-5
+    assert abs(restored_a[RoiRole.TOP_NOTE].y - custom_a[RoiRole.TOP_NOTE].y) < 1e-5
+
+    # 5) SettingsDialog preserves video_rois across deepcopy/result_config.
+    dlg = SettingsDialog(win.config, active_backend="CPU")
+    dlg_cfg = dlg.result_config()
+    assert dlg_cfg.get_video_rois(vid_a, touch=False) is not None
+    win.close()
+
+    # Inject legacy global last_rois into config.json to verify it is ignored on restart.
+    raw_json = json.loads(cfg_path.read_text(encoding="utf-8"))
+    raw_json["last_rois"] = {"main": {"x": 0.33, "y": 0.33, "w": 0.30, "h": 0.20}}
+    cfg_path.write_text(json.dumps(raw_json, indent=2), encoding="utf-8")
+
+    # 6) New window restores vid_a custom ROIs and gives unseen vid_c default ROIs.
+    win2 = MainWindow(check_ffmpeg_on_start=False)
+    assert is_default_rois(win2.player_widget.rois())
+    assert win2.load_video_file(vid_c) is True
+    assert is_default_rois(win2.player_widget.rois())
+    assert win2.load_video_file(vid_a) is True
+    restored_a2 = win2.player_widget.rois()
+    assert set(restored_a2.keys()) == {RoiRole.MAIN, RoiRole.TOP_NOTE}
+    assert abs(restored_a2[RoiRole.MAIN].x - custom_a[RoiRole.MAIN].x) < 1e-5
+
+    # 7) Clicking "重置默认" clears vid_a from config.video_rois and persists immediately.
+    win2.player_widget.canvas.set_active_role(RoiRole.TOP_NOTE)
+    assert win2.player_widget.btn_draw_top.isChecked() is True
+    win2.player_widget.btn_reset_roi.click()
+    assert is_default_rois(win2.player_widget.rois())
+    assert win2.player_widget.btn_draw_main.isChecked() is True
+    assert win2.player_widget.btn_draw_top.isChecked() is False
+    assert win2.player_widget.btn_reset_roi.isEnabled() is False
+    assert win2.player_widget.btn_clear_top.isEnabled() is False
+    assert win2.config.get_video_rois(vid_a, touch=False) is None
+    assert load_config(cfg_path).get_video_rois(vid_a, touch=False) is None
+    assert win2.load_video_file(vid_a) is True
+    assert is_default_rois(win2.player_widget.rois())
+
+    # 8) Batch "[独立框]" preview displays item's custom_rois without polluting config.video_rois.
+    assert win2.batch_panel.add_videos([vid_a, vid_b]) == 2
+    win2.batch_panel.chk_shared_roi.setChecked(False)
+    batch_custom = {RoiRole.MAIN: NormalizedRect(0.20, 0.65, 0.60, 0.18)}
+    win2.player_widget.set_rois(batch_custom)
+    win2._on_assign_roi_to_batch_item(0)
+    # Reset vid_a's remembered ROI so vid_a has no entry in config.video_rois.
+    win2.player_widget.btn_reset_roi.click()
+    assert win2.config.get_video_rois(vid_a, touch=False) is None
+
+    # Open batch item 0 with [独立框] -> canvas shows batch_custom, config.video_rois stays empty for vid_a.
+    assert win2.load_video_file(vid_b) is True
+    win2._on_open_batch_item(0)
+    preview_rois = win2.player_widget.rois()
+    assert abs(preview_rois[RoiRole.MAIN].x - 0.20) < 1e-5
+    assert abs(preview_rois[RoiRole.MAIN].y - 0.65) < 1e-5
+    assert win2.config.get_video_rois(vid_a, touch=False) is None
+
+    # Opening vid_b afterwards still gets default ROIs.
+    assert win2.load_video_file(vid_b) is True
+    assert is_default_rois(win2.player_widget.rois())
+    win2.close()
+
+
+def test_config_update_fields_roundtrip_and_invalid_cache_cleanup(tmp_path: Path) -> None:
+    rel = ReleaseInfo(
+        tag_name="v0.1.5",
+        version="0.1.5",
+        name="SubtitleOCR v0.1.5",
+        html_url="https://github.com/guowanghushifu/Subtitle-OCR/releases/tag/v0.1.5",
+        body="### Changes\n- Faster OCR",
+        published_at="2026-12-13T10:00:00Z",
+        assets=(
+            ReleaseAsset(
+                name="SubtitleOCR-v0.1.5-macOS-arm64.dmg",
+                download_url="https://github.com/guowanghushifu/Subtitle-OCR/releases/download/v0.1.5/SubtitleOCR-v0.1.5-macOS-arm64.dmg",
+                size_bytes=188_743_680,
+            ),
+        ),
+    )
+    cfg = AppConfig(
+        auto_check_updates=False,
+        ignored_update_version="0.1.5",
+        last_update_check_ts=1765612800.0,
+        update_check_etag='"abc123"',
+        cached_latest_release=rel.to_dict(),
+    )
+    cfg_path = tmp_path / "config.json"
+    save_config(cfg, cfg_path)
+    reloaded = load_config(cfg_path)
+    assert reloaded.config_version == 5
+    assert reloaded.auto_check_updates is False
+    assert reloaded.ignored_update_version == "0.1.5"
+    assert reloaded.last_update_check_ts == 1765612800.0
+    assert reloaded.update_check_etag == '"abc123"'
+    assert reloaded.cached_latest_release is not None
+    assert reloaded.cached_latest_release["version"] == "0.1.5"
+
+    # Missing auto_check_updates defaults to True; corrupt cached_latest_release clears orphan ETag.
+    parsed_corrupt = AppConfig.from_dict(
+        {
+            "config_version": 5,
+            "ignored_update_version": "v0.1.6",
+            "last_update_check_ts": "not-a-number",
+            "update_check_etag": '"orphan"',
+            "cached_latest_release": {"tag_name": "invalid", "html_url": "bad"},
+        }
+    )
+    assert parsed_corrupt.auto_check_updates is True
+    assert parsed_corrupt.ignored_update_version == "0.1.6"
+    assert parsed_corrupt.last_update_check_ts == 0.0
+    assert parsed_corrupt.cached_latest_release is None
+    assert parsed_corrupt.update_check_etag == ""
+
+
+def test_main_window_silent_update_check_pill_ignore_and_errors(
+    qapp: QtWidgets.QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("subtitle_ocr.config.get_app_config_dir", lambda: tmp_path / "cfg")
+
+    opened_urls: list[str] = []
+    monkeypatch.setattr(
+        QtGui.QDesktopServices,
+        "openUrl",
+        staticmethod(lambda url: opened_urls.append(url.toString()) or True),
+    )
+
+    rel_015 = ReleaseInfo(
+        tag_name="v0.1.5",
+        version="0.1.5",
+        name="SubtitleOCR v0.1.5",
+        html_url="https://github.com/guowanghushifu/Subtitle-OCR/releases/tag/v0.1.5",
+        body="## 新特性\n- 支持更多功能",
+        published_at="2026-12-13T10:00:00Z",
+        assets=(
+            ReleaseAsset(
+                name="SubtitleOCR-v0.1.5-macOS-arm64.dmg",
+                download_url="https://github.com/guowanghushifu/Subtitle-OCR/releases/download/v0.1.5/SubtitleOCR-v0.1.5-macOS-arm64.dmg",
+                size_bytes=180 * 1024 * 1024,
+            ),
+            ReleaseAsset(
+                name="SubtitleOCR-v0.1.5-Windows-x64.zip",
+                download_url="https://github.com/guowanghushifu/Subtitle-OCR/releases/download/v0.1.5/SubtitleOCR-v0.1.5-Windows-x64.zip",
+                size_bytes=170 * 1024 * 1024,
+            ),
+        ),
+    )
+    rel_016 = ReleaseInfo(
+        tag_name="v0.1.6",
+        version="0.1.6",
+        name="SubtitleOCR v0.1.6",
+        html_url="https://github.com/guowanghushifu/Subtitle-OCR/releases/tag/v0.1.6",
+        body="",
+    )
+
+    next_result = UpdateCheckResult(
+        status=UpdateStatus.UPDATE_AVAILABLE,
+        current_version=APP_VERSION,
+        release=rel_015,
+        etag='"etag-015"',
+        checked_at=1765612900.0,
+    )
+
+    scheduled_delays: list[int] = []
+    orig_single_shot = QtCore.QTimer.singleShot
+
+    def fake_single_shot(ms: int, slot) -> None:  # noqa: ANN001
+        scheduled_delays.append(ms)
+        del slot
+
+    monkeypatch.setattr(QtCore.QTimer, "singleShot", staticmethod(fake_single_shot))
+    win = MainWindow(check_ffmpeg_on_start=False, check_updates_on_start=True)
+    monkeypatch.setattr(QtCore.QTimer, "singleShot", staticmethod(orig_single_shot))
+
+    assert scheduled_delays == [1500]
+    win.show()
+    win.activateWindow()
+    qapp.processEvents()
+
+    # Hidden initially, focus unaffected
+    assert win.act_update_available.isVisible() is False
+    assert win.btn_update_available.isVisible() is False
+    assert qapp.focusWidget() is win.centralWidget()
+
+    # Drive background controller with mocked check_fn (and verify duplicate start is ignored)
+    gate = threading.Event()
+
+    def slow_check(**_kwargs: object) -> UpdateCheckResult:
+        gate.wait(timeout=1.0)
+        return next_result
+
+    win._update_controller._check_fn = slow_check
+    assert win._update_controller.start_check(current_version=APP_VERSION, manual=False) is True
+    assert win._update_controller.start_check(current_version=APP_VERSION, manual=False) is False
+    gate.set()
+    deadline = time.monotonic() + 2.0
+    while win._update_controller.is_checking() and time.monotonic() < deadline:
+        qapp.processEvents()
+        time.sleep(0.01)
+    qapp.processEvents()
+    win._update_controller._check_fn = lambda **_kwargs: next_result
+
+    assert win.act_update_available.isVisible() is True
+    assert win.btn_update_available.isVisible() is True
+    assert win.btn_update_available.text() == "发现新版本 v0.1.5"
+    assert qapp.focusWidget() is win.centralWidget()
+    assert "v0.1.5" in win.statusBar().currentMessage()
+
+    # Clicking open_release in UpdateDialog opens release URL and keeps pill visible
+    def click_open_release_on_show(dlg_self: UpdateDialog) -> int:
+        assert "支持更多功能" in dlg_self.txt_notes.toPlainText()
+        if dlg_self.matched_asset is not None:
+            assert dlg_self.btn_download is not None
+        dlg_self.btn_open_release.click()
+        return QtWidgets.QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(UpdateDialog, "exec", click_open_release_on_show)
+    win.btn_update_available.click()
+    assert opened_urls == [rel_015.html_url]
+    assert win.act_update_available.isVisible() is True
+
+    # Clicking direct download button opens matched platform asset URL
+    if sys.platform in ("darwin", "win32"):
+        def click_download_on_show(dlg_self: UpdateDialog) -> int:
+            assert dlg_self.btn_download is not None
+            dlg_self.btn_download.click()
+            return QtWidgets.QDialog.DialogCode.Accepted
+
+        monkeypatch.setattr(UpdateDialog, "exec", click_download_on_show)
+        win.btn_update_available.click()
+        assert len(opened_urls) == 2
+        assert opened_urls[-1].startswith("https://github.com/guowanghushifu/Subtitle-OCR/releases/download/v0.1.5/")
+
+    # Clicking ignore hides pill and persists ignored_update_version
+    def click_ignore_on_show(dlg_self: UpdateDialog) -> int:
+        dlg_self.btn_ignore.click()
+        return QtWidgets.QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(UpdateDialog, "exec", click_ignore_on_show)
+    win.btn_update_available.click()
+    assert win.config.ignored_update_version == "0.1.5"
+    assert win.act_update_available.isVisible() is False
+    assert win.btn_update_available.isVisible() is False
+    assert load_config(tmp_path / "cfg" / "config.json").ignored_update_version == "0.1.5"
+
+    # Re-running silent check for same ignored 0.1.5 stays hidden
+    win._start_silent_update_check()
+    deadline = time.monotonic() + 2.0
+    while win._update_controller.is_checking() and time.monotonic() < deadline:
+        qapp.processEvents()
+        time.sleep(0.01)
+    qapp.processEvents()
+    assert win.act_update_available.isVisible() is False
+
+    # Silent error does not disturb UI or show pill
+    win.statusBar().clearMessage()
+    next_result = UpdateCheckResult(
+        status=UpdateStatus.ERROR,
+        current_version=APP_VERSION,
+        error_message="无法连接到 GitHub",
+        checked_at=1765612950.0,
+    )
+    win._start_silent_update_check()
+    deadline = time.monotonic() + 2.0
+    while win._update_controller.is_checking() and time.monotonic() < deadline:
+        qapp.processEvents()
+        time.sleep(0.01)
+    qapp.processEvents()
+    assert win.act_update_available.isVisible() is False
+    assert win.statusBar().currentMessage() == ""
+
+    # Newer release v0.1.6 re-triggers pill even though 0.1.5 was ignored
+    next_result = UpdateCheckResult(
+        status=UpdateStatus.UPDATE_AVAILABLE,
+        current_version=APP_VERSION,
+        release=rel_016,
+        etag='"etag-016"',
+        checked_at=1765613000.0,
+    )
+    win._start_silent_update_check()
+    deadline = time.monotonic() + 2.0
+    while win._update_controller.is_checking() and time.monotonic() < deadline:
+        qapp.processEvents()
+        time.sleep(0.01)
+    qapp.processEvents()
+    assert win.act_update_available.isVisible() is True
+    assert win.btn_update_available.text() == "发现新版本 v0.1.6"
+
+    win.close()
+
+
+def test_settings_dialog_update_section_and_manual_check(
+    qapp: QtWidgets.QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rel_015 = ReleaseInfo(
+        tag_name="v0.1.5",
+        version="0.1.5",
+        name="SubtitleOCR v0.1.5",
+        html_url="https://github.com/guowanghushifu/Subtitle-OCR/releases/tag/v0.1.5",
+        body="- 修复若干问题",
+    )
+
+    results_queue: list[UpdateCheckResult] = [
+        UpdateCheckResult(
+            status=UpdateStatus.UP_TO_DATE,
+            current_version=APP_VERSION,
+            checked_at=1765613100.0,
+        ),
+        UpdateCheckResult(
+            status=UpdateStatus.ERROR,
+            current_version=APP_VERSION,
+            error_message="连接 GitHub 超时",
+            checked_at=1765613200.0,
+        ),
+        UpdateCheckResult(
+            status=UpdateStatus.UPDATE_AVAILABLE,
+            current_version=APP_VERSION,
+            release=rel_015,
+            etag='"etag-015"',
+            checked_at=1765613300.0,
+        ),
+    ]
+
+    def fake_check(**_kwargs: object) -> UpdateCheckResult:
+        return results_queue.pop(0)
+
+    cfg = AppConfig()
+    dlg = SettingsDialog(cfg, active_backend="CPU", update_check_fn=fake_check)
+    assert dlg.chk_auto_update.isChecked() is True
+    assert APP_VERSION in dlg.lbl_current_version.text()
+    assert "尚未检查更新" in dlg.lbl_update_status.text()
+
+    emitted_results: list[UpdateCheckResult] = []
+    ignored_versions: list[str] = []
+    dlg.updateCheckFinished.connect(emitted_results.append)
+    dlg.updateVersionIgnored.connect(ignored_versions.append)
+
+    def _run_manual_click() -> None:
+        dlg.btn_check_update.click()
+        deadline = time.monotonic() + 2.0
+        while dlg._update_controller.is_checking() and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.01)
+        qapp.processEvents()
+
+    # 1) Up to date
+    _run_manual_click()
+    assert len(emitted_results) == 1
+    assert "当前已是最新版本" in dlg.lbl_update_status.text()
+    assert dlg.btn_check_update.isEnabled() is True
+
+    # 2) Network error shows clickable Releases fallback link
+    _run_manual_click()
+    assert len(emitted_results) == 2
+    assert "连接 GitHub 超时" in dlg.lbl_update_status.text()
+    assert "/releases" in dlg.lbl_update_status.text()
+
+    # 3) Update available opens UpdateDialog; ignoring records version & emits signal
+    def ignore_on_exec(upd_dlg: UpdateDialog) -> int:
+        upd_dlg.btn_ignore.click()
+        return QtWidgets.QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(UpdateDialog, "exec", ignore_on_exec)
+    _run_manual_click()
+    assert len(emitted_results) == 3
+    assert ignored_versions == ["0.1.5"]
+    assert "已忽略版本 v0.1.5" in dlg.lbl_update_status.text()
+
+    # 4) Toggling auto_check_updates persists via result_config()
+    dlg.chk_auto_update.setChecked(False)
+    updated = dlg.result_config()
+    assert updated.auto_check_updates is False
+    assert updated.ignored_update_version == "0.1.5"
+    assert updated.update_check_etag == '"etag-015"'
+    assert updated.cached_latest_release is not None
+    dlg.close()

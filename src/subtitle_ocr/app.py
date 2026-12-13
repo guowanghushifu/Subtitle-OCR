@@ -33,6 +33,6 @@ def run_gui(argv: list[str] | None = None) -> int:
 
         hints.colorSchemeChanged.connect(_on_scheme_changed)
 
-    window = MainWindow(check_ffmpeg_on_start=True)
+    window = MainWindow(check_ffmpeg_on_start=True, check_updates_on_start=True)
     window.show()
     return app.exec()

@@ -15,12 +15,14 @@ from ..constants import (
     APP_VERSION,
     DEFAULT_OCR_MODEL_VARIANT,
     MODEL_VARIANT_SHORT_LABELS,
+    UPDATE_CHECK_STARTUP_DELAY_MS,
     VIDEO_EXTENSIONS,
 )
 from ..core.coreml_static import is_metal_gpu_available
 from ..core.ffmpeg import find_ffmpeg, probe_video
 from ..core.ocr_engine import OcrEngine
 from ..core.srt import write_srt
+from ..core.updater import ReleaseInfo, UpdateCheckResult, UpdateStatus, normalize_version
 from ..models import (
     BatchItemStatus,
     NormalizedRect,
@@ -28,12 +30,16 @@ from ..models import (
     RoiRole,
     SubtitleEntry,
     VideoMeta,
+    clone_rois,
+    default_rois,
+    is_default_rois,
     resolve_cpu_threads,
 )
 from .batch_panel import BatchQueuePanel
 from .settings_dialog import SettingsDialog
 from .subtitle_table import SubtitleTableWidget
 from .theme import apply_theme
+from .update_dialog import UpdateCheckController, UpdateDialog
 from .video_player import VideoPlayerWidget
 from .worker import BatchOcrWorker, FrameTestWorker, SingleOcrWorker
 
@@ -108,7 +114,11 @@ class DurationTimeEdit(QtWidgets.QTimeEdit):
 class MainWindow(QtWidgets.QMainWindow):
     """SubtitleOCR desktop main window."""
 
-    def __init__(self, check_ffmpeg_on_start: bool = True) -> None:
+    def __init__(
+        self,
+        check_ffmpeg_on_start: bool = True,
+        check_updates_on_start: bool = False,
+    ) -> None:
         super().__init__()
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
         self.resize(1340, 840)
@@ -121,7 +131,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self._batch_worker: BatchOcrWorker | None = None
         self._test_worker: FrameTestWorker | None = None
         self._current_meta: VideoMeta | None = None
+        self._rois_dirty: bool = False
         self._syncing_quick_ocr = False
+        self._available_update: ReleaseInfo | None = None
+        self._update_controller = UpdateCheckController(parent=self)
+        self._update_controller.checkCompleted.connect(self._on_update_check_completed)
 
         self._build_ui()
         self._connect_signals()
@@ -129,6 +143,11 @@ class MainWindow(QtWidgets.QMainWindow):
 
         if check_ffmpeg_on_start:
             QtCore.QTimer.singleShot(150, self._check_ffmpeg_startup)
+        if check_updates_on_start and self.config.auto_check_updates:
+            QtCore.QTimer.singleShot(
+                UPDATE_CHECK_STARTUP_DELAY_MS,
+                self._start_silent_update_check,
+            )
 
     def _build_ui(self) -> None:
         # Top toolbar
@@ -179,6 +198,17 @@ class MainWindow(QtWidgets.QMainWindow):
         spacer = QtWidgets.QWidget()
         spacer.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Preferred)
         tb.addWidget(spacer)
+
+        self.btn_update_available = QtWidgets.QPushButton()
+        self.btn_update_available.setObjectName("updateBadgeBtn")
+        self.btn_update_available.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self.btn_update_available.setCursor(QtGui.QCursor(QtCore.Qt.CursorShape.PointingHandCursor))
+        self.btn_update_available.setToolTip("点击查看新版本更新内容与下载方式")
+        self.btn_update_available.clicked.connect(lambda: self.open_update_dialog())
+        self.act_update_available = tb.addWidget(self.btn_update_available)
+        self.act_update_available.setVisible(False)
+        self.btn_update_available.setVisible(False)
+
         tb.addAction(self.act_settings)
 
         # Central 2-pane splitter
@@ -407,8 +437,15 @@ class MainWindow(QtWidgets.QMainWindow):
         else:
             self.lbl_backend_badge.setToolTip(active_backend)
 
+    def _save_config_quietly(self) -> None:
+        try:
+            save_config(self.config)
+            self._rois_dirty = False
+        except OSError:
+            pass
+
     def _restore_initial_state(self) -> None:
-        self.player_widget.set_rois(self.config.last_rois)
+        self.player_widget.reset_rois_to_default(emit_signal=False)
         self._sync_quick_ocr_controls()
         self._refresh_ffmpeg_badge()
         self._refresh_backend_badge()
@@ -447,19 +484,13 @@ class MainWindow(QtWidgets.QMainWindow):
         else:
             self._ocr_engine = None
         self._refresh_backend_badge()
-        try:
-            save_config(self.config)
-        except OSError:
-            pass
+        self._save_config_quietly()
 
     def _on_quick_conf_changed(self, value: float) -> None:
         if self._syncing_quick_ocr:
             return
         self.config.ocr_settings.min_confidence = round(float(value), 2)
-        try:
-            save_config(self.config)
-        except OSError:
-            pass
+        self._save_config_quietly()
 
     def _refresh_ffmpeg_badge(self) -> Path | None:
         ff = find_ffmpeg(self.config.custom_ffmpeg_path)
@@ -530,10 +561,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if not directory.is_dir():
             return
         self.config.last_video_dir = str(directory)
-        try:
-            save_config(self.config)
-        except OSError:
-            pass
+        self._save_config_quietly()
 
     def _on_open_video_dialog(self) -> None:
         exts = " ".join(f"*{ext}" for ext in VIDEO_EXTENSIONS)
@@ -579,8 +607,22 @@ class MainWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.critical(self, "打开视频失败", str(exc))
             return False
 
+        if self._rois_dirty:
+            self._save_config_quietly()
+
         self._current_meta = meta
-        rois = override_rois if override_rois is not None else self.config.last_rois
+        if override_rois is not None:
+            rois = clone_rois(override_rois)
+            roi_source = "独立字幕框"
+        else:
+            remembered = self.config.get_video_rois(video_path, touch=True)
+            if remembered is not None:
+                rois = remembered
+                self._rois_dirty = True
+                roi_source = "已恢复上次字幕框"
+            else:
+                rois = default_rois()
+                roi_source = "默认字幕框"
         self.player_widget.load_video(meta, rois=rois)
         if meta.duration_sec > 0:
             dur_sec = min(
@@ -606,7 +648,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.progress_bar.setValue(0)
         self.lbl_stage.setText("就绪")
         self.statusBar().showMessage(
-            f"已加载：{video_path.name} ({meta.width}x{meta.height}, {meta.fps:.2f} fps, {meta.duration_sec:.1f}s)"
+            f"已加载：{video_path.name} ({meta.width}x{meta.height}, {meta.fps:.2f} fps, {meta.duration_sec:.1f}s) · {roi_source}"
         )
         return True
 
@@ -628,9 +670,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.batch_panel.set_running(busy)
 
     def _on_rois_changed(self, rois: dict[RoiRole, NormalizedRect]) -> None:
-        self.config.last_rois = {
-            (r if isinstance(r, RoiRole) else RoiRole(r)): rect for r, rect in rois.items()
-        }
+        if self._current_meta is None:
+            return
+        if is_default_rois(rois):
+            if self.config.clear_video_rois(self._current_meta.path):
+                self._save_config_quietly()
+            return
+        self.config.set_video_rois(self._current_meta.path, rois)
+        self._rois_dirty = True
 
     def _on_entries_count_changed(self, count: int) -> None:
         self.right_tabs.setTabText(0, f"识别结果 ({count})")
@@ -722,6 +769,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if RoiRole.MAIN not in rois:
             QtWidgets.QMessageBox.warning(self, "缺少框选区域", "请先在画面上框选主字幕区域。")
             return
+        if self._rois_dirty:
+            self._save_config_quietly()
 
         settings = copy.deepcopy(self.config.ocr_settings)
         settings.start_sec, settings.end_sec = self._resolve_ocr_range_seconds()
@@ -799,6 +848,8 @@ class MainWindow(QtWidgets.QMainWindow):
         ]
         if not pending:
             pending = list(enumerate(items))
+        if self._rois_dirty:
+            self._save_config_quietly()
 
         for idx, _ in pending:
             self.batch_panel.update_item_state(idx, BatchItemStatus.PENDING, 0.0)
@@ -867,7 +918,7 @@ class MainWindow(QtWidgets.QMainWindow):
         item = self.batch_panel.item_at(idx)
         if item is None:
             return
-        item.custom_rois = dict(self.player_widget.rois())
+        item.custom_rois = clone_rois(self.player_widget.rois())
         self.batch_panel.refresh_row_labels()
         self.statusBar().showMessage(f"已将当前框选比例保存给：{item.video_path.name}")
 
@@ -900,9 +951,87 @@ class MainWindow(QtWidgets.QMainWindow):
         write_srt(entries, out_path)
         self.statusBar().showMessage(f"已导出 SRT：{out_path}")
 
+    def _start_silent_update_check(self) -> None:
+        if not self.config.auto_check_updates:
+            return
+        self._update_controller.start_check(
+            current_version=APP_VERSION,
+            etag=self.config.update_check_etag,
+            cached_release=self.config.cached_latest_release,
+            manual=False,
+        )
+
+    def _set_available_update(self, release: ReleaseInfo | None) -> None:
+        self._available_update = release
+        if release is None:
+            self.btn_update_available.clearFocus()
+            self.act_update_available.setVisible(False)
+            self.btn_update_available.setVisible(False)
+            self.btn_update_available.setText("")
+            return
+        self.btn_update_available.setText(f"发现新版本 v{release.version}")
+        self.act_update_available.setVisible(True)
+        self.btn_update_available.setVisible(True)
+
+    def _on_update_version_ignored(self, version: str) -> None:
+        self.config.ignored_update_version = normalize_version(version)
+        self._set_available_update(None)
+        self._save_config_quietly()
+
+    def _apply_update_result(self, result: UpdateCheckResult, *, is_manual: bool) -> None:
+        if result.checked_at > 0:
+            self.config.last_update_check_ts = result.checked_at
+
+        if result.status == UpdateStatus.ERROR:
+            if result.checked_at > 0:
+                self._save_config_quietly()
+            return
+
+        if not result.from_cache:
+            self.config.update_check_etag = result.etag
+            if result.release is not None:
+                self.config.cached_latest_release = result.release.to_dict()
+            elif not result.etag:
+                self.config.cached_latest_release = None
+        elif result.etag:
+            self.config.update_check_etag = result.etag
+
+        if result.status == UpdateStatus.UPDATE_AVAILABLE and result.release is not None:
+            ignored = normalize_version(self.config.ignored_update_version)
+            if not is_manual and ignored == result.release.version:
+                self._set_available_update(None)
+            else:
+                self._set_available_update(result.release)
+                if not is_manual and not self._is_busy():
+                    self.statusBar().showMessage(
+                        f"发现新版本 v{result.release.version}，点击右上角查看详情",
+                        8000,
+                    )
+        else:
+            self._set_available_update(None)
+
+        self._save_config_quietly()
+
+    @QtCore.Slot(object, bool)
+    def _on_update_check_completed(self, result: UpdateCheckResult, is_manual: bool) -> None:
+        self._apply_update_result(result, is_manual=is_manual)
+
+    def open_update_dialog(self, release: ReleaseInfo | None = None) -> None:
+        target = release or self._available_update
+        if target is None:
+            return
+        dlg = UpdateDialog(target, current_version=APP_VERSION, parent=self)
+        dlg.exec()
+        if dlg.ignored_requested:
+            self._on_update_version_ignored(target.version)
+
     def open_settings_dialog(self) -> None:
         backend = self._current_backend_status_text()
         dlg = SettingsDialog(self.config, active_backend=backend, parent=self)
+        dlg.updateCheckFinished.connect(
+            lambda res: self._apply_update_result(res, is_manual=True)
+        )
+        dlg.updateVersionIgnored.connect(self._on_update_version_ignored)
         if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted:
             old_gpu = self.config.ocr_settings.use_gpu
             old_variant = self.config.ocr_settings.model_variant
@@ -910,10 +1039,7 @@ class MainWindow(QtWidgets.QMainWindow):
             old_theme = self.config.theme_mode
             self.config = dlg.result_config()
             self._sync_quick_ocr_controls()
-            try:
-                save_config(self.config)
-            except OSError:
-                pass
+            self._save_config_quietly()
             self._refresh_ffmpeg_badge()
 
             if self.config.theme_mode != old_theme:
@@ -956,13 +1082,11 @@ class MainWindow(QtWidgets.QMainWindow):
         event.acceptProposedAction()
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        self._update_controller.cancel()
         self.player_widget.stop_playback()
         self.cancel_active_ocr()
         for worker in (self._single_worker, self._batch_worker, self._test_worker):
             if worker is not None and worker.isRunning():
                 worker.wait(3000)
-        try:
-            save_config(self.config)
-        except OSError:
-            pass
+        self._save_config_quietly()
         super().closeEvent(event)

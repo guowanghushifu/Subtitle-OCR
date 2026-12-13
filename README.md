@@ -81,7 +81,7 @@ bash scripts/build_macos.sh
 
 构建完成后产出：
 - `dist/SubtitleOCR.app`
-- `dist/SubtitleOCR-v<version>-macOS-arm64.dmg`（例如 `dist/SubtitleOCR-v0.1.4-macOS-arm64.dmg`）
+- `dist/SubtitleOCR-v<version>-macOS-arm64.dmg`
 
 可通过以下命令验证打包产物在完全离线环境下的模型加载与推理状态：
 
