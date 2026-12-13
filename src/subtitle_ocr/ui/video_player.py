@@ -10,10 +10,16 @@ import numpy as np
 from PySide6 import QtCore, QtGui, QtMultimedia, QtMultimediaWidgets, QtWidgets
 
 from ..constants import DEFAULT_TOP_NOTE_ROI
-from ..core.ffmpeg import extract_single_frame
+from ..core.ffmpeg import build_hdr_to_sdr_lut, extract_single_frame
 from ..core.power_sleep import DisplaySleepInhibitor
 from ..core.srt import format_srt_timestamp
 from ..models import NormalizedRect, RoiRole, SubtitleEntry, VideoMeta, default_main_roi
+from .hdr_tonemap import (
+    convert_hdr_video_frame_to_rgb,
+    is_hdr_video_frame,
+    presentation_size_for_frame,
+    rgb_to_qimage,
+)
 from .roi_overlay import RoiOverlayItem
 from .subtitle_overlay import (
     DEFAULT_SUBTITLE_OVERLAY_FONT_SIZE,
@@ -38,6 +44,50 @@ def _qimage_to_bgr(image: QtGui.QImage) -> np.ndarray | None:
     arr = np.frombuffer(ptr, dtype=np.uint8).reshape((height, converted.bytesPerLine() // 4, 4))
     rgba = arr[:, :width, :]
     return cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR)
+
+
+class _SdrFrameItem(QtWidgets.QGraphicsItem):
+    """Graphics item rendering tone-mapped SDR QImage frames inside VideoCanvasView."""
+
+    def __init__(self, parent: QtWidgets.QGraphicsItem | None = None) -> None:
+        super().__init__(parent)
+        self._size = QtCore.QSizeF(1280.0, 720.0)
+        self._image = QtGui.QImage()
+        self.setAcceptedMouseButtons(QtCore.Qt.MouseButton.NoButton)
+
+    def set_size(self, size: QtCore.QSizeF) -> None:
+        self.prepareGeometryChange()
+        self._size = QtCore.QSizeF(size)
+        self.update()
+
+    def set_image(self, image: QtGui.QImage) -> None:
+        self._image = image
+        self.update()
+
+    def clear(self) -> None:
+        self._image = QtGui.QImage()
+        self.update()
+
+    def boundingRect(self) -> QtCore.QRectF:
+        return QtCore.QRectF(0.0, 0.0, self._size.width(), self._size.height())
+
+    def paint(
+        self,
+        painter: QtGui.QPainter,
+        option: QtWidgets.QStyleOptionGraphicsItem,
+        widget: QtWidgets.QWidget | None = None,
+    ) -> None:
+        del option, widget
+        if self._image.isNull():
+            return
+        rect = self.boundingRect()
+        img_size = QtCore.QSizeF(self._image.size())
+        if img_size.isEmpty() or rect.isEmpty():
+            return
+        scaled = img_size.scaled(rect.size(), QtCore.Qt.AspectRatioMode.KeepAspectRatio)
+        target = QtCore.QRectF(0.0, 0.0, scaled.width(), scaled.height())
+        target.moveCenter(rect.center())
+        painter.drawImage(target, self._image)
 
 
 class VideoCanvasView(QtWidgets.QGraphicsView):
@@ -66,6 +116,12 @@ class VideoCanvasView(QtWidgets.QGraphicsView):
         self.video_item.setSize(self._video_size)
         self.video_item.setZValue(0.0)
         self._scene.addItem(self.video_item)
+
+        self._sdr_frame_item = _SdrFrameItem()
+        self._sdr_frame_item.set_size(self._video_size)
+        self._sdr_frame_item.setZValue(0.0)
+        self._sdr_frame_item.setVisible(False)
+        self._scene.addItem(self._sdr_frame_item)
 
         self._placeholder = QtWidgets.QGraphicsSimpleTextItem("拖入视频文件或点击「打开视频」开始")
         font = QtGui.QFont()
@@ -104,12 +160,30 @@ class VideoCanvasView(QtWidgets.QGraphicsView):
     def set_placeholder_visible(self, visible: bool) -> None:
         self._placeholder.setVisible(visible)
 
+    def set_sdr_preview_image(self, image: QtGui.QImage) -> None:
+        self._sdr_frame_item.set_image(image)
+        if not self._sdr_frame_item.isVisible():
+            self._sdr_frame_item.setVisible(True)
+        if self.video_item.isVisible():
+            self.video_item.setVisible(False)
+
+    def clear_sdr_preview_image(self) -> None:
+        self._sdr_frame_item.clear()
+        if self._sdr_frame_item.isVisible():
+            self._sdr_frame_item.setVisible(False)
+        if not self.video_item.isVisible():
+            self.video_item.setVisible(True)
+
+    def is_sdr_preview_active(self) -> bool:
+        return self._sdr_frame_item.isVisible()
+
     def set_video_dimensions(self, width: int, height: int) -> None:
         w = float(max(16, width))
         h = float(max(16, height))
         self._video_size = QtCore.QSizeF(w, h)
         self._scene.setSceneRect(QtCore.QRectF(0.0, 0.0, w, h))
         self.video_item.setSize(self._video_size)
+        self._sdr_frame_item.set_size(self._video_size)
         for item in self._roi_items.values():
             item.set_scene_size(self._video_size)
         self._sync_subtitle_anchors()
@@ -347,7 +421,10 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         self.player.setAudioOutput(self.audio_output)
 
         self.canvas = VideoCanvasView(self)
-        self.player.setVideoOutput(self.canvas.video_item)
+        self._video_sink = QtMultimedia.QVideoSink(self)
+        self._last_hdr_frame: QtMultimedia.QVideoFrame | None = None
+        self._last_hdr_size = QtCore.QSizeF()
+        self.player.setVideoSink(self._video_sink)
 
         self._build_ui()
         self._connect_signals()
@@ -492,6 +569,7 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         self.canvas.selectedRoleChanged.connect(self._on_selected_role_changed)
         self.canvas.drawModeFinished.connect(self._on_draw_finished)
         self.canvas.video_item.nativeSizeChanged.connect(self._on_native_size_changed)
+        self._video_sink.videoFrameChanged.connect(self._on_video_frame_changed)
 
         self.btn_play.clicked.connect(self.toggle_play)
         self.btn_back_5s.clicked.connect(lambda: self.seek_relative_ms(-5000))
@@ -530,6 +608,9 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         self.player.stop()
         self._subtitle_timer.stop()
         self._last_pos_ms = 0
+        self._last_hdr_frame = None
+        self._last_hdr_size = QtCore.QSizeF()
+        self.canvas.clear_sdr_preview_image()
         self.clear_subtitles()
         self._sync_default_audio_output()
         self.player.setSource(QtCore.QUrl.fromLocalFile(str(meta.path)))
@@ -749,8 +830,60 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         self._last_pos_ms = pos_ms
         self._update_subtitle_overlay(pos_ms)
 
+    def _hdr_fallback_transfer(self) -> str:
+        if self._video_meta is not None and self._video_meta.is_hdr:
+            return self._video_meta.color_transfer
+        return ""
+
+    def _on_video_frame_changed(self, frame: QtMultimedia.QVideoFrame) -> None:
+        if not frame.isValid():
+            self._last_hdr_frame = None
+            self._last_hdr_size = QtCore.QSizeF()
+            self.canvas.clear_sdr_preview_image()
+            target_sink = self.canvas.video_item.videoSink()
+            if target_sink is not None:
+                target_sink.setVideoFrame(frame)
+            return
+
+        fallback_transfer = self._hdr_fallback_transfer()
+        if is_hdr_video_frame(frame, fallback_transfer):
+            rgb = convert_hdr_video_frame_to_rgb(
+                frame,
+                fallback_transfer=fallback_transfer,
+                max_width=1280,
+            )
+            if rgb is not None:
+                self._last_hdr_frame = frame
+                pres_size = presentation_size_for_frame(frame)
+                if (
+                    pres_size.width() > 0
+                    and pres_size.height() > 0
+                    and pres_size != self._last_hdr_size
+                ):
+                    self._last_hdr_size = pres_size
+                    self._on_native_size_changed(pres_size)
+                self.canvas.set_sdr_preview_image(rgb_to_qimage(rgb))
+                return
+
+        self._last_hdr_frame = None
+        self._last_hdr_size = QtCore.QSizeF()
+        if self.canvas.is_sdr_preview_active():
+            self.canvas.clear_sdr_preview_image()
+        target_sink = self.canvas.video_item.videoSink()
+        if target_sink is not None:
+            target_sink.setVideoFrame(frame)
+
     def grab_current_frame_bgr(self) -> np.ndarray | None:
         """Capture current video frame via QVideoSink, falling back to FFmpeg if needed."""
+        if self._last_hdr_frame is not None and self._last_hdr_frame.isValid():
+            rgb = convert_hdr_video_frame_to_rgb(
+                self._last_hdr_frame,
+                fallback_transfer=self._hdr_fallback_transfer(),
+                max_width=None,
+            )
+            if rgb is not None:
+                return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+
         sink = self.canvas.video_item.videoSink()
         if sink is not None:
             vframe = sink.videoFrame()
@@ -761,11 +894,17 @@ class VideoPlayerWidget(QtWidgets.QWidget):
                     return bgr
 
         if self._video_meta is not None and self._ffmpeg_path is not None:
+            hdr_lut = (
+                build_hdr_to_sdr_lut(self._video_meta.color_transfer)
+                if self._video_meta.is_hdr
+                else None
+            )
             return extract_single_frame(
                 video_path=self._video_meta.path,
                 timestamp_sec=self.current_position_sec(),
                 ffmpeg_path=self._ffmpeg_path,
                 frame_size=(self._video_meta.width, self._video_meta.height),
+                hdr_lut=hdr_lut,
             )
         return None
 
@@ -877,6 +1016,9 @@ class VideoPlayerWidget(QtWidgets.QWidget):
     def stop_playback(self) -> None:
         self.player.stop()
         self._subtitle_timer.stop()
+        self._last_hdr_frame = None
+        self._last_hdr_size = QtCore.QSizeF()
+        self.canvas.clear_sdr_preview_image()
         self._sleep_inhibitor.release()
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
