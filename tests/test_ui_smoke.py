@@ -88,8 +88,8 @@ def test_batch_panel_and_settings_dialog(qapp: QtWidgets.QApplication, tmp_path:
     assert panel.items()[0].output_srt_path == v1.with_suffix(".srt")
 
     cfg = AppConfig()
-    assert APP_VERSION == "0.1.3"
-    assert __version__ == "0.1.3"
+    assert APP_VERSION == "0.1.4"
+    assert __version__ == "0.1.4"
     assert cfg.ocr_settings.model_variant == "medium"
     assert cfg.ocr_settings.min_confidence == 0.95
     assert cfg.ocr_settings.similarity_threshold == 0.90

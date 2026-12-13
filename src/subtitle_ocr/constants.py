@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 APP_NAME = "SubtitleOCR"
-APP_VERSION = "0.1.3"
+APP_VERSION = "0.1.4"
 APP_ORGANIZATION = "SubtitleOCR"
 
 OCR_MODEL_VARIANTS: tuple[str, ...] = ("small", "medium")
