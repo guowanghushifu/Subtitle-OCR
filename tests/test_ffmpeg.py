@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from subtitle_ocr.core.ffmpeg import (
+    _resolve_window_grid_step,
     apply_hdr_lut,
     build_hdr_to_sdr_lut,
     extract_single_frame,
@@ -423,6 +424,7 @@ def test_stream_roi_frames_sharded_ordered_unordered_and_cancel(tmp_path: Path) 
     assert len(sharded_ordered) == 30
     assert [idx for idx, _, _ in sharded_ordered] == list(range(30))
     for (idx, ts, frame_map), (base_ts, base_map) in zip(sharded_ordered, baseline, strict=True):
+        assert ts == base_ts
         assert ts == pytest.approx(base_ts, abs=1e-6)
         assert ts == pytest.approx((idx + 0.5) * 0.2, abs=1e-6)
         assert frame_map[RoiRole.MAIN].shape == base_map[RoiRole.MAIN].shape == (60, 200, 3)
@@ -787,3 +789,94 @@ def test_extract_window_frames_keep_ranges(tmp_path: Path) -> None:
     for (got_ts, got_arr), (exp_ts, exp_arr) in zip(kept_frames, expected, strict=True):
         assert got_ts == pytest.approx(exp_ts, abs=1e-9)
         assert np.array_equal(got_arr, exp_arr)
+
+
+def test_resolve_window_grid_step_standard_framerates() -> None:
+    assert _resolve_window_grid_step(24000 / 1001, 24000 / 1001) == 1
+    assert _resolve_window_grid_step(24.0, 24.0) == 1
+    assert _resolve_window_grid_step(25.0, 25.0) == 1
+    assert _resolve_window_grid_step(30000 / 1001, 25.0) == 5
+    assert _resolve_window_grid_step(30.0, 25.0) == 5
+    assert _resolve_window_grid_step(50.0, 25.0) == 1
+    assert _resolve_window_grid_step(60000 / 1001, 25.0) == 5
+    assert _resolve_window_grid_step(60.0, 25.0) == 5
+    assert _resolve_window_grid_step(10.0, 15.0) == 3
+    # Beat cadence larger than 0.25s falls back to 1
+    assert _resolve_window_grid_step(29.0, 25.0) == 1
+
+
+def test_extract_window_frames_chunk_start_invariance_all_framerates(tmp_path: Path) -> None:
+    ff = find_ffmpeg()
+    assert ff is not None, "ffmpeg must be installed locally for ffmpeg tests"
+
+    w, h = 32, 32
+    crop = (0, 0, w, h)
+    specs = [
+        ("23.976", "24000/1001", 24000 / 1001),
+        ("24", "24", 24.0),
+        ("25", "25", 25.0),
+        ("30", "30", 30.0),
+        ("60", "60", 60.0),
+    ]
+    for label, rate_str, fps_val in specs:
+        n_src = int(round(4.0 * fps_val))
+        vid = tmp_path / f"invariance_{label}.mp4"
+        proc = subprocess.Popen(
+            [
+                str(ff),
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "bgr24",
+                "-s",
+                f"{w}x{h}",
+                "-r",
+                rate_str,
+                "-i",
+                "-",
+                "-c:v",
+                "libx264rgb",
+                "-crf",
+                "0",
+                "-g",
+                "24",
+                str(vid),
+            ],
+            stdin=subprocess.PIPE,
+        )
+        assert proc.stdin is not None
+        for idx in range(n_src):
+            frame = np.zeros((h, w, 3), dtype=np.uint8)
+            frame[:, :, 0] = idx % 256
+            frame[:, :, 1] = (idx // 256) % 256
+            frame[:, :, 2] = 128
+            proc.stdin.write(frame.tobytes())
+        proc.stdin.close()
+        assert proc.wait() == 0
+
+        meta = probe_video(vid, ff)
+        frames_a = extract_window_frames(
+            video_path=vid,
+            meta=meta,
+            crop_rect=crop,
+            start_sec=0.0,
+            end_sec=3.6,
+            ffmpeg_path=ff,
+        )
+        frames_b = extract_window_frames(
+            video_path=vid,
+            meta=meta,
+            crop_rect=crop,
+            start_sec=1.23,
+            end_sec=3.6,
+            ffmpeg_path=ff,
+        )
+        ov_a = [(ts, arr) for ts, arr in frames_a if 1.5 <= ts <= 3.2]
+        ov_b = [(ts, arr) for ts, arr in frames_b if 1.5 <= ts <= 3.2]
+        assert len(ov_a) == len(ov_b) >= 35, f"Unexpected overlap count at {label}fps"
+        assert [ts for ts, _ in ov_a] == [ts for ts, _ in ov_b], f"Timestamp drift at {label}fps"
+        for (_, arr_a), (_, arr_b) in zip(ov_a, ov_b, strict=True):
+            assert np.array_equal(arr_a, arr_b), f"Frame content mismatch at {label}fps"

@@ -608,3 +608,55 @@ def test_compute_consensus_line_boxes_dedups_cross_band_and_same_band_overlaps()
     assert len(stacked_res) == 3
     assert stacked_res[0].band_idx == 0
     assert stacked_res[1].x2 < 300 and stacked_res[2].x1 > 550
+
+
+def test_synthesize_views_single_sort_parity_odd_and_even_and_lazy_align() -> None:
+    rng = np.random.default_rng(123)
+    line_box = ConsensusLineBox(band_idx=0, line_order=0, x1=4, y1=4, x2=124, y2=44, polarity="light")
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+
+    for k in (3, 4, 5, 6, 7, 8):
+        frames = [rng.integers(0, 256, size=(52, 132, 3), dtype=np.uint8) for _ in range(k)]
+        # Add static white strokes so quality & spread behave realistically
+        for f in frames:
+            cv2.putText(f, "ABC", (20, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (250, 250, 250), 2)
+
+        alv = synthesize_aligned_line_views(frames, line_box, max_frames=k)
+        assert alv.has_cleaned_view is True
+
+        crops = [f[4:44, 4:124] for f in frames]
+        stack = np.stack(crops, axis=0)
+        ref_med = np.median(stack, axis=0).astype(np.uint8)
+        ref_p80 = np.percentile(stack, 80, axis=0)
+        ref_p20 = np.percentile(stack, 20, axis=0)
+        ref_spread = np.max(ref_p80 - ref_p20, axis=-1).astype(np.float32)
+        ref_alpha = np.clip((36.0 - ref_spread) / 22.0, 0.0, 1.0).astype(np.float32)
+        ref_alpha = cv2.dilate(ref_alpha, kernel)
+        ref_alpha = cv2.GaussianBlur(ref_alpha, (3, 3), 0)[..., None]
+        ref_clean = np.clip(
+            np.rint(ref_alpha * ref_med.astype(np.float32) + (1.0 - ref_alpha) * 28.0),
+            0,
+            255,
+        ).astype(np.uint8)
+
+        assert np.array_equal(alv.views[1], ref_med)
+        assert int(np.max(np.abs(alv.views[0].astype(np.int16) - ref_clean.astype(np.int16)))) <= 1
+
+    # Lazy no-move path in _align_ctc_probs_to_anchor preserves exact values without mutating inputs
+    chars = ["blank", "A", "B", " "]
+    c2i = {c: i for i, c in enumerate(chars)}
+    p0 = _build_sparse_ctc_probs(c2i, len(chars), {2: "A", 6: "B"}, 10)
+    p1 = _build_sparse_ctc_probs(c2i, len(chars), {2: "A", 6: "B"}, 10)
+    p1_orig = p1.copy()
+    aligned_nomove = _align_ctc_probs_to_anchor([p0, p1], 10, [0.5, 0.5])
+    assert np.array_equal(aligned_nomove[0], p0)
+    assert np.array_equal(aligned_nomove[1], p1_orig)
+    assert np.array_equal(p1, p1_orig)
+
+    # Moved-peaks path aligns shifted peak without mutating input array
+    p2 = _build_sparse_ctc_probs(c2i, len(chars), {3: "A", 6: "B"}, 10)
+    p2_orig = p2.copy()
+    aligned_moved = _align_ctc_probs_to_anchor([p0, p2], 10, [0.5, 0.5])
+    assert int(aligned_moved[1][2].argmax()) == c2i["A"]
+    assert int(aligned_moved[1][3].argmax()) == 0
+    assert np.array_equal(p2, p2_orig)

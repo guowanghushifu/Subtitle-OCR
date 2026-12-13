@@ -13,8 +13,10 @@ from subtitle_ocr.core.visual_tracker import (
     VisualFrameRecord,
     build_stroke_template,
     compute_visual_continuity,
+    compute_window_gradients,
     extract_compact_gradients,
     refine_boundary_changepoint,
+    score_gradients_against_template,
     score_window_against_template,
     segment_visual_events,
 )
@@ -408,3 +410,35 @@ def test_bilingual_companion_band_moving_background_preserves_continuity() -> No
     gx2, gy2 = extract_compact_gradients(img2)
     rec2 = VisualFrameRecord(2, 0.4, pm2, gx2, gy2, bb2)
     assert compute_visual_continuity(rec1, rec2).same_cue is False
+
+
+def test_precomputed_window_gradients_exact_parity_with_score_window() -> None:
+    img_a, bb_a, _ = _render_roi_with_text([("哪个是减盐的酱油啊", 54, (255, 255, 255), None)])
+    img_b, bb_b, _ = _render_roi_with_text([("前面有家咖啡店", 54, (255, 255, 255), None)])
+    img_blank = np.full((160, 1024, 3), 24, dtype=np.uint8)
+    img_empty = np.zeros((0, 0, 3), dtype=np.uint8)
+
+    tmpl_a = build_stroke_template([img_a, img_a, img_a], bb_a[0])
+    tmpl_b = build_stroke_template([img_b, img_b, img_b], bb_b[0])
+    assert tmpl_a is not None and tmpl_b is not None
+
+    win = [
+        (0.00, img_blank),
+        (0.04, img_a),
+        (0.08, img_empty),
+        (0.12, img_b),
+        (0.16, img_blank),
+    ]
+    grads = compute_window_gradients(win, grad_size=tmpl_a[0].shape[:2])
+    assert grads[2] is None
+
+    pre_a = score_gradients_against_template(grads, tmpl_a)
+    pre_b = score_gradients_against_template(grads, tmpl_b)
+    ref_a = score_window_against_template(win, tmpl_a)
+    ref_b = score_window_against_template(win, tmpl_b)
+    assert np.array_equal(pre_a, ref_a)
+    assert np.array_equal(pre_b, ref_b)
+    assert np.array_equal(
+        score_gradients_against_template(grads, None),
+        score_window_against_template(win, None),
+    )

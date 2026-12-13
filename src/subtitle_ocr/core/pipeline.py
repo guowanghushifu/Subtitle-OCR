@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import os
 import queue
 import threading
 from collections import deque
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -31,7 +32,13 @@ from .box_filter import (
     join_same_line_segments,
     profile_matched_min_confidence,
 )
-from .coreml_static import PreparedDetItem, decode_ctc_with_spaces
+from .coreml_static import (
+    REC_IMG_HEIGHT,
+    REC_WIDTH_BUCKETS,
+    PreparedDetItem,
+    decode_ctc_with_spaces,
+    select_rec_width_bucket,
+)
 from .ffmpeg import (
     build_hdr_to_sdr_lut,
     extract_single_frame,
@@ -65,8 +72,10 @@ from .visual_tracker import (
     VisualFrameRecord,
     VisualSubtitleEvent,
     build_stroke_template,
+    compute_window_gradients,
     extract_compact_gradients,
     refine_boundary_changepoint,
+    score_gradients_against_template,
     score_window_against_template,
     segment_visual_events,
 )
@@ -76,15 +85,54 @@ LiveEntryCallback = Callable[[SubtitleEntry], None]
 
 _EMPTY_F32 = np.empty(0, dtype=np.float32)
 _STAGE2_WORKERS = 4
-_STAGE2_PREFETCH = 4
+_STAGE2_PREFETCH = 6
 _STAGE2_COALESCE_GAP_SEC = 2.5
-_STAGE2_MAX_CHUNK_SPAN_SEC = 10.0
+_STAGE2_MAX_CHUNK_SPAN_SEC = 16.0
 _STAGE2_MAX_KEPT_BYTES = 128 * 1024 * 1024
 _STAGE2_MAX_FPS = 25.0
 _AMBIGUOUS_MARGIN_THRESH = 0.15
 _STAGE3_EVENT_CHUNK = 64
 _STAGE3_REC_BATCH_CHUNK = 1024
+_STAGE3_REC_SUB_BATCH = 256
 _STAGE3_AMB_CROP_CHUNK = 256
+_FRAME_MATCH_TIE_EPS_SEC = 1e-6
+
+
+def _select_nearest_frame_index(
+    frame_ts_arr: np.ndarray,
+    target_t: float,
+    tie_eps: float = _FRAME_MATCH_TIE_EPS_SEC,
+) -> int:
+    """Select index of frame closest to ``target_t``; break ties deterministically toward earlier timestamp."""
+    dists = np.abs(frame_ts_arr - float(target_t))
+    min_dist = float(np.min(dists))
+    tied = np.flatnonzero(dists <= min_dist + tie_eps)
+    if tied.size == 1:
+        return int(tied[0])
+    best_sub = int(np.argmin(frame_ts_arr[tied]))
+    return int(tied[best_sub])
+
+
+def _resolve_stage2_max_kept_bytes() -> int:
+    """Scale Stage 2 per-chunk kept frame budget with physical RAM."""
+    try:
+        total_ram = int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_PHYS_PAGES"))
+        if total_ram >= 16 * 1024 * 1024 * 1024:
+            return 384 * 1024 * 1024
+    except (AttributeError, OSError, ValueError):
+        pass
+    return 192 * 1024 * 1024
+
+
+def _predict_crop_rec_bucket(crop: np.ndarray | None) -> int:
+    """Predict static recognition width bucket for a crop without resizing it."""
+    if crop is None or crop.size == 0 or crop.ndim < 2:
+        return REC_WIDTH_BUCKETS[0]
+    ch, cw = crop.shape[:2]
+    if ch <= 0 or cw <= 0:
+        return REC_WIDTH_BUCKETS[0]
+    resized_w = max(1, int(math.ceil(REC_IMG_HEIGHT * (cw / float(ch)))))
+    return select_rec_width_bucket(resized_w)
 
 # Legacy mock-pipeline Stage 2 constants
 _LEGACY_STAGE2_COALESCE_GAP_SEC = 3.5
@@ -1038,6 +1086,8 @@ class SubtitleOcrPipeline:
         _, _, roi_w, roi_h = crop_rect
         frame_bytes = max(1, roi_w * roi_h * 3)
         target_fps = max(15.0, min(_STAGE2_MAX_FPS, float(meta.fps or 25.0)))
+        max_kept_bytes = _resolve_stage2_max_kept_bytes()
+        int_keep_half = max(0.03, 0.75 / target_fps)
 
         # Collect raw intervals (start, end, keep_start, keep_end, kind, payload)
         raw_intervals: list[tuple[float, float, float, float, str, Any]] = []
@@ -1047,8 +1097,8 @@ class SubtitleOcrPipeline:
             for t in ev.interior_timestamps:
                 ws = max(safe_start, min(t - 0.05, max_end - 0.11))
                 we = min(max_end, max(t + 0.06, ws + 0.11))
-                ks = max(safe_start, float(t) - 0.08)
-                ke = min(max_end, float(t) + 0.08)
+                ks = max(safe_start, float(t) - int_keep_half)
+                ke = min(max_end, float(t) + int_keep_half)
                 if we > ws + 0.01 and ke >= ks:
                     raw_intervals.append((ws, we, ks, ke, "int", (idx, float(t))))
 
@@ -1153,7 +1203,7 @@ class SubtitleOcrPipeline:
 
         raw_intervals.sort(key=lambda item: (item[0], item[1]))
         chunks: list[_V2FetchChunk] = []
-        last_interior_chunk: dict[int, int] = {}
+        int_chunk_sets: dict[int, set[int]] = {}
         bt_ref_count: dict[int, int] = {}
 
         cur_chunk: _V2FetchChunk | None = None
@@ -1177,7 +1227,7 @@ class SubtitleOcrPipeline:
                 if (
                     ws - cur_chunk.end_sec <= _STAGE2_COALESCE_GAP_SEC
                     and (new_end - new_start) <= _STAGE2_MAX_CHUNK_SPAN_SEC
-                    and est_kept_bytes <= float(_STAGE2_MAX_KEPT_BYTES)
+                    and est_kept_bytes <= float(max_kept_bytes)
                 ):
                     cur_chunk.start_sec = new_start
                     cur_chunk.end_sec = new_end
@@ -1195,7 +1245,7 @@ class SubtitleOcrPipeline:
             if kind == "int":
                 ev_idx, t = payload
                 cur_chunk.interior_targets.append((ev_idx, t))
-                last_interior_chunk[ev_idx] = c_idx
+                int_chunk_sets.setdefault(ev_idx, set()).add(c_idx)
             else:
                 bt: _V2BoundaryTask = payload
                 cur_chunk.boundary_tasks.append(bt)
@@ -1207,7 +1257,8 @@ class SubtitleOcrPipeline:
         if cur_chunk is not None:
             chunks.append(cur_chunk)
 
-        return chunks, last_interior_chunk, bt_ref_count
+        int_chunk_counts = {ev_idx: len(cset) for ev_idx, cset in int_chunk_sets.items()}
+        return chunks, int_chunk_counts, bt_ref_count
 
     def _run_v2_stage2(
         self,
@@ -1225,14 +1276,14 @@ class SubtitleOcrPipeline:
         line_views_by_role: dict[RoiRole, dict[int, list[AlignedLineViews]]] = {
             role: {} for role in pixel_rects
         }
-        ambiguous_boundaries: list[_AmbiguousBoundary] = []
+        amb_results: list[tuple[str, int, _AmbiguousBoundary]] = []
 
         role_chunks: list[
             tuple[RoiRole, list[_V2FetchChunk], dict[int, int], dict[int, int]]
         ] = []
         total_work = 0
         for role, events in events_by_role.items():
-            chunks, last_int_chunk, bt_ref_count = self._build_stage2_role_chunks(
+            chunks, int_chunk_counts, bt_ref_count = self._build_stage2_role_chunks(
                 meta=meta,
                 crop_rect=pixel_rects[role],
                 events=events,
@@ -1240,13 +1291,13 @@ class SubtitleOcrPipeline:
                 safe_start=safe_start,
                 safe_end=safe_end,
             )
-            role_chunks.append((role, chunks, last_int_chunk, bt_ref_count))
+            role_chunks.append((role, chunks, int_chunk_counts, bt_ref_count))
             total_work += len(events) + sum(len(ch.boundary_tasks) for ch in chunks)
 
         if total_work == 0:
             if on_progress:
                 on_progress(0.75, "阶段2/3：视觉切段与时间轴精修")
-            return line_views_by_role, ambiguous_boundaries
+            return line_views_by_role, []
 
         if on_progress:
             on_progress(0.50, f"阶段2/3：视觉切段与时间轴精修 (0/{total_work})")
@@ -1259,25 +1310,22 @@ class SubtitleOcrPipeline:
             else (meta.duration_sec if meta.duration_sec > 0.0 else 1e9)
         )
 
-        # Build flat fetch schedule across roles so ThreadPoolExecutor keeps 4 workers busy
         flat_items: list[tuple[RoiRole, int, _V2FetchChunk]] = []
-        role_meta: dict[RoiRole, tuple[dict[int, int], dict[int, int]]] = {}
-        for role, chunks, last_int_chunk, bt_ref_count in role_chunks:
-            role_meta[role] = (last_int_chunk, bt_ref_count)
+        remaining_int_chunks: dict[tuple[RoiRole, int], int] = {}
+        remaining_bt_refs: dict[tuple[RoiRole, int], int] = {}
+        for role, chunks, int_chunk_counts, bt_ref_count in role_chunks:
+            for ev_idx, cnt in int_chunk_counts.items():
+                remaining_int_chunks[(role, ev_idx)] = cnt
+            for ev_idx, cnt in bt_ref_count.items():
+                remaining_bt_refs[(role, ev_idx)] = cnt
             for c_idx, ch in enumerate(chunks):
                 flat_items.append((role, c_idx, ch))
 
-        # Per-role streaming state (cleared as each event finishes)
-        interior_buf: dict[tuple[RoiRole, int], list[np.ndarray]] = {}
+        interior_buf: dict[tuple[RoiRole, int], list[tuple[float, np.ndarray]]] = {}
         templates: dict[tuple[RoiRole, int], Any] = {}
         pending_bnds: dict[
             RoiRole, list[tuple[_V2BoundaryTask, list[tuple[float, np.ndarray]]]]
         ] = {role: [] for role in pixel_rects}
-        remaining_bt_refs: dict[tuple[RoiRole, int], int] = {
-            (role, ev_idx): cnt
-            for role, (_, ref_map) in role_meta.items()
-            for ev_idx, cnt in ref_map.items()
-        }
 
         def _update_stage2_progress() -> None:
             if on_progress:
@@ -1287,156 +1335,193 @@ class SubtitleOcrPipeline:
                     f"阶段2/3：视觉切段与时间轴精修 ({done_work}/{total_work})",
                 )
 
-        def _try_resolve_boundaries(role: RoiRole) -> None:
-            nonlocal done_work
-            events = events_by_role[role]
-            still_pending: list[
-                tuple[_V2BoundaryTask, list[tuple[float, np.ndarray]]]
-            ] = []
-            for bt, sub_frames in pending_bnds[role]:
-                left_ready = bt.left_idx is None or (role, bt.left_idx) in templates
-                right_ready = bt.right_idx is None or (role, bt.right_idx) in templates
-                if not (left_ready and right_ready):
-                    still_pending.append((bt, sub_frames))
-                    continue
+        def _finalize_event_task(
+            crop_rect: tuple[int, int, int, int],
+            roi_w: int,
+            roi_h: int,
+            ev: VisualSubtitleEvent,
+            need_template: bool,
+            frames_for_ev: list[np.ndarray],
+        ) -> tuple[Any, list[AlignedLineViews]]:
+            if not frames_for_ev:
+                fallback = extract_single_frame(
+                    video_path=video_path,
+                    timestamp_sec=ev.first_seen_t,
+                    ffmpeg_path=self.ffmpeg_path,
+                    crop_rect=crop_rect,
+                    hdr_lut=hdr_lut,
+                )
+                if fallback is not None:
+                    frames_for_ev = [fallback]
 
-                if len(sub_frames) >= 2:
-                    ts_list = [fts for fts, _ in sub_frames]
-                    s_left = (
-                        score_window_against_template(
-                            sub_frames, templates[(role, bt.left_idx)]
-                        )
-                        if bt.left_idx is not None
-                        else None
+            if not frames_for_ev:
+                return None, []
+
+            tmpl = None
+            if need_template:
+                ev_boxes = [
+                    b
+                    for f_map in ev.band_boxes_per_frame
+                    for blist in f_map.values()
+                    for b in blist
+                ]
+                tmpl = build_stroke_template(frames_for_ev, ev_boxes)
+
+            line_boxes = compute_consensus_line_boxes(
+                ev.band_boxes_per_frame,
+                roi_width=roi_w,
+                roi_height=roi_h,
+                band_polarities=ev.band_polarities,
+            )
+            views = [
+                synthesize_aligned_line_views(frames_for_ev, lb, max_frames=11)
+                for lb in line_boxes
+            ]
+            return tmpl, views
+
+        def _resolve_boundary_task(
+            role: RoiRole,
+            bt: _V2BoundaryTask,
+            sub_frames: list[tuple[float, np.ndarray]],
+            tmpl_l: Any,
+            tmpl_r: Any,
+            l_boxes: list[ConsensusLineBox],
+            r_boxes: list[ConsensusLineBox],
+            left_first_seen_t: float | None,
+            right_last_seen_t: float | None,
+        ) -> tuple[float | None, float | None, _AmbiguousBoundary | None]:
+            if len(sub_frames) < 2:
+                return None, None, None
+
+            ts_list = [fts for fts, _ in sub_frames]
+            if tmpl_l is not None or tmpl_r is not None:
+                ref_shape = (
+                    tmpl_l[0].shape[:2] if tmpl_l is not None else tmpl_r[0].shape[:2]
+                )
+                window_grads = compute_window_gradients(sub_frames, grad_size=ref_shape)
+                s_left = (
+                    score_gradients_against_template(window_grads, tmpl_l)
+                    if bt.left_idx is not None
+                    else None
+                )
+                s_right = (
+                    score_gradients_against_template(window_grads, tmpl_r)
+                    if bt.right_idx is not None
+                    else None
+                )
+            else:
+                zeros = np.zeros((len(sub_frames),), dtype=np.float32)
+                s_left = zeros if bt.left_idx is not None else None
+                s_right = zeros.copy() if bt.right_idx is not None else None
+
+            boundary_ts, margin = refine_boundary_changepoint(
+                ts_list, s_left, s_right, mode=bt.mode, thresh=0.52
+            )
+            new_left_end: float | None = None
+            new_right_start: float | None = None
+
+            if bt.mode == "appear" and right_last_seen_t is not None:
+                if boundary_ts <= right_last_seen_t + 0.04:
+                    new_right_start = max(safe_start, boundary_ts)
+            elif bt.mode == "disappear" and left_first_seen_t is not None:
+                if boundary_ts >= left_first_seen_t - 0.04:
+                    new_left_end = min(max_end, boundary_ts)
+            elif (
+                bt.mode == "switch"
+                and left_first_seen_t is not None
+                and right_last_seen_t is not None
+            ):
+                dis_ts, margin_l = refine_boundary_changepoint(
+                    ts_list, s_left, None, mode="disappear", thresh=0.52
+                )
+                app_ts, margin_r = refine_boundary_changepoint(
+                    ts_list, None, s_right, mode="appear", thresh=0.52
+                )
+                has_blank_gap = (
+                    app_ts > dis_ts + 1e-4
+                    and s_left is not None
+                    and s_right is not None
+                    and any(
+                        dis_ts - 1e-6 <= fts < app_ts - 1e-6
+                        and max(float(s_left[fi]), float(s_right[fi])) < 0.52
+                        for fi, fts in enumerate(ts_list)
                     )
-                    s_right = (
-                        score_window_against_template(
-                            sub_frames, templates[(role, bt.right_idx)]
-                        )
-                        if bt.right_idx is not None
-                        else None
+                )
+                if has_blank_gap:
+                    if dis_ts >= left_first_seen_t - 0.04:
+                        new_left_end = min(max_end, dis_ts)
+                    if app_ts <= right_last_seen_t + 0.04:
+                        new_right_start = max(safe_start, app_ts)
+                    margin = min(margin_l, margin_r)
+                else:
+                    if (left_first_seen_t - 0.04) <= boundary_ts <= (right_last_seen_t + 0.04):
+                        new_left_end = boundary_ts
+                        new_right_start = boundary_ts
+
+            amb_obj: _AmbiguousBoundary | None = None
+            if margin < _AMBIGUOUS_MARGIN_THRESH:
+                if bt.mode == "appear":
+                    crop_boxes = r_boxes
+                elif bt.mode == "disappear":
+                    crop_boxes = l_boxes
+                else:
+                    crop_boxes = _merge_switch_line_boxes(l_boxes, r_boxes)
+                if crop_boxes:
+                    crops_per_frame = [
+                        _crop_frame_for_boxes(fimg, crop_boxes)
+                        for _, fimg in sub_frames
+                    ]
+                    amb_obj = _AmbiguousBoundary(
+                        role=role,
+                        mode=bt.mode,
+                        left_idx=bt.left_idx,
+                        right_idx=bt.right_idx,
+                        timestamps=ts_list,
+                        line_boxes=crop_boxes,
+                        crops_per_frame=crops_per_frame,
+                        old_margin=margin,
                     )
-                    boundary_ts, margin = refine_boundary_changepoint(
-                        ts_list, s_left, s_right, mode=bt.mode, thresh=0.52
-                    )
-                    if bt.mode == "appear" and bt.right_idx is not None:
-                        ev_r = events[bt.right_idx]
-                        if boundary_ts <= ev_r.last_seen_t + 0.04:
-                            ev_r.start_sec = max(safe_start, boundary_ts)
-                    elif bt.mode == "disappear" and bt.left_idx is not None:
-                        ev_l = events[bt.left_idx]
-                        if boundary_ts >= ev_l.first_seen_t - 0.04:
-                            ev_l.end_sec = min(max_end, boundary_ts)
-                    elif (
-                        bt.mode == "switch"
-                        and bt.left_idx is not None
-                        and bt.right_idx is not None
-                    ):
-                        ev_l = events[bt.left_idx]
-                        ev_r = events[bt.right_idx]
-                        dis_ts, margin_l = refine_boundary_changepoint(
-                            ts_list, s_left, None, mode="disappear", thresh=0.52
-                        )
-                        app_ts, margin_r = refine_boundary_changepoint(
-                            ts_list, None, s_right, mode="appear", thresh=0.52
-                        )
-                        has_blank_gap = (
-                            app_ts > dis_ts + 1e-4
-                            and s_left is not None
-                            and s_right is not None
-                            and any(
-                                dis_ts - 1e-6 <= fts < app_ts - 1e-6
-                                and max(float(s_left[fi]), float(s_right[fi])) < 0.52
-                                for fi, fts in enumerate(ts_list)
-                            )
-                        )
-                        if has_blank_gap:
-                            if dis_ts >= ev_l.first_seen_t - 0.04:
-                                ev_l.end_sec = min(max_end, dis_ts)
-                            if app_ts <= ev_r.last_seen_t + 0.04:
-                                ev_r.start_sec = max(safe_start, app_ts)
-                            margin = min(margin_l, margin_r)
-                        else:
-                            if (ev_l.first_seen_t - 0.04) <= boundary_ts <= (
-                                ev_r.last_seen_t + 0.04
-                            ):
-                                ev_l.end_sec = boundary_ts
-                                ev_r.start_sec = boundary_ts
 
-                    if margin < _AMBIGUOUS_MARGIN_THRESH:
-                        l_boxes = (
-                            [
-                                alv.line_box
-                                for alv in line_views_by_role[role].get(bt.left_idx, [])
-                            ]
-                            if bt.left_idx is not None
-                            else []
-                        )
-                        r_boxes = (
-                            [
-                                alv.line_box
-                                for alv in line_views_by_role[role].get(bt.right_idx, [])
-                            ]
-                            if bt.right_idx is not None
-                            else []
-                        )
-                        if bt.mode == "appear":
-                            crop_boxes = r_boxes
-                        elif bt.mode == "disappear":
-                            crop_boxes = l_boxes
-                        else:
-                            crop_boxes = _merge_switch_line_boxes(l_boxes, r_boxes)
-                        if crop_boxes:
-                            crops_per_frame = [
-                                _crop_frame_for_boxes(fimg, crop_boxes)
-                                for _, fimg in sub_frames
-                            ]
-                            ambiguous_boundaries.append(
-                                _AmbiguousBoundary(
-                                    role=role,
-                                    mode=bt.mode,
-                                    left_idx=bt.left_idx,
-                                    right_idx=bt.right_idx,
-                                    timestamps=ts_list,
-                                    line_boxes=crop_boxes,
-                                    crops_per_frame=crops_per_frame,
-                                    old_margin=margin,
-                                )
-                            )
+            return new_left_end, new_right_start, amb_obj
 
-                for ev_idx_ref in (bt.left_idx, bt.right_idx):
-                    if ev_idx_ref is None:
-                        continue
-                    key = (role, ev_idx_ref)
-                    rem = remaining_bt_refs.get(key, 0) - 1
-                    if rem <= 0:
-                        remaining_bt_refs.pop(key, None)
-                        templates.pop(key, None)
-                    else:
-                        remaining_bt_refs[key] = rem
-
-                done_work += 1
-                _update_stage2_progress()
-
-            pending_bnds[role] = still_pending
-
+        n_compute = min(8, max(2, (os.cpu_count() or 4) - 2))
         flat_iter = iter(flat_items)
-        in_flight: deque[
-            tuple[RoiRole, int, _V2FetchChunk, Future[list[tuple[float, np.ndarray]]]]
-        ] = deque()
+        fetch_exhausted = False
+        in_flight_fetches: dict[
+            Future[list[tuple[float, np.ndarray]]], tuple[RoiRole, int, _V2FetchChunk]
+        ] = {}
+        active_event_futs: dict[
+            Future[tuple[Any, list[AlignedLineViews]]], tuple[RoiRole, int]
+        ] = {}
+        active_bnd_futs: dict[
+            Future[tuple[float | None, float | None, _AmbiguousBoundary | None]],
+            tuple[RoiRole, _V2BoundaryTask],
+        ] = {}
 
-        with ThreadPoolExecutor(
-            max_workers=_STAGE2_WORKERS, thread_name_prefix="Stage2Fetch"
-        ) as pool:
+        with (
+            ThreadPoolExecutor(
+                max_workers=_STAGE2_WORKERS, thread_name_prefix="Stage2Fetch"
+            ) as fetch_pool,
+            ThreadPoolExecutor(
+                max_workers=n_compute, thread_name_prefix="Stage2Compute"
+            ) as compute_pool,
+        ):
             def _fill() -> None:
-                while len(in_flight) < _STAGE2_PREFETCH:
+                nonlocal fetch_exhausted
+                while (
+                    not fetch_exhausted
+                    and len(in_flight_fetches) < _STAGE2_PREFETCH
+                    and len(active_event_futs) < n_compute * 2
+                    and len(active_bnd_futs) < n_compute * 2
+                ):
                     if cancel_event is not None and cancel_event.is_set():
                         return
                     try:
                         role, c_idx, ch = next(flat_iter)
                     except StopIteration:
+                        fetch_exhausted = True
                         return
-                    fut = pool.submit(
+                    fut = fetch_pool.submit(
                         extract_window_frames,
                         video_path=video_path,
                         meta=meta,
@@ -1449,122 +1534,236 @@ class SubtitleOcrPipeline:
                         hdr_lut=hdr_lut,
                         keep_ranges=ch.keep_ranges,
                     )
-                    in_flight.append((role, c_idx, ch, fut))
+                    in_flight_fetches[fut] = (role, c_idx, ch)
+
+            def _dispatch_ready_boundaries(role: RoiRole) -> None:
+                events = events_by_role[role]
+                role_views = line_views_by_role[role]
+                still_pending: list[
+                    tuple[_V2BoundaryTask, list[tuple[float, np.ndarray]]]
+                ] = []
+                for bt, sub_frames in pending_bnds[role]:
+                    left_ready = bt.left_idx is None or bt.left_idx in role_views
+                    right_ready = bt.right_idx is None or bt.right_idx in role_views
+                    if not (left_ready and right_ready):
+                        still_pending.append((bt, sub_frames))
+                        continue
+
+                    tmpl_l = (
+                        templates.get((role, bt.left_idx))
+                        if bt.left_idx is not None
+                        else None
+                    )
+                    tmpl_r = (
+                        templates.get((role, bt.right_idx))
+                        if bt.right_idx is not None
+                        else None
+                    )
+                    l_boxes = (
+                        [alv.line_box for alv in role_views[bt.left_idx]]
+                        if bt.left_idx is not None
+                        else []
+                    )
+                    r_boxes = (
+                        [alv.line_box for alv in role_views[bt.right_idx]]
+                        if bt.right_idx is not None
+                        else []
+                    )
+                    left_first_seen = (
+                        events[bt.left_idx].first_seen_t
+                        if bt.left_idx is not None
+                        else None
+                    )
+                    right_last_seen = (
+                        events[bt.right_idx].last_seen_t
+                        if bt.right_idx is not None
+                        else None
+                    )
+                    bfut = compute_pool.submit(
+                        _resolve_boundary_task,
+                        role,
+                        bt,
+                        sub_frames,
+                        tmpl_l,
+                        tmpl_r,
+                        l_boxes,
+                        r_boxes,
+                        left_first_seen,
+                        right_last_seen,
+                    )
+                    active_bnd_futs[bfut] = (role, bt)
+                pending_bnds[role] = still_pending
 
             try:
                 _fill()
-                while in_flight:
+                while in_flight_fetches or active_event_futs or active_bnd_futs:
                     if cancel_event is not None and cancel_event.is_set():
-                        return line_views_by_role, ambiguous_boundaries
-                    role, c_idx, ch, fut = in_flight.popleft()
-                    chunk_frames = fut.result()
-                    _fill()
-                    if cancel_event is not None and cancel_event.is_set():
-                        return line_views_by_role, ambiguous_boundaries
+                        return line_views_by_role, []
 
-                    events = events_by_role[role]
-                    last_int_chunk, _ = role_meta[role]
-                    _, _, roi_w, roi_h = pixel_rects[role]
-                    match_tol = max(0.15, step_sec)
-
-                    # 1. Extract nearest frame for each interior timestamp owned by this chunk
-                    if chunk_frames and ch.interior_targets:
-                        frame_ts_arr = np.array([fts for fts, _ in chunk_frames], dtype=np.float64)
-                        for ev_idx, target_t in ch.interior_targets:
-                            pos = int(np.argmin(np.abs(frame_ts_arr - target_t)))
-                            if abs(float(frame_ts_arr[pos]) - target_t) <= match_tol:
-                                interior_buf.setdefault((role, ev_idx), []).append(
-                                    chunk_frames[pos][1]
-                                )
-
-                    # 2. Extract boundary task sub-windows before dropping chunk_frames
-                    for bt in ch.boundary_tasks:
-                        sub_frames = [
-                            (fts, fimg)
-                            for fts, fimg in chunk_frames
-                            if (bt.win_start - 0.025) <= fts <= (bt.win_end + 0.045)
-                        ]
-                        pending_bnds[role].append((bt, sub_frames))
-
-                    del chunk_frames
-
-                    # 3. Finalize any events whose interior frames completed in this chunk
-                    finished_ev_indices = sorted(
-                        {
-                            ev_idx
-                            for ev_idx, _ in ch.interior_targets
-                            if last_int_chunk.get(ev_idx) == c_idx
-                        }
+                    all_futs: set[Future[Any]] = (
+                        set(in_flight_fetches.keys())
+                        | set(active_event_futs.keys())
+                        | set(active_bnd_futs.keys())
                     )
-                    for ev_idx in finished_ev_indices:
-                        ev = events[ev_idx]
-                        frames_for_ev = interior_buf.pop((role, ev_idx), [])
-                        if not frames_for_ev:
-                            fallback = extract_single_frame(
-                                video_path=video_path,
-                                timestamp_sec=ev.first_seen_t,
-                                ffmpeg_path=self.ffmpeg_path,
-                                crop_rect=pixel_rects[role],
-                                hdr_lut=hdr_lut,
-                            )
-                            if fallback is not None:
-                                frames_for_ev = [fallback]
+                    done_futs, _ = wait(all_futs, return_when=FIRST_COMPLETED)
+                    if cancel_event is not None and cancel_event.is_set():
+                        return line_views_by_role, []
 
-                        if frames_for_ev:
-                            if settings.enable_boundary_refine and remaining_bt_refs.get(
-                                (role, ev_idx), 0
-                            ) > 0:
-                                ev_boxes = [
-                                    b
-                                    for f_map in ev.band_boxes_per_frame
-                                    for blist in f_map.values()
-                                    for b in blist
-                                ]
-                                templates[(role, ev_idx)] = build_stroke_template(
-                                    frames_for_ev, ev_boxes
+                    roles_with_updates: set[RoiRole] = set()
+
+                    for fut in done_futs:
+                        if fut in active_event_futs:
+                            role, ev_idx = active_event_futs.pop(fut)
+                            tmpl, views = fut.result()
+                            if (
+                                settings.enable_boundary_refine
+                                and remaining_bt_refs.get((role, ev_idx), 0) > 0
+                            ):
+                                templates[(role, ev_idx)] = tmpl
+                            line_views_by_role[role][ev_idx] = views
+                            roles_with_updates.add(role)
+                            done_work += 1
+                            _update_stage2_progress()
+                        elif fut in active_bnd_futs:
+                            role, bt = active_bnd_futs.pop(fut)
+                            new_left_end, new_right_start, amb_obj = fut.result()
+                            events = events_by_role[role]
+                            if new_left_end is not None and bt.left_idx is not None:
+                                events[bt.left_idx].end_sec = new_left_end
+                            if new_right_start is not None and bt.right_idx is not None:
+                                events[bt.right_idx].start_sec = new_right_start
+                            if amb_obj is not None:
+                                amb_results.append((role.value, bt.task_id, amb_obj))
+
+                            for ev_idx_ref in (bt.left_idx, bt.right_idx):
+                                if ev_idx_ref is None:
+                                    continue
+                                key = (role, ev_idx_ref)
+                                rem = remaining_bt_refs.get(key, 0) - 1
+                                if rem <= 0:
+                                    remaining_bt_refs.pop(key, None)
+                                    templates.pop(key, None)
+                                else:
+                                    remaining_bt_refs[key] = rem
+
+                            done_work += 1
+                            _update_stage2_progress()
+
+                    for fut in done_futs:
+                        if fut not in in_flight_fetches:
+                            continue
+                        role, _c_idx, ch = in_flight_fetches.pop(fut)
+                        chunk_frames = fut.result()
+
+                        events = events_by_role[role]
+                        crop_rect = pixel_rects[role]
+                        _, _, roi_w, roi_h = crop_rect
+                        match_tol = max(0.15, step_sec)
+
+                        touched_events: set[int] = set()
+                        if ch.interior_targets:
+                            frame_ts_arr = (
+                                np.array(
+                                    [fts for fts, _ in chunk_frames], dtype=np.float64
                                 )
-                            line_boxes = compute_consensus_line_boxes(
-                                ev.band_boxes_per_frame,
-                                roi_width=roi_w,
-                                roi_height=roi_h,
-                                band_polarities=ev.band_polarities,
+                                if chunk_frames
+                                else None
                             )
-                            line_views_by_role[role][ev_idx] = [
-                                synthesize_aligned_line_views(
-                                    frames_for_ev, lb, max_frames=11
-                                )
-                                for lb in line_boxes
+                            for ev_idx, target_t in ch.interior_targets:
+                                touched_events.add(ev_idx)
+                                if frame_ts_arr is not None:
+                                    pos = _select_nearest_frame_index(frame_ts_arr, target_t)
+                                    if abs(float(frame_ts_arr[pos]) - target_t) <= match_tol:
+                                        interior_buf.setdefault((role, ev_idx), []).append(
+                                            (float(target_t), chunk_frames[pos][1])
+                                        )
+
+                        for bt in ch.boundary_tasks:
+                            sub_frames = [
+                                (fts, fimg)
+                                for fts, fimg in chunk_frames
+                                if (bt.win_start - 0.025 - 1e-9) <= fts <= (bt.win_end + 0.045 + 1e-9)
                             ]
-                        else:
-                            if settings.enable_boundary_refine and remaining_bt_refs.get(
-                                (role, ev_idx), 0
-                            ) > 0:
-                                templates[(role, ev_idx)] = None
-                            line_views_by_role[role][ev_idx] = []
+                            pending_bnds[role].append((bt, sub_frames))
+                        if ch.boundary_tasks:
+                            roles_with_updates.add(role)
 
-                        del frames_for_ev
-                        done_work += 1
-                        _update_stage2_progress()
+                        del chunk_frames
 
-                    # 4. Resolve any pending boundary tasks whose templates are now ready
-                    if pending_bnds[role]:
-                        _try_resolve_boundaries(role)
+                        for ev_idx in sorted(touched_events):
+                            key = (role, ev_idx)
+                            rem_chunks = remaining_int_chunks.get(key, 0) - 1
+                            if rem_chunks <= 0:
+                                remaining_int_chunks.pop(key, None)
+                                paired_frames = interior_buf.pop(key, [])
+                                paired_frames.sort(key=lambda pair: pair[0])
+                                frames_for_ev = [img for _, img in paired_frames]
+                                need_tmpl = (
+                                    settings.enable_boundary_refine
+                                    and remaining_bt_refs.get(key, 0) > 0
+                                )
+                                efut = compute_pool.submit(
+                                    _finalize_event_task,
+                                    crop_rect,
+                                    roi_w,
+                                    roi_h,
+                                    events[ev_idx],
+                                    need_tmpl,
+                                    frames_for_ev,
+                                )
+                                active_event_futs[efut] = key
+                            else:
+                                remaining_int_chunks[key] = rem_chunks
+
+                    for role in roles_with_updates:
+                        if pending_bnds[role]:
+                            _dispatch_ready_boundaries(role)
+
+                    _fill()
 
                 # Defensive drain for degenerate sub-10ms clips where an event had no chunks
                 if cancel_event is None or not cancel_event.is_set():
                     for role, pend in pending_bnds.items():
                         if not pend:
                             continue
+                        role_views = line_views_by_role[role]
                         for bt, _ in pend:
                             if bt.left_idx is not None:
                                 templates.setdefault((role, bt.left_idx), None)
+                                role_views.setdefault(bt.left_idx, [])
                             if bt.right_idx is not None:
                                 templates.setdefault((role, bt.right_idx), None)
-                        _try_resolve_boundaries(role)
+                                role_views.setdefault(bt.right_idx, [])
+                        _dispatch_ready_boundaries(role)
+
+                    while active_bnd_futs:
+                        if cancel_event is not None and cancel_event.is_set():
+                            return line_views_by_role, []
+                        done_futs, _ = wait(
+                            set(active_bnd_futs.keys()), return_when=FIRST_COMPLETED
+                        )
+                        for fut in done_futs:
+                            role, bt = active_bnd_futs.pop(fut)
+                            new_left_end, new_right_start, amb_obj = fut.result()
+                            events = events_by_role[role]
+                            if new_left_end is not None and bt.left_idx is not None:
+                                events[bt.left_idx].end_sec = new_left_end
+                            if new_right_start is not None and bt.right_idx is not None:
+                                events[bt.right_idx].start_sec = new_right_start
+                            if amb_obj is not None:
+                                amb_results.append((role.value, bt.task_id, amb_obj))
+                            done_work += 1
+                            _update_stage2_progress()
             finally:
-                for _, _, _, fut in in_flight:
+                for fut in in_flight_fetches:
+                    fut.cancel()
+                for fut in active_event_futs:
+                    fut.cancel()
+                for fut in active_bnd_futs:
                     fut.cancel()
 
+        amb_results.sort(key=lambda item: (item[0], item[1]))
+        ambiguous_boundaries = [item[2] for item in amb_results]
         return line_views_by_role, ambiguous_boundaries
 
     def _decode_frame_crops_joined(
@@ -1745,7 +1944,7 @@ class SubtitleOcrPipeline:
 
         coarse_frames: list[np.ndarray] = []
         for t in ev.timestamps:
-            pos = int(np.argmin(np.abs(win_ts_arr - float(t))))
+            pos = _select_nearest_frame_index(win_ts_arr, float(t))
             coarse_frames.append(win_frames[pos][1])
 
         coarse_decoded = self._decode_frame_crops_joined(
@@ -1935,7 +2134,7 @@ class SubtitleOcrPipeline:
             if len(sub_frames) >= 3:
                 sub_frames = sub_frames[1:-1]
             elif not sub_frames:
-                mid_pos = int(np.argmin(np.abs(win_ts_arr - 0.5 * (sub_s + sub_e))))
+                mid_pos = _select_nearest_frame_index(win_ts_arr, 0.5 * (sub_s + sub_e))
                 sub_frames = [win_frames[mid_pos][1]]
 
             sub_views = [
@@ -2019,17 +2218,61 @@ class SubtitleOcrPipeline:
             tuple[RoiRole, int], list[tuple[ConsensusLineBox, str, float]]
         ] = {}
         conflict_event_keys: set[tuple[RoiRole, int]] = set()
+        amb_box_decoded: dict[tuple[int, int, int], tuple[str, float]] = {}
 
-        def _flush_event_batch(
-            chunk_crops: list[np.ndarray],
+        # Group all lines and ambiguous boundary crops by width bucket so each Rec
+        # CoreML session loads at most once across the entire video.
+        event_lines_by_bucket: dict[
+            int, list[tuple[RoiRole, int, AlignedLineViews]]
+        ] = {}
+        for role, ev_idx in event_keys:
+            views_map = line_views_by_role.get(role)
+            ev_views = views_map.pop(ev_idx, []) if views_map is not None else []
+            for alv in ev_views:
+                if not alv.views:
+                    continue
+                bw = _predict_crop_rec_bucket(alv.views[0])
+                event_lines_by_bucket.setdefault(bw, []).append((role, ev_idx, alv))
+        line_views_by_role.clear()
+
+        amb_items_by_bucket: dict[
+            int, list[tuple[int, int, int, np.ndarray]]
+        ] = {}
+        for a_idx, amb in enumerate(ambiguous_boundaries):
+            for f_idx, frame_crops in enumerate(amb.crops_per_frame):
+                if not frame_crops:
+                    continue
+                for b_idx, crop in enumerate(frame_crops):
+                    bw = _predict_crop_rec_bucket(crop)
+                    amb_items_by_bucket.setdefault(bw, []).append(
+                        (a_idx, f_idx, b_idx, crop)
+                    )
+            amb.crops_per_frame.clear()
+
+        all_buckets = set(event_lines_by_bucket.keys()) | set(amb_items_by_bucket.keys())
+        cached_order = [
+            int(bw) for bw in getattr(self.ocr_engine, "cached_rec_buckets", ())
+        ]
+        seen_bw: set[int] = set()
+        bucket_order: list[int] = []
+        for bw in reversed(cached_order):
+            if bw in all_buckets and bw not in seen_bw:
+                seen_bw.add(bw)
+                bucket_order.append(bw)
+        for bw in sorted(all_buckets):
+            if bw not in seen_bw:
+                seen_bw.add(bw)
+                bucket_order.append(bw)
+
+        def _fuse_event_subbatch(
+            chunk_probs: list[Any],
             chunk_slices: list[tuple[RoiRole, int, int, int, AlignedLineViews]],
-        ) -> bool:
-            nonlocal processed_crops
-            if not chunk_crops:
-                return True
-            if cancel_event is not None and cancel_event.is_set():
-                return False
-            chunk_probs = self.ocr_engine.run_rec_probs_batch(chunk_crops)
+        ) -> tuple[
+            list[tuple[RoiRole, int, ConsensusLineBox, str, float]],
+            list[tuple[RoiRole, int]],
+        ]:
+            out_lines: list[tuple[RoiRole, int, ConsensusLineBox, str, float]] = []
+            out_conflicts: list[tuple[RoiRole, int]] = []
             for role, ev_idx, start_i, count, alv in chunk_slices:
                 slice_probs = chunk_probs[start_i : start_i + count]
                 txt, conf = fuse_aligned_ctc_probs(
@@ -2038,9 +2281,7 @@ class SubtitleOcrPipeline:
                     character,
                     has_cleaned_view=alv.has_cleaned_view,
                 )
-                decoded_lines.setdefault((role, ev_idx), []).append(
-                    (alv.line_box, txt, conf)
-                )
+                out_lines.append((role, ev_idx, alv.line_box, txt, conf))
                 if (
                     video_path is not None
                     and len(events_by_role[role][ev_idx].timestamps) >= 3
@@ -2051,48 +2292,128 @@ class SubtitleOcrPipeline:
                         character,
                     )
                 ):
-                    conflict_event_keys.add((role, ev_idx))
-            processed_crops += len(chunk_crops)
-            del chunk_probs
+                    out_conflicts.append((role, ev_idx))
+            return out_lines, out_conflicts
+
+        def _decode_amb_subbatch(
+            amb_probs: list[Any],
+            amb_meta: list[tuple[int, int, int]],
+        ) -> list[tuple[int, int, int, str, float]]:
+            decoded: list[tuple[int, int, int, str, float]] = []
+            for po, (a_idx, f_idx, b_idx) in zip(amb_probs, amb_meta):
+                txt, conf = decode_ctc_with_spaces(
+                    po.probs[np.newaxis, ...], [po.valid_steps], character
+                )[0]
+                decoded.append((a_idx, f_idx, b_idx, txt, conf))
+            return decoded
+
+        n_fuse = min(4, max(1, (os.cpu_count() or 4) // 2))
+        pending_fuses: deque[tuple[str, int, Future[Any]]] = deque()
+
+        def _drain_one_fuse() -> None:
+            nonlocal processed_crops
+            kind, n_crops, fut = pending_fuses.popleft()
+            res = fut.result()
+            if kind == "event":
+                out_lines, out_conflicts = res
+                for role, ev_idx, lbox, txt, conf in out_lines:
+                    decoded_lines.setdefault((role, ev_idx), []).append((lbox, txt, conf))
+                for ckey in out_conflicts:
+                    conflict_event_keys.add(ckey)
+            else:
+                for a_idx, f_idx, b_idx, txt, conf in res:
+                    amb_box_decoded[(a_idx, f_idx, b_idx)] = (txt, conf)
+            processed_crops += n_crops
             if on_progress:
                 pct = 0.75 + 0.20 * min(1.0, processed_crops / float(total_crops))
                 on_progress(
                     pct,
                     f"阶段3/3：去背景融合识别 ({processed_crops}/{total_crops})",
                 )
-            return True
 
-        # Stream-decode events in bounded 64-event chunks (releasing line views as popped)
-        for ev_start in range(0, len(event_keys), _STAGE3_EVENT_CHUNK):
-            if cancel_event is not None and cancel_event.is_set():
-                return []
-            batch_keys = event_keys[ev_start : ev_start + _STAGE3_EVENT_CHUNK]
-            chunk_crops: list[np.ndarray] = []
-            chunk_slices: list[tuple[RoiRole, int, int, int, AlignedLineViews]] = []
-            for role, ev_idx in batch_keys:
-                views_map = line_views_by_role.get(role)
-                ev_views = views_map.pop(ev_idx, []) if views_map is not None else []
-                for alv in ev_views:
-                    if not alv.views:
-                        continue
-                    start_i = len(chunk_crops)
-                    chunk_crops.extend(alv.views)
-                    chunk_slices.append((role, ev_idx, start_i, len(alv.views), alv))
-                    if len(chunk_crops) >= _STAGE3_REC_BATCH_CHUNK:
-                        if not _flush_event_batch(chunk_crops, chunk_slices):
-                            return []
+        with ThreadPoolExecutor(
+            max_workers=n_fuse, thread_name_prefix="Stage3Fuse"
+        ) as fuse_pool:
+            try:
+                for bucket_w in bucket_order:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return []
+
+                    sub_limit = 128 if bucket_w >= 640 else _STAGE3_REC_SUB_BATCH
+                    chunk_crops: list[np.ndarray] = []
+                    chunk_slices: list[tuple[RoiRole, int, int, int, AlignedLineViews]] = []
+                    chunk_alvs: list[AlignedLineViews] = []
+
+                    def _flush_event_subbatch() -> bool:
+                        if not chunk_crops:
+                            return True
+                        if cancel_event is not None and cancel_event.is_set():
+                            return False
+                        n_c = len(chunk_crops)
+                        chunk_probs = self.ocr_engine.run_rec_probs_batch(chunk_crops)
+                        for alv_item in chunk_alvs:
+                            alv_item.views.clear()
+                        fut = fuse_pool.submit(
+                            _fuse_event_subbatch, chunk_probs, list(chunk_slices)
+                        )
+                        pending_fuses.append(("event", n_c, fut))
                         chunk_crops.clear()
                         chunk_slices.clear()
-            if not _flush_event_batch(chunk_crops, chunk_slices):
-                return []
-            del chunk_crops, chunk_slices
+                        chunk_alvs.clear()
+                        while len(pending_fuses) >= 2:
+                            if cancel_event is not None and cancel_event.is_set():
+                                return False
+                            _drain_one_fuse()
+                        return True
 
-        line_views_by_role.clear()
+                    for role, ev_idx, alv in event_lines_by_bucket.pop(bucket_w, []):
+                        if cancel_event is not None and cancel_event.is_set():
+                            return []
+                        if chunk_crops and len(chunk_crops) + len(alv.views) > sub_limit:
+                            if not _flush_event_subbatch():
+                                return []
+                        start_i = len(chunk_crops)
+                        chunk_crops.extend(alv.views)
+                        chunk_slices.append((role, ev_idx, start_i, len(alv.views), alv))
+                        chunk_alvs.append(alv)
+                        if len(chunk_crops) >= sub_limit:
+                            if not _flush_event_subbatch():
+                                return []
+
+                    if not _flush_event_subbatch():
+                        return []
+                    del chunk_crops, chunk_slices, chunk_alvs
+
+                    amb_items = amb_items_by_bucket.pop(bucket_w, [])
+                    for a_start in range(0, len(amb_items), sub_limit):
+                        if cancel_event is not None and cancel_event.is_set():
+                            return []
+                        sub_amb = amb_items[a_start : a_start + sub_limit]
+                        amb_crops = [item[3] for item in sub_amb]
+                        amb_meta = [(item[0], item[1], item[2]) for item in sub_amb]
+                        amb_probs = self.ocr_engine.run_rec_probs_batch(amb_crops)
+                        fut = fuse_pool.submit(_decode_amb_subbatch, amb_probs, amb_meta)
+                        pending_fuses.append(("amb", len(amb_crops), fut))
+                        while len(pending_fuses) >= 2:
+                            if cancel_event is not None and cancel_event.is_set():
+                                return []
+                            _drain_one_fuse()
+
+                while pending_fuses:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return []
+                    _drain_one_fuse()
+            finally:
+                for _, _, fut in pending_fuses:
+                    fut.cancel()
 
         event_texts: dict[tuple[RoiRole, int], tuple[str, float, list[ConsensusLineBox]]] = {}
         for role, events in events_by_role.items():
             for ev_idx in range(len(events)):
-                parts = decoded_lines.get((role, ev_idx), [])
+                parts = sorted(
+                    decoded_lines.get((role, ev_idx), []),
+                    key=lambda p: p[0].line_order,
+                )
                 if not parts:
                     continue
                 lboxes = [p[0] for p in parts]
@@ -2102,61 +2423,22 @@ class SubtitleOcrPipeline:
                 if joined_txt:
                     event_texts[(role, ev_idx)] = (joined_txt, mean_conf, lboxes)
 
-        # Refine any visually ambiguous transitions in bounded crop batches
+        # Refine any visually ambiguous transitions from bucketed GPU Rec results
         if total_amb_crops > 0 and ambiguous_boundaries:
             amb_frame_texts: dict[tuple[int, int], str] = {}
-            amb_chunk_crops: list[np.ndarray] = []
-            amb_chunk_slices: list[tuple[int, int, int, int]] = []
-
-            def _flush_amb_batch() -> bool:
-                nonlocal processed_crops
-                if not amb_chunk_crops:
-                    return True
-                if cancel_event is not None and cancel_event.is_set():
-                    return False
-                amb_probs = self.ocr_engine.run_rec_probs_batch(amb_chunk_crops)
-                for a_idx, f_idx, start_i, count in amb_chunk_slices:
-                    amb = ambiguous_boundaries[a_idx]
+            for a_idx, amb in enumerate(ambiguous_boundaries):
+                n_boxes = len(amb.line_boxes)
+                for f_idx in range(len(amb.timestamps)):
+                    if (a_idx, f_idx, 0) not in amb_box_decoded:
+                        continue
                     f_txts: list[str] = []
                     f_confs: list[float] = []
-                    for po in amb_probs[start_i : start_i + count]:
-                        txt, conf = decode_ctc_with_spaces(
-                            po.probs[np.newaxis, ...], [po.valid_steps], character
-                        )[0]
+                    for b_idx in range(n_boxes):
+                        txt, conf = amb_box_decoded.get((a_idx, f_idx, b_idx), ("", 0.0))
                         f_txts.append(txt)
                         f_confs.append(conf)
                     joined, _ = _join_line_boxes_and_texts(amb.line_boxes, f_txts, f_confs)
                     amb_frame_texts[(a_idx, f_idx)] = joined
-                processed_crops += len(amb_chunk_crops)
-                del amb_probs
-                if on_progress:
-                    pct = 0.75 + 0.20 * min(1.0, processed_crops / float(total_crops))
-                    on_progress(
-                        pct,
-                        f"阶段3/3：去背景融合识别 ({processed_crops}/{total_crops})",
-                    )
-                return True
-
-            for a_idx, amb in enumerate(ambiguous_boundaries):
-                for f_idx, frame_crops in enumerate(amb.crops_per_frame):
-                    if not frame_crops:
-                        continue
-                    if (
-                        amb_chunk_crops
-                        and len(amb_chunk_crops) + len(frame_crops) > _STAGE3_AMB_CROP_CHUNK
-                    ):
-                        if not _flush_amb_batch():
-                            return []
-                        amb_chunk_crops.clear()
-                        amb_chunk_slices.clear()
-                    start_i = len(amb_chunk_crops)
-                    amb_chunk_crops.extend(frame_crops)
-                    amb_chunk_slices.append((a_idx, f_idx, start_i, len(frame_crops)))
-                amb.crops_per_frame.clear()
-
-            if not _flush_amb_batch():
-                return []
-            del amb_chunk_crops, amb_chunk_slices
 
             for a_idx, amb in enumerate(ambiguous_boundaries):
                 n_f = len(amb.timestamps)

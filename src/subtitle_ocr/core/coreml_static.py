@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import gc
 import math
+import os
 import sys
 import tempfile
 import threading
@@ -109,6 +110,27 @@ class RecProbOutput:
     valid_steps: int
     resized_w: int
     bucket_w: int
+
+
+def _get_total_ram_bytes() -> int:
+    """Return total physical RAM in bytes, or 0 when unavailable."""
+    try:
+        page_size = int(os.sysconf("SC_PAGE_SIZE"))
+        phys_pages = int(os.sysconf("SC_PHYS_PAGES"))
+        if page_size > 0 and phys_pages > 0:
+            return page_size * phys_pages
+    except (AttributeError, OSError, ValueError):
+        pass
+    return 0
+
+
+def _resolve_max_cached_rec_sessions(force_cpu_providers: bool) -> int:
+    """Allow caching all Rec width buckets on machines with >= 16 GiB RAM."""
+    if force_cpu_providers:
+        return MAX_CACHED_REC_SESSIONS
+    if _get_total_ram_bytes() >= 16 * 1024 * 1024 * 1024:
+        return len(REC_WIDTH_BUCKETS)
+    return MAX_CACHED_REC_SESSIONS
 
 
 def is_metal_gpu_available() -> bool:
@@ -494,12 +516,18 @@ class StaticCoreMLRunner:
         force_cpu_providers: bool = False,
         batch_size: int | None = None,
         num_gpu_workers: int | None = None,
+        max_cached_rec_sessions: int | None = None,
     ) -> None:
         self.det_path = det_path
         self.rec_path = rec_path
         self.model_variant = model_variant
         self.dict_path = dict_path
         self.force_cpu_providers = force_cpu_providers
+        self._max_cached_rec_sessions = (
+            max(1, int(max_cached_rec_sessions))
+            if max_cached_rec_sessions is not None
+            else _resolve_max_cached_rec_sessions(force_cpu_providers)
+        )
         if batch_size is None:
             self._explicit_batch_size: int | None = None
             self.batch_size = (
@@ -542,6 +570,17 @@ class StaticCoreMLRunner:
     def character_list(self) -> list[str]:
         """Return CTC character vocabulary matching recognition probability columns."""
         return list(self._ctc_decode.character)
+
+    @property
+    def max_cached_rec_sessions(self) -> int:
+        """Return effective LRU cache capacity for recognition sessions."""
+        return self._max_cached_rec_sessions
+
+    @property
+    def cached_rec_buckets(self) -> list[int]:
+        """Return currently cached recognition width buckets ordered LRU to MRU."""
+        with self._rec_lock:
+            return list(self._rec_session_order)
 
     def det_batch_size_for_bucket(self, bucket_h: int, bucket_w: int) -> int:
         """Return static detection batch size for ``(bucket_h, bucket_w)``."""
@@ -655,7 +694,7 @@ class StaticCoreMLRunner:
                 self._rec_session_order.append(bucket_w)
                 return sess, lock
 
-            while len(self._rec_sessions) >= MAX_CACHED_REC_SESSIONS and self._rec_session_order:
+            while len(self._rec_sessions) >= self._max_cached_rec_sessions and self._rec_session_order:
                 evict_bw = self._rec_session_order.pop(0)
                 evict_key = (evict_bw, wid)
                 self._rec_sessions.pop(evict_key, None)

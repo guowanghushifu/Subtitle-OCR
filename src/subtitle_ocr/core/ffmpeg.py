@@ -747,8 +747,8 @@ def stream_roi_frames_sharded(
 
     def _run_shard(shard_idx: int, k_start: int, k_next: int | None) -> None:
         target_q = shard_queues[shard_idx] if ordered else shared_q
-        shard_start = safe_start + k_start * step
-        shard_end = (safe_start + k_next * step) if k_next is not None else eff_end
+        shard_start = safe_start + (k_start / fps_val)
+        shard_end = (safe_start + (k_next / fps_val)) if k_next is not None else eff_end
         try:
             for j, (_ts_local, role_frames) in enumerate(
                 stream_roi_frames(
@@ -768,7 +768,7 @@ def stream_roi_frames_sharded(
                 global_idx = k_start + j
                 if k_next is not None and global_idx >= k_next:
                     break
-                ts = safe_start + (global_idx + 0.5) * step
+                ts = safe_start + ((global_idx + 0.5) / fps_val)
                 if not _put_queue_item(target_q, (global_idx, ts, role_frames), shard_cancel):
                     break
         except BaseException as exc:
@@ -1003,6 +1003,17 @@ def _merge_keep_ranges(
     return merged
 
 
+def _resolve_window_grid_step(src_fps: float, target_fps: float) -> int:
+    """Return output-frame cadence for snapping ``extract_window_frames`` start times."""
+    if abs(src_fps - target_fps) <= 1e-3:
+        return 1
+    src_int = max(1, int(round(src_fps)))
+    tgt_int = max(1, int(round(target_fps)))
+    step = tgt_int // math.gcd(src_int, tgt_int)
+    max_step = max(1, int(round(0.25 * target_fps)))
+    return step if step <= max_step else 1
+
+
 def _extract_window_frames_once(
     video_path: Path,
     target_fps: float,
@@ -1014,6 +1025,7 @@ def _extract_window_frames_once(
     use_hwaccel: bool = False,
     hdr_lut: np.ndarray | None = None,
     keep_ranges: list[tuple[float, float]] | None = None,
+    start_grid_idx: int | None = None,
 ) -> tuple[list[tuple[float, np.ndarray]], int]:
     merged_ranges: list[tuple[float, float]] | None = None
     if keep_ranges is not None:
@@ -1037,7 +1049,7 @@ def _extract_window_frames_once(
         "-t",
         f"{duration:.6f}",
         "-vf",
-        f"fps={target_fps:.8g}:start_time=0,crop={w}:{h}:{x}:{y}:exact=1",
+        f"fps={target_fps:.12g}:start_time=0,crop={w}:{h}:{x}:{y}:exact=1",
         "-an",
         "-sn",
         "-dn",
@@ -1069,12 +1081,16 @@ def _extract_window_frames_once(
             raw = _read_exact(proc.stdout, frame_bytes)
             if raw is None:
                 break
-            ts = safe_start + (idx / target_fps)
+            ts = (
+                (start_grid_idx + idx) / target_fps
+                if start_grid_idx is not None
+                else (safe_start + (idx / target_fps))
+            )
             idx += 1
             if merged_ranges is not None:
-                while range_idx < len(merged_ranges) and ts > merged_ranges[range_idx][1]:
+                while range_idx < len(merged_ranges) and ts > merged_ranges[range_idx][1] + 1e-9:
                     range_idx += 1
-                if range_idx >= len(merged_ranges) or ts < merged_ranges[range_idx][0]:
+                if range_idx >= len(merged_ranges) or ts < merged_ranges[range_idx][0] - 1e-9:
                     continue
             raw_view = np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 3))
             arr = (
@@ -1118,8 +1134,10 @@ def extract_window_frames(
     fps_cap = max(15.0, float(max_fps))
     src_fps = float(meta.fps or 25.0)
     target_fps = max(15.0, min(fps_cap, src_fps))
-    if 15.0 <= src_fps <= fps_cap:
-        safe_start = math.floor(safe_start * src_fps + 1e-6) / src_fps
+    grid_step = _resolve_window_grid_step(src_fps, target_fps)
+    raw_grid_idx = math.floor(safe_start * target_fps + 1e-6)
+    start_grid_idx = (raw_grid_idx // grid_step) * grid_step
+    safe_start = start_grid_idx / target_fps
     duration = safe_end - safe_start
     if duration <= 0.01:
         return []
@@ -1135,6 +1153,7 @@ def extract_window_frames(
             use_hwaccel=True,
             hdr_lut=hdr_lut,
             keep_ranges=merged_ranges,
+            start_grid_idx=start_grid_idx,
         )
         if frames or rc == 0 or (cancel_event is not None and cancel_event.is_set()):
             return frames
@@ -1150,5 +1169,6 @@ def extract_window_frames(
         use_hwaccel=False,
         hdr_lut=hdr_lut,
         keep_ranges=merged_ranges,
+        start_grid_idx=start_grid_idx,
     )
     return frames

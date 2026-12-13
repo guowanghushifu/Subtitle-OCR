@@ -571,10 +571,30 @@ def synthesize_aligned_line_views(
         )
 
     stack = np.stack(crops, axis=0)
-    med_crop = np.median(stack, axis=0).astype(np.uint8)
-    p80 = np.percentile(stack, 80, axis=0)
-    p20 = np.percentile(stack, 20, axis=0)
-    spread = np.max(p80 - p20, axis=-1).astype(np.float32)
+    sorted_stack = np.sort(stack, axis=0)
+    if (k % 2) == 1:
+        med_crop = sorted_stack[k // 2].copy()
+    else:
+        med_crop = (
+            (sorted_stack[k // 2 - 1].astype(np.uint16) + sorted_stack[k // 2].astype(np.uint16))
+            >> 1
+        ).astype(np.uint8)
+
+    def _sorted_linear_pct(q: float) -> np.ndarray:
+        pos = (q / 100.0) * float(k - 1)
+        lo = int(math.floor(pos))
+        hi = int(math.ceil(pos))
+        if lo == hi:
+            return sorted_stack[lo].astype(np.float32)
+        frac = np.float32(pos - lo)
+        return (
+            sorted_stack[lo].astype(np.float32) * (np.float32(1.0) - frac)
+            + sorted_stack[hi].astype(np.float32) * frac
+        )
+
+    p80 = _sorted_linear_pct(80.0)
+    p20 = _sorted_linear_pct(20.0)
+    spread = np.max(p80 - p20, axis=-1).astype(np.float32, copy=False)
 
     qualities = [_score_crop_quality(c) for c in crops]
     mid_idx = max(range(1, k - 1), key=lambda idx: qualities[idx])
@@ -661,8 +681,8 @@ def _align_ctc_probs_to_anchor(
             aligned.append(p[:min_t])
             continue
 
-        out = p[:min_t].copy()
-        cur_arg = out.argmax(axis=-1).copy()
+        cur_arg = args_per_view[i].copy()
+        perm = list(range(min_t))
         moved: set[int] = set()
         for t in ref_peaks:
             if int(cur_arg[t]) != 0:
@@ -682,16 +702,14 @@ def _align_ctc_probs_to_anchor(
                 cands,
                 key=lambda tv: (
                     1 if int(cur_arg[tv]) == ref_tok else 0,
-                    float(out[tv, ref_tok]),
+                    float(p[perm[tv], ref_tok]),
                 ),
             )
-            tmp = out[t].copy()
-            out[t] = out[best_tv]
-            out[best_tv] = tmp
+            perm[t], perm[best_tv] = perm[best_tv], perm[t]
             cur_arg[t], cur_arg[best_tv] = cur_arg[best_tv], cur_arg[t]
             moved.add(t)
             moved.add(best_tv)
-        aligned.append(out)
+        aligned.append(p[perm] if moved else p[:min_t])
     return aligned
 
 

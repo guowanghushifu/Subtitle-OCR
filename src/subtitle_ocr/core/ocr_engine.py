@@ -162,6 +162,13 @@ class OcrEngine:
             return self._static_coreml.batch_size
         return 1
 
+    @property
+    def cached_rec_buckets(self) -> list[int]:
+        """Return currently cached recognition width buckets ordered LRU to MRU."""
+        if self._static_coreml is not None:
+            return self._static_coreml.cached_rec_buckets
+        return []
+
     def _get_cpu_db_post(self) -> Any:
         db_post = getattr(self._db_local, "db_post", None)
         if db_post is None:

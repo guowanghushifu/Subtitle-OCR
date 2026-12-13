@@ -617,33 +617,36 @@ def build_stroke_template(
     if not gx_list:
         return None
 
-    if len(gx_list) == 1:
-        med_gx = gx_list[0].astype(np.float32)
-        med_gy = gy_list[0].astype(np.float32)
-    elif len(gx_list) == 2:
-        med_gx = (0.5 * (gx_list[0] + gx_list[1])).astype(np.float32)
-        med_gy = (0.5 * (gy_list[0] + gy_list[1])).astype(np.float32)
-    else:
-        med_gx = np.median(np.stack(gx_list, axis=0), axis=0).astype(np.float32)
-        med_gy = np.median(np.stack(gy_list, axis=0), axis=0).astype(np.float32)
-
     u_rect = _union_bbox(boxes)
     ix1, iy1, ix2, iy2 = _norm_rect_to_grid(u_rect, gh, gw, pad=1)
-    roi_mask = np.zeros((gh, gw), dtype=bool)
-    roi_mask[iy1:iy2, ix1:ix2] = True
+    gx_sub = [g[iy1:iy2, ix1:ix2] for g in gx_list]
+    gy_sub = [g[iy1:iy2, ix1:ix2] for g in gy_list]
 
-    mag = np.hypot(med_gx, med_gy)
-    vals = mag[roi_mask]
-    if vals.size == 0:
+    if len(gx_sub) == 1:
+        med_gx_sub = gx_sub[0].astype(np.float32)
+        med_gy_sub = gy_sub[0].astype(np.float32)
+    elif len(gx_sub) == 2:
+        med_gx_sub = (0.5 * (gx_sub[0] + gx_sub[1])).astype(np.float32)
+        med_gy_sub = (0.5 * (gy_sub[0] + gy_sub[1])).astype(np.float32)
+    else:
+        med_gx_sub = np.median(np.stack(gx_sub, axis=0), axis=0).astype(np.float32)
+        med_gy_sub = np.median(np.stack(gy_sub, axis=0), axis=0).astype(np.float32)
+
+    mag_sub = np.hypot(med_gx_sub, med_gy_sub)
+    if mag_sub.size == 0:
         return None
 
-    thr = max(_MIN_TEMPLATE_STROKE_MAG, float(np.percentile(vals, 85)))
-    stroke_mask = roi_mask & (mag >= thr)
-    if not np.any(stroke_mask):
+    thr = max(_MIN_TEMPLATE_STROKE_MAG, float(np.percentile(mag_sub, 85)))
+    sub_mask = mag_sub >= thr
+    if not np.any(sub_mask):
         return None
 
-    ref_gx = np.where(stroke_mask, med_gx, 0.0).astype(np.float32)
-    ref_gy = np.where(stroke_mask, med_gy, 0.0).astype(np.float32)
+    stroke_mask = np.zeros((gh, gw), dtype=bool)
+    stroke_mask[iy1:iy2, ix1:ix2] = sub_mask
+    ref_gx = np.zeros((gh, gw), dtype=np.float32)
+    ref_gy = np.zeros((gh, gw), dtype=np.float32)
+    ref_gx[iy1:iy2, ix1:ix2] = np.where(sub_mask, med_gx_sub, 0.0).astype(np.float32)
+    ref_gy[iy1:iy2, ix1:ix2] = np.where(sub_mask, med_gy_sub, 0.0).astype(np.float32)
     ref_norm = float(
         np.sqrt(np.sum(ref_gx[stroke_mask] ** 2 + ref_gy[stroke_mask] ** 2))
     )
@@ -651,6 +654,64 @@ def build_stroke_template(
         return None
 
     return ref_gx, ref_gy, stroke_mask, ref_norm
+
+
+def compute_window_gradients(
+    window_frames: list[tuple[float, np.ndarray]],
+    grad_size: tuple[int, int] = _DEFAULT_TEMPLATE_SIZE,
+) -> list[tuple[np.ndarray, np.ndarray] | None]:
+    """Compute float32 Sobel (gx, gy) maps at ``grad_size`` once per frame in a window."""
+    gh = max(1, int(grad_size[0]))
+    gw = max(1, int(grad_size[1]))
+    grads: list[tuple[np.ndarray, np.ndarray] | None] = []
+    for _, frame_bgr in window_frames:
+        if frame_bgr is None or frame_bgr.size == 0:
+            grads.append(None)
+            continue
+        gray_f = _to_gray_float32(frame_bgr)
+        resized = _resize_gray(gray_f, gh, gw)
+        gx = cv2.Sobel(resized, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(resized, cv2.CV_32F, 0, 1, ksize=3)
+        grads.append((gx, gy))
+    return grads
+
+
+def score_gradients_against_template(
+    window_grads: list[tuple[np.ndarray, np.ndarray] | None],
+    template: tuple[np.ndarray, np.ndarray, np.ndarray, float] | None,
+) -> np.ndarray:
+    """Compute directional gradient cosine similarity curve s(i) from precomputed window gradients."""
+    n = len(window_grads)
+    if n == 0:
+        return np.zeros((0,), dtype=np.float32)
+    if template is None:
+        return np.zeros((n,), dtype=np.float32)
+
+    ref_gx, ref_gy, stroke_mask, ref_norm = template
+    if ref_norm <= 1e-6 or not np.any(stroke_mask):
+        return np.zeros((n,), dtype=np.float32)
+
+    gh, gw = ref_gx.shape[:2]
+    rx = ref_gx[stroke_mask]
+    ry = ref_gy[stroke_mask]
+    norm_floor = _TEMPLATE_NORM_FLOOR_RATIO * float(ref_norm)
+
+    scores = np.zeros((n,), dtype=np.float32)
+    for idx, pair in enumerate(window_grads):
+        if pair is None:
+            continue
+        gx, gy = pair
+        if gx.shape[:2] != (gh, gw) or gy.shape[:2] != (gh, gw):
+            continue
+        fx = gx[stroke_mask]
+        fy = gy[stroke_mask]
+        cur_norm = float(np.sqrt(np.sum(fx * fx + fy * fy)))
+        denom = float(ref_norm) * max(cur_norm, norm_floor)
+        if denom > 1e-6:
+            dot = float(np.sum(rx * fx + ry * fy))
+            scores[idx] = max(-1.0, min(1.0, dot / denom))
+
+    return scores
 
 
 def score_window_against_template(
@@ -663,32 +724,12 @@ def score_window_against_template(
     if template is None:
         return np.zeros((len(window_frames),), dtype=np.float32)
 
-    ref_gx, ref_gy, stroke_mask, ref_norm = template
+    ref_gx, _ref_gy, stroke_mask, ref_norm = template
     if ref_norm <= 1e-6 or not np.any(stroke_mask):
         return np.zeros((len(window_frames),), dtype=np.float32)
 
-    gh, gw = ref_gx.shape[:2]
-    rx = ref_gx[stroke_mask]
-    ry = ref_gy[stroke_mask]
-    norm_floor = _TEMPLATE_NORM_FLOOR_RATIO * float(ref_norm)
-
-    scores = np.zeros((len(window_frames),), dtype=np.float32)
-    for idx, (_, frame_bgr) in enumerate(window_frames):
-        if frame_bgr is None or frame_bgr.size == 0:
-            continue
-        gray_f = _to_gray_float32(frame_bgr)
-        resized = _resize_gray(gray_f, gh, gw)
-        gx = cv2.Sobel(resized, cv2.CV_32F, 1, 0, ksize=3)
-        gy = cv2.Sobel(resized, cv2.CV_32F, 0, 1, ksize=3)
-        fx = gx[stroke_mask]
-        fy = gy[stroke_mask]
-        cur_norm = float(np.sqrt(np.sum(fx * fx + fy * fy)))
-        denom = float(ref_norm) * max(cur_norm, norm_floor)
-        if denom > 1e-6:
-            dot = float(np.sum(rx * fx + ry * fy))
-            scores[idx] = max(-1.0, min(1.0, dot / denom))
-
-    return scores
+    grads = compute_window_gradients(window_frames, grad_size=ref_gx.shape[:2])
+    return score_gradients_against_template(grads, template)
 
 
 def refine_boundary_changepoint(

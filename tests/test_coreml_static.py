@@ -570,3 +570,60 @@ def test_rec_session_lru_eviction_under_cpu_providers() -> None:
     assert [o.bucket_w for o in outs] == [192, 320, 480, 640]
     assert len(runner._rec_sessions) <= MAX_CACHED_REC_SESSIONS
     assert runner._rec_session_order == [480, 640]
+    assert runner.cached_rec_buckets == [480, 640]
+
+
+def test_adaptive_rec_session_cache_capacity_by_ram(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    real_inf_sess = coreml_static_mod.ort.InferenceSession
+
+    class _FakeCoreMLSession:
+        def __init__(self, model_path: str, sess_options: object, providers: list[object]) -> None:
+            self.is_det = "_det_" in Path(model_path).name
+
+        def get_providers(self) -> list[str]:
+            return ["CoreMLExecutionProvider", "CPUExecutionProvider"]
+
+        def run(self, _outputs: object, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+            arr = next(iter(feed.values()))
+            b, _, h, w = arr.shape
+            if self.is_det:
+                return [np.zeros((b, 1, h, w), dtype=np.float32)]
+            probs = np.zeros((b, max(1, w // 8), 18710), dtype=np.float32)
+            probs[:, :, 0] = 1.0
+            return [probs]
+
+    def _fake_factory(model_path: str, sess_options: object = None, providers: object = None) -> object:
+        if providers == ["CPUExecutionProvider"]:
+            return real_inf_sess(model_path, sess_options=sess_options, providers=providers)
+        return _FakeCoreMLSession(model_path, sess_options, list(providers))  # type: ignore[arg-type]
+
+    monkeypatch.setattr(coreml_static_mod, "get_coreml_cache_root", lambda: tmp_path)
+    monkeypatch.setattr(coreml_static_mod.ort, "InferenceSession", _fake_factory)
+
+    model_dir = get_bundled_model_dir("small")
+    det_path = model_dir / "PP-OCRv6_det_small.onnx"
+    rec_path = model_dir / "PP-OCRv6_rec_small.onnx"
+
+    # 32 GiB RAM -> caches all 5 Rec buckets for CoreML; CPU provider stays capped at 2
+    monkeypatch.setattr(coreml_static_mod, "_get_total_ram_bytes", lambda: 32 * 1024**3)
+    gpu_runner_hi = StaticCoreMLRunner(
+        det_path=det_path, rec_path=rec_path, model_variant="small", force_cpu_providers=False
+    )
+    assert gpu_runner_hi.max_cached_rec_sessions == len(REC_WIDTH_BUCKETS) == 5
+    for bw in REC_WIDTH_BUCKETS:
+        gpu_runner_hi._get_rec_session_with_lock(bw, worker_idx=0)
+    assert gpu_runner_hi.cached_rec_buckets == list(REC_WIDTH_BUCKETS)
+
+    cpu_runner = StaticCoreMLRunner(
+        det_path=det_path, rec_path=rec_path, model_variant="small", force_cpu_providers=True
+    )
+    assert cpu_runner.max_cached_rec_sessions == MAX_CACHED_REC_SESSIONS == 2
+
+    # 8 GiB RAM -> keeps conservative cap of 2 even for CoreML
+    monkeypatch.setattr(coreml_static_mod, "_get_total_ram_bytes", lambda: 8 * 1024**3)
+    gpu_runner_lo = StaticCoreMLRunner(
+        det_path=det_path, rec_path=rec_path, model_variant="small", force_cpu_providers=False
+    )
+    assert gpu_runner_lo.max_cached_rec_sessions == MAX_CACHED_REC_SESSIONS == 2
