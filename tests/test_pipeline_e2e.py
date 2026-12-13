@@ -13,6 +13,7 @@ from subtitle_ocr.core.ocr_engine import OcrEngine
 from subtitle_ocr.core.pipeline import (
     SubtitleOcrPipeline,
     _compute_tile_diff,
+    _format_stage1_progress_msg,
     _merge_switch_line_boxes,
     _prepare_gray,
 )
@@ -1079,6 +1080,135 @@ def test_pipeline_seamless_single_char_bilingual_and_long_numeric_switch_e2e(
         )
         assert abs(got.start_sec - exp_s) <= 0.12, f"Start drift: {got.start_sec} vs {exp_s}"
         assert abs(got.end_sec - exp_e) <= 0.12, f"End drift: {got.end_sec} vs {exp_e}"
+
+
+def test_format_stage1_progress_msg_variants() -> None:
+    assert (
+        _format_stage1_progress_msg(
+            done_items=0,
+            sample_fps=5.0,
+            role_count=1,
+            span_sec=6354.0,
+            has_known_span=True,
+        )
+        == "阶段1/3：GPU 检测与背景过滤 (已扫描 00:00:00 / 01:45:54)"
+    )
+    assert (
+        _format_stage1_progress_msg(
+            done_items=600,
+            sample_fps=5.0,
+            role_count=2,
+            span_sec=6354.0,
+            has_known_span=True,
+        )
+        == "阶段1/3：GPU 检测与背景过滤 (已扫描 00:01:00 / 01:45:54)"
+    )
+    assert (
+        _format_stage1_progress_msg(
+            done_items=999999,
+            sample_fps=5.0,
+            role_count=1,
+            span_sec=6354.0,
+            has_known_span=True,
+        )
+        == "阶段1/3：GPU 检测与背景过滤 (已扫描 01:45:54 / 01:45:54)"
+    )
+    assert (
+        _format_stage1_progress_msg(
+            done_items=50,
+            sample_fps=5.0,
+            role_count=1,
+            span_sec=1.0,
+            has_known_span=False,
+        )
+        == "阶段1/3：GPU 检测与背景过滤 (已扫描 00:00:10)"
+    )
+
+
+def test_v2_stage1_progress_monotonic_under_out_of_order_shards(monkeypatch) -> None:
+    import threading
+
+    import subtitle_ocr.core.pipeline as pipeline_mod
+    from subtitle_ocr.models import VideoMeta
+
+    saw_nonzero_progress = threading.Event()
+    dummy_frame = np.zeros((32, 64, 3), dtype=np.uint8)
+
+    def _fake_stream_roi_frames_sharded(**kwargs):
+        # Simulate Shard 3 (3/4 into a 01:45:54 video) yielding frames first
+        for i in range(25):
+            ts = 4765.5 + i * (16.5 / 24.0)  # 01:19:25 .. 01:19:42
+            yield 23828 + i, ts, {RoiRole.MAIN: dummy_frame}
+
+        assert saw_nonzero_progress.wait(timeout=2.0)
+
+        # Then Shard 0 yields frames from the beginning of the video
+        for i in range(25):
+            ts = 0.1 + i * 0.2
+            yield i, ts, {RoiRole.MAIN: dummy_frame}
+
+    class _FakeStage1Engine:
+        det_gpu_workers = 1
+        _static_coreml = None
+
+        def prepare_det_item(self, frame_bgr: np.ndarray):
+            return None
+
+    monkeypatch.setattr(
+        pipeline_mod, "stream_roi_frames_sharded", _fake_stream_roi_frames_sharded
+    )
+
+    pipe = SubtitleOcrPipeline(
+        ocr_engine=_FakeStage1Engine(),  # type: ignore[arg-type]
+        ffmpeg_path=Path("/usr/bin/true"),
+    )
+    meta = VideoMeta(
+        path=Path("long_movie.mkv"),
+        width=1920,
+        height=1080,
+        fps=25.0,
+        duration_sec=6354.0,
+    )
+    progress_updates: list[tuple[float, str]] = []
+
+    def _on_progress(pct: float, msg: str) -> None:
+        progress_updates.append((pct, msg))
+        if pct > 0.0:
+            saw_nonzero_progress.set()
+
+    raw_records = pipe._run_v2_stage1(
+        video_path=Path("long_movie.mkv"),
+        meta=meta,
+        pixel_rects={RoiRole.MAIN: (0, 800, 1920, 200)},
+        settings=OcrSettings(sample_fps=5.0),
+        safe_start=0.0,
+        safe_end=6354.0,
+        span_sec=6354.0,
+        hdr_lut=None,
+        cancel_event=None,
+        on_progress=_on_progress,
+    )
+
+    assert saw_nonzero_progress.is_set()
+    assert raw_records is not None
+    assert len(raw_records[RoiRole.MAIN]) == 50
+
+    assert progress_updates
+    pcts = [pct for pct, _ in progress_updates]
+    assert pcts == sorted(pcts)
+
+    scanned_secs: list[int] = []
+    for _pct, msg in progress_updates:
+        assert "01:19:" not in msg
+        assert msg.startswith("阶段1/3：GPU 检测与背景过滤 (已扫描 ")
+        assert msg.endswith("/ 01:45:54)")
+        tc = msg.split("(已扫描 ", 1)[1].split(" /", 1)[0]
+        hh, mm, ss = (int(part) for part in tc.split(":"))
+        sec = hh * 3600 + mm * 60 + ss
+        assert sec <= 10
+        scanned_secs.append(sec)
+    assert scanned_secs == sorted(scanned_secs)
+
 
 
 

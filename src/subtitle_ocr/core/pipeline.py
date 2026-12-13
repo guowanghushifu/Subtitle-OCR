@@ -100,6 +100,26 @@ def _format_progress_tc(seconds: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}"
 
 
+def _format_stage1_progress_msg(
+    done_items: int,
+    sample_fps: float,
+    role_count: int,
+    span_sec: float,
+    has_known_span: bool,
+) -> str:
+    eff_fps = max(0.2, float(sample_fps))
+    n_roles = max(1, int(role_count))
+    scanned_sec = max(0.0, float(done_items) / (eff_fps * n_roles))
+    if has_known_span:
+        safe_span = max(0.0, float(span_sec))
+        clamped_sec = min(safe_span, scanned_sec)
+        return (
+            "阶段1/3：GPU 检测与背景过滤 "
+            f"(已扫描 {_format_progress_tc(clamped_sec)} / {_format_progress_tc(safe_span)})"
+        )
+    return f"阶段1/3：GPU 检测与背景过滤 (已扫描 {_format_progress_tc(scanned_sec)})"
+
+
 def _compute_tile_diff(
     prev_gray: np.ndarray, cur_gray: np.ndarray, rows: int = 4, cols: int = 12
 ) -> float:
@@ -722,10 +742,14 @@ class SubtitleOcrPipeline:
         }
         records_lock = threading.Lock()
         done_items = 0
-        max_ts_seen = safe_start
+        eff_fps = max(0.2, float(settings.sample_fps))
+        role_count = max(1, len(pixel_rects))
+        has_known_span = (
+            safe_end is not None and safe_end > safe_start
+        ) or meta.duration_sec > 0.0
         est_total = max(
             1,
-            int(round(span_sec * max(0.2, settings.sample_fps))) * len(pixel_rects),
+            int(round(span_sec * eff_fps)) * role_count,
         )
 
         prep_left_lock = threading.Lock()
@@ -734,12 +758,10 @@ class SubtitleOcrPipeline:
         gpu_left = det_workers
 
         def _append_record(role: RoiRole, rec: _Stage1RawRecord) -> None:
-            nonlocal done_items, max_ts_seen
+            nonlocal done_items
             with records_lock:
                 raw_records_by_role[role].append(rec)
                 done_items += 1
-                if rec.timestamp_sec > max_ts_seen:
-                    max_ts_seen = rec.timestamp_sec
 
         def _decode_worker() -> None:
             try:
@@ -961,13 +983,18 @@ class SubtitleOcrPipeline:
                     break
                 with records_lock:
                     cur_done = done_items
-                    cur_ts = max_ts_seen
                 if on_progress and cur_done > last_reported_done:
                     last_reported_done = cur_done
                     frac = min(0.99, cur_done / float(est_total))
                     on_progress(
                         0.45 * frac,
-                        f"阶段1/3：GPU 检测与背景过滤 ({_format_progress_tc(cur_ts)})",
+                        _format_stage1_progress_msg(
+                            done_items=cur_done,
+                            sample_fps=eff_fps,
+                            role_count=role_count,
+                            span_sec=span_sec,
+                            has_known_span=has_known_span,
+                        ),
                     )
                 for t in post_threads:
                     t.join(timeout=0.05)
