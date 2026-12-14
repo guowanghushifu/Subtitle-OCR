@@ -15,6 +15,7 @@ from subtitle_ocr.core.visual_tracker import (
     compute_visual_continuity,
     compute_window_gradients,
     extract_compact_gradients,
+    is_vertically_scrolling_event,
     refine_boundary_changepoint,
     score_gradients_against_template,
     score_window_against_template,
@@ -542,3 +543,60 @@ def test_visual_continuity_asymmetric_and_clutter_jitter_guards() -> None:
     cont_diff_jit = compute_visual_continuity(rec_a, rec_c)
     assert float(cont_diff_jit.per_band[0]["stroke_grad_cos"]) < 0.48
     assert cont_diff_jit.same_cue is False
+
+
+def test_is_vertically_scrolling_event_catches_credits_preserves_stationary_and_overlaid() -> None:
+    def _draw(img: np.ndarray, text: str, x: int, y: int, fg: tuple[int, int, int] = (240, 240, 240)) -> None:
+        cv2.putText(img, text, (int(x), int(y)), cv2.FONT_HERSHEY_SIMPLEX, 1.35, (0, 0, 0), 5)
+        cv2.putText(img, text, (int(x), int(y)), cv2.FONT_HERSHEY_SIMPLEX, 1.35, fg, 2)
+
+    rw, rh = 1000, 120
+    ts_seq = [round(10.00 + 0.04 * i, 4) for i in range(9)]
+    anchor_t = 10.16
+    box_norm = (0.30, 0.25, 0.68, 0.78)
+
+    # 1) Fast upward scrolling credit (-14 px/frame)
+    fast_frames = []
+    for i, t in enumerate(ts_seq):
+        im = np.full((rh, rw, 3), 18, dtype=np.uint8)
+        _draw(im, "DIRECTOR NAME", 320, 128 - 14 * i)
+        fast_frames.append((t, im))
+    assert is_vertically_scrolling_event(fast_frames, anchor_t, box_norm) is True
+
+    # 2) Moderate upward scrolling credit (-5 px/frame)
+    mod_frames = []
+    for i, t in enumerate(ts_seq):
+        im = np.full((rh, rw, 3), 18, dtype=np.uint8)
+        _draw(im, "PRODUCER CREDIT", 310, 96 - 5 * i)
+        mod_frames.append((t, im))
+    assert is_vertically_scrolling_event(mod_frames, anchor_t, box_norm) is True
+
+    # 3) Stationary dialogue over fast-scrolling busy textured background (-14 px/frame)
+    rng = np.random.default_rng(7)
+    bg_tall = cv2.GaussianBlur(rng.integers(25, 110, size=(360, rw, 3), dtype=np.uint8), (9, 9), 0)
+    stat_bg_frames = []
+    for i, t in enumerate(ts_seq):
+        y0 = 14 * i
+        im = bg_tall[y0 : y0 + rh].copy()
+        _draw(im, "HELLO WORLD", 320, 82)
+        stat_bg_frames.append((t, im))
+    assert is_vertically_scrolling_event(stat_bg_frames, anchor_t, box_norm) is False
+
+    # 4) Stationary fade-out dialogue
+    fade_frames = []
+    for i, t in enumerate(ts_seq):
+        im = bg_tall[80 : 80 + rh].copy()
+        alpha = max(0.25, 1.0 - 0.08 * i)
+        fg_val = int(round(240 * alpha))
+        _draw(im, "FADE SUBTITLE", 315, 82, (fg_val, fg_val, fg_val))
+        fade_frames.append((t, im))
+    assert is_vertically_scrolling_event(fade_frames, anchor_t, box_norm) is False
+
+    # 5) Stationary bright dialogue overlaid directly on top of scrolling dimmer credit
+    overlaid_frames = []
+    for i, t in enumerate(ts_seq):
+        im = np.full((rh, rw, 3), 18, dtype=np.uint8)
+        _draw(im, "CREDIT LINE", 330, 128 - 14 * i, (130, 130, 130))
+        _draw(im, "REAL DIALOGUE", 310, 80, (250, 250, 250))
+        overlaid_frames.append((t, im))
+    assert is_vertically_scrolling_event(overlaid_frames, anchor_t, box_norm) is False

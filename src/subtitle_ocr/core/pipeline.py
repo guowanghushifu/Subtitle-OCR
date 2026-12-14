@@ -82,6 +82,7 @@ from .visual_tracker import (
     build_stroke_template,
     compute_window_gradients,
     extract_compact_gradients,
+    is_vertically_scrolling_event,
     refine_boundary_changepoint,
     score_gradients_against_template,
     score_window_against_template,
@@ -258,6 +259,7 @@ class _V2FetchChunk:
     end_sec: float
     keep_ranges: list[tuple[float, float]] = field(default_factory=list)
     interior_targets: list[tuple[int, float]] = field(default_factory=list)
+    scroll_probes: list[tuple[int, float]] = field(default_factory=list)
     boundary_tasks: list[_V2BoundaryTask] = field(default_factory=list)
 
 
@@ -1216,13 +1218,25 @@ class SubtitleOcrPipeline:
         boundary_tasks: list[_V2BoundaryTask] = []
 
         for idx, ev in enumerate(events):
-            for t in _build_stage2_interior_targets(ev, step_sec):
+            targets = _build_stage2_interior_targets(ev, step_sec)
+            probe_t = (
+                float(ev.timestamps[0]) if ev.timestamps else float(ev.first_seen_t)
+            )
+            for t_i, t in enumerate(targets):
                 ws = max(safe_start, min(t - 0.05, max_end - 0.11))
                 we = min(max_end, max(t + 0.06, ws + 0.11))
                 ks = max(safe_start, float(t) - int_keep_half)
                 ke = min(max_end, float(t) + int_keep_half)
+                if settings.filter_background_text and t_i == 0:
+                    ws = max(safe_start, min(ws, probe_t - 0.16))
+                    we = min(max_end, max(we, probe_t + 0.16))
+                    ks = max(safe_start, min(ks, probe_t - 0.16))
+                    ke = min(max_end, max(ke, probe_t + 0.16))
+                    payload: Any = (idx, float(t), probe_t)
+                else:
+                    payload = (idx, float(t), None)
                 if we > ws + 0.01 and ke >= ks:
-                    raw_intervals.append((ws, we, ks, ke, "int", (idx, float(t))))
+                    raw_intervals.append((ws, we, ks, ke, "int", payload))
 
             if not settings.enable_boundary_refine:
                 continue
@@ -1365,9 +1379,11 @@ class SubtitleOcrPipeline:
 
             c_idx = len(chunks)
             if kind == "int":
-                ev_idx, t = payload
+                ev_idx, t, maybe_probe_t = payload
                 cur_chunk.interior_targets.append((ev_idx, t))
                 int_chunk_sets.setdefault(ev_idx, set()).add(c_idx)
+                if maybe_probe_t is not None:
+                    cur_chunk.scroll_probes.append((ev_idx, maybe_probe_t))
             else:
                 bt: _V2BoundaryTask = payload
                 cur_chunk.boundary_tasks.append(bt)
@@ -1444,6 +1460,7 @@ class SubtitleOcrPipeline:
                 flat_items.append((role, c_idx, ch))
 
         interior_buf: dict[tuple[RoiRole, int], list[tuple[float, np.ndarray]]] = {}
+        scroll_probe_buf: dict[tuple[RoiRole, int], list[tuple[float, np.ndarray]]] = {}
         templates: dict[tuple[RoiRole, int], Any] = {}
         pending_bnds: dict[
             RoiRole, list[tuple[_V2BoundaryTask, list[tuple[float, np.ndarray]]]]
@@ -1464,7 +1481,33 @@ class SubtitleOcrPipeline:
             ev: VisualSubtitleEvent,
             need_template: bool,
             frames_for_ev: list[np.ndarray],
+            scroll_probe_frames: list[tuple[float, np.ndarray]],
         ) -> tuple[Any, list[AlignedLineViews]]:
+            if (
+                settings.filter_background_text
+                and scroll_probe_frames
+                and ev.band_boxes_per_frame
+            ):
+                anchor_boxes = [
+                    b for blist in ev.band_boxes_per_frame[0].values() for b in blist
+                ]
+                if anchor_boxes:
+                    box_norm = (
+                        max(0.0, min(b.x1 for b in anchor_boxes)),
+                        max(0.0, min(b.y1 for b in anchor_boxes)),
+                        min(1.0, max(b.x2 for b in anchor_boxes)),
+                        min(1.0, max(b.y2 for b in anchor_boxes)),
+                    )
+                    probe_t = (
+                        float(ev.timestamps[0])
+                        if ev.timestamps
+                        else float(ev.first_seen_t)
+                    )
+                    if is_vertically_scrolling_event(
+                        scroll_probe_frames, probe_t, box_norm
+                    ):
+                        return None, []
+
             if not frames_for_ev:
                 fallback = extract_single_frame(
                     video_path=video_path,
@@ -1519,44 +1562,65 @@ class SubtitleOcrPipeline:
             left_first_seen_t: float | None,
             right_last_seen_t: float | None,
         ) -> tuple[float | None, float | None, _AmbiguousBoundary | None]:
+            if bt.mode == "appear" and not r_boxes:
+                return None, None, None
+            if bt.mode == "disappear" and not l_boxes:
+                return None, None, None
+            eff_mode = bt.mode
+            eff_left = bt.left_idx
+            eff_right = bt.right_idx
+            if bt.mode == "switch":
+                if not l_boxes and not r_boxes:
+                    return None, None, None
+                if l_boxes and not r_boxes:
+                    eff_mode = "disappear"
+                    eff_right = None
+                elif r_boxes and not l_boxes:
+                    eff_mode = "appear"
+                    eff_left = None
+
             if len(sub_frames) < 2:
                 return None, None, None
 
             ts_list = [fts for fts, _ in sub_frames]
-            if tmpl_l is not None or tmpl_r is not None:
+            if (tmpl_l is not None and eff_left is not None) or (
+                tmpl_r is not None and eff_right is not None
+            ):
                 ref_shape = (
-                    tmpl_l[0].shape[:2] if tmpl_l is not None else tmpl_r[0].shape[:2]
+                    tmpl_l[0].shape[:2]
+                    if (tmpl_l is not None and eff_left is not None)
+                    else tmpl_r[0].shape[:2]
                 )
                 window_grads = compute_window_gradients(sub_frames, grad_size=ref_shape)
                 s_left = (
                     score_gradients_against_template(window_grads, tmpl_l)
-                    if bt.left_idx is not None
+                    if eff_left is not None
                     else None
                 )
                 s_right = (
                     score_gradients_against_template(window_grads, tmpl_r)
-                    if bt.right_idx is not None
+                    if eff_right is not None
                     else None
                 )
             else:
                 zeros = np.zeros((len(sub_frames),), dtype=np.float32)
-                s_left = zeros if bt.left_idx is not None else None
-                s_right = zeros.copy() if bt.right_idx is not None else None
+                s_left = zeros if eff_left is not None else None
+                s_right = zeros.copy() if eff_right is not None else None
 
             boundary_ts, margin = refine_boundary_changepoint(
-                ts_list, s_left, s_right, mode=bt.mode, thresh=0.52
+                ts_list, s_left, s_right, mode=eff_mode, thresh=0.52
             )
             new_left_end: float | None = None
             new_right_start: float | None = None
 
-            if bt.mode == "appear" and right_last_seen_t is not None:
+            if eff_mode == "appear" and right_last_seen_t is not None:
                 if boundary_ts <= right_last_seen_t + 0.04:
                     new_right_start = max(safe_start, boundary_ts)
-            elif bt.mode == "disappear" and left_first_seen_t is not None:
+            elif eff_mode == "disappear" and left_first_seen_t is not None:
                 if boundary_ts >= left_first_seen_t - 0.04:
                     new_left_end = min(max_end, boundary_ts)
             elif (
-                bt.mode == "switch"
+                eff_mode == "switch"
                 and left_first_seen_t is not None
                 and right_last_seen_t is not None
             ):
@@ -1589,9 +1653,9 @@ class SubtitleOcrPipeline:
 
             amb_obj: _AmbiguousBoundary | None = None
             if margin < _AMBIGUOUS_MARGIN_THRESH:
-                if bt.mode == "appear":
+                if eff_mode == "appear":
                     crop_boxes = r_boxes
-                elif bt.mode == "disappear":
+                elif eff_mode == "disappear":
                     crop_boxes = l_boxes
                 else:
                     crop_boxes = _merge_switch_line_boxes(l_boxes, r_boxes)
@@ -1602,9 +1666,9 @@ class SubtitleOcrPipeline:
                     ]
                     amb_obj = _AmbiguousBoundary(
                         role=role,
-                        mode=bt.mode,
-                        left_idx=bt.left_idx,
-                        right_idx=bt.right_idx,
+                        mode=eff_mode,
+                        left_idx=eff_left,
+                        right_idx=eff_right,
                         timestamps=ts_list,
                         line_boxes=crop_boxes,
                         crops_per_frame=crops_per_frame,
@@ -1636,6 +1700,13 @@ class SubtitleOcrPipeline:
             seen_ids: set[int] = set()
             total = in_flight_event_bytes + in_flight_bnd_bytes
             for pairs in interior_buf.values():
+                for _, img in pairs:
+                    if img is not None:
+                        iid = id(img)
+                        if iid not in seen_ids:
+                            seen_ids.add(iid)
+                            total += int(img.nbytes)
+            for pairs in scroll_probe_buf.values():
                 for _, img in pairs:
                     if img is not None:
                         iid = id(img)
@@ -1845,6 +1916,13 @@ class SubtitleOcrPipeline:
                                             (float(target_t), chunk_frames[pos][1])
                                         )
 
+                        for ev_idx, probe_t in ch.scroll_probes:
+                            scroll_probe_buf[(role, ev_idx)] = [
+                                (fts, fimg)
+                                for fts, fimg in chunk_frames
+                                if (probe_t - 0.17 - 1e-9) <= fts <= (probe_t + 0.17 + 1e-9)
+                            ]
+
                         for bt in ch.boundary_tasks:
                             sub_frames = [
                                 (fts, fimg)
@@ -1865,11 +1943,21 @@ class SubtitleOcrPipeline:
                                 paired_frames = interior_buf.pop(key, [])
                                 paired_frames.sort(key=lambda pair: pair[0])
                                 frames_for_ev = [img for _, img in paired_frames]
-                                ev_bytes = sum(
-                                    int(img.nbytes)
-                                    for img in frames_for_ev
-                                    if img is not None
-                                )
+                                probe_frames = scroll_probe_buf.pop(key, [])
+                                seen_ev_ids: set[int] = set()
+                                ev_bytes = 0
+                                for img in frames_for_ev:
+                                    if img is not None:
+                                        iid = id(img)
+                                        if iid not in seen_ev_ids:
+                                            seen_ev_ids.add(iid)
+                                            ev_bytes += int(img.nbytes)
+                                for _, img in probe_frames:
+                                    if img is not None:
+                                        iid = id(img)
+                                        if iid not in seen_ev_ids:
+                                            seen_ev_ids.add(iid)
+                                            ev_bytes += int(img.nbytes)
                                 need_tmpl = (
                                     settings.enable_boundary_refine
                                     and remaining_bt_refs.get(key, 0) > 0
@@ -1882,11 +1970,12 @@ class SubtitleOcrPipeline:
                                     events[ev_idx],
                                     need_tmpl,
                                     frames_for_ev,
+                                    probe_frames,
                                 )
                                 active_event_futs[efut] = key
                                 active_event_bytes[efut] = ev_bytes
                                 in_flight_event_bytes += ev_bytes
-                                del paired_frames, frames_for_ev
+                                del paired_frames, frames_for_ev, probe_frames
                             else:
                                 remaining_int_chunks[key] = rem_chunks
 
@@ -1937,6 +2026,7 @@ class SubtitleOcrPipeline:
                     fut.cancel()
                 for fut in active_bnd_futs:
                     fut.cancel()
+                scroll_probe_buf.clear()
                 active_event_bytes.clear()
                 active_bnd_bytes.clear()
 

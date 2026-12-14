@@ -1994,3 +1994,45 @@ def test_filter_det_boxes_splits_multiband_merged_short_bilingual_box() -> None:
     dup_res = prof.filter_det_boxes([normal_top, normal_bot, merged_short], roi_height=275)
     assert len(dup_res[0]) == 1 and len(dup_res[1]) == 1
     assert dup_res[0][0] is normal_top and dup_res[1][0] is normal_bot
+
+
+def test_dim1_same_row_comotion_drops_merged_credit_singleton_preserves_stationary() -> None:
+    timestamps = [0.0, 0.2, 0.4, 0.6, 0.8]
+    frames: list[list[DetBox]] = []
+    for i in range(5):
+        y1 = 0.40 - 0.04 * i
+        y2 = 0.60 - 0.04 * i
+        row = [
+            _make_det(0.10, 0.16, y1, y2, edge_hash=_distinct_edge_hash(10)),
+            _make_det(0.22, 0.28, y1, y2, edge_hash=_distinct_edge_hash(11)),
+        ]
+        if i == 2:
+            # 1-frame merged wide credit column on the same row (y=0.32..0.52)
+            row.append(_make_det(0.40, 0.54, y1, y2, edge_hash=_distinct_edge_hash(12)))
+        if 1 <= i <= 3:
+            # Multi-frame stationary subtitle sitting on the exact same y-row on frame 2
+            row.append(_make_det(0.70, 0.88, 0.32, 0.52, edge_hash=_distinct_edge_hash(13)))
+        frames.append(row)
+
+    filtered = filter_moving_scene_boxes(frames, timestamps)
+    for i in range(5):
+        kept_hashes = {b.visual.edge_hash for b in filtered[i]}
+        assert _distinct_edge_hash(10) not in kept_hashes
+        assert _distinct_edge_hash(11) not in kept_hashes
+        if i == 2:
+            assert _distinct_edge_hash(12) not in kept_hashes
+        if 1 <= i <= 3:
+            assert _distinct_edge_hash(13) in kept_hashes
+
+    # With only ONE dropped vertical column on that row, the 1-frame singleton is preserved
+    single_col_frames: list[list[DetBox]] = []
+    for i in range(5):
+        y1 = 0.40 - 0.04 * i
+        y2 = 0.60 - 0.04 * i
+        row = [_make_det(0.10, 0.16, y1, y2, edge_hash=_distinct_edge_hash(20))]
+        if i == 2:
+            row.append(_make_det(0.40, 0.54, y1, y2, edge_hash=_distinct_edge_hash(21)))
+        single_col_frames.append(row)
+
+    filtered_single = filter_moving_scene_boxes(single_col_frames, timestamps)
+    assert any(b.visual.edge_hash == _distinct_edge_hash(21) for b in filtered_single[2])

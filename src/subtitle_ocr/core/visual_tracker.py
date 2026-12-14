@@ -817,3 +817,197 @@ def refine_boundary_changepoint(
             float(np.mean(raw_diff[:k_star])) - float(np.mean(raw_diff[k_star:]))
         )
     return boundary_ts, float(margin)
+
+
+def _compute_scroll_edge_map(image_bgr: np.ndarray, max_h: int = 80) -> np.ndarray | None:
+    """Compute resized Sobel edge magnitude map for Stage 2 vertical-scroll checks."""
+    if image_bgr is None or image_bgr.size == 0:
+        return None
+    h, w = image_bgr.shape[:2]
+    if h < 16 or w < 8:
+        return None
+    gray_f = _to_gray_float32(image_bgr)
+    if h > max_h:
+        nw = max(8, int(round(w * max_h / float(h))))
+        gray_f = cv2.resize(gray_f, (nw, max_h), interpolation=cv2.INTER_AREA)
+    gx = cv2.Sobel(gray_f, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray_f, cv2.CV_32F, 0, 1, ksize=3)
+    return np.hypot(gx, gy)
+
+
+def _patch_ncc(a: np.ndarray, b: np.ndarray) -> float:
+    """Compute zero-mean normalized cross-correlation between two equally sized patches."""
+    am = a - float(a.mean())
+    bm = b - float(b.mean())
+    denom = float(np.sqrt(np.sum(am * am) * np.sum(bm * bm)))
+    if denom <= 1e-3:
+        return 0.0
+    return float(np.sum(am * bm) / denom)
+
+
+def _best_vertical_shift_ncc(
+    ea: np.ndarray,
+    eb: np.ndarray,
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    max_dy: int,
+    max_dx: int,
+    min_ov: int,
+) -> tuple[int, int, float, float]:
+    """Find ``(best_dy, best_dx, best_ncc, zero_ncc)`` over vertical/near-vertical shifts."""
+    h, w = ea.shape[:2]
+    zero_ncc = _patch_ncc(ea[y1:y2, x1:x2], eb[y1:y2, x1:x2])
+    best_ncc = zero_ncc
+    best_dy = 0
+    best_dx = 0
+
+    for dy in range(-max_dy, max_dy + 1):
+        ya1 = max(y1, -dy)
+        ya2 = min(y2, h - dy)
+        if ya2 - ya1 < min_ov:
+            continue
+        yb1 = ya1 + dy
+        yb2 = ya2 + dy
+        for dx in range(-max_dx, max_dx + 1):
+            xa1 = max(x1, -dx)
+            xa2 = min(x2, w - dx)
+            if xa2 - xa1 < 4:
+                continue
+            val = _patch_ncc(ea[ya1:ya2, xa1:xa2], eb[yb1:yb2, xa1 + dx : xa2 + dx])
+            if val > best_ncc:
+                best_ncc = val
+                best_dy = dy
+                best_dx = dx
+
+    return best_dy, best_dx, best_ncc, zero_ncc
+
+
+def is_vertically_scrolling_event(
+    probe_frames: list[tuple[float, np.ndarray]],
+    anchor_t: float,
+    box_norm: tuple[float, float, float, float],
+) -> bool:
+    """Return True when dense frames around ``anchor_t`` show purely vertical text scrolling."""
+    if len(probe_frames) < 4:
+        return False
+
+    frames = sorted(
+        (
+            (float(ts), img)
+            for ts, img in probe_frames
+            if img is not None and img.size > 0
+        ),
+        key=lambda pair: pair[0],
+    )
+    if len(frames) < 4:
+        return False
+
+    idx0 = min(range(len(frames)), key=lambda i: abs(frames[i][0] - anchor_t))
+    t0, img0 = frames[idx0]
+    if abs(t0 - anchor_t) > 0.06:
+        return False
+
+    neighbors = [
+        k
+        for k in range(max(0, idx0 - 3), min(len(frames), idx0 + 4))
+        if k != idx0 and 0.02 <= abs(frames[k][0] - t0) <= 0.18
+    ]
+    if len(neighbors) < 2:
+        return False
+
+    e0 = _compute_scroll_edge_map(img0, max_h=80)
+    if e0 is None:
+        return False
+    h, w = e0.shape[:2]
+
+    bx1 = max(0.0, float(box_norm[0]) - 0.008)
+    by1 = max(0.0, float(box_norm[1]) - 0.06)
+    bx2 = min(1.0, float(box_norm[2]) + 0.008)
+    by2 = min(1.0, float(box_norm[3]) + 0.06)
+    x1 = max(0, min(w - 1, int(math.floor(bx1 * w))))
+    y1 = max(0, min(h - 1, int(math.floor(by1 * h))))
+    x2 = max(x1 + 1, min(w, int(math.ceil(bx2 * w))))
+    y2 = max(y1 + 1, min(h, int(math.ceil(by2 * h))))
+
+    min_w = min(w, 16)
+    if x2 - x1 < min_w:
+        cx = 0.5 * (x1 + x2)
+        x1 = max(0, int(math.floor(cx - 0.5 * min_w)))
+        x2 = min(w, x1 + min_w)
+        x1 = max(0, x2 - min_w)
+    min_h = min(h, 10)
+    if y2 - y1 < min_h:
+        cy = 0.5 * (y1 + y2)
+        y1 = max(0, int(math.floor(cy - 0.5 * min_h)))
+        y2 = min(h, y1 + min_h)
+        y1 = max(0, y2 - min_h)
+
+    min_ov = max(6, int(round(0.40 * (y2 - y1))))
+    edge_cache: dict[int, np.ndarray | None] = {}
+
+    def _get_edge(k: int) -> np.ndarray | None:
+        if k not in edge_cache:
+            edge_cache[k] = _compute_scroll_edge_map(frames[k][1], max_h=80)
+        return edge_cache[k]
+
+    # Fast stationary early-exit: check slightly separated neighbors for strong unshifted alignment.
+    for k in neighbors:
+        if abs(frames[k][0] - t0) < 0.065:
+            continue
+        ek = _get_edge(k)
+        if ek is None or ek.shape != e0.shape:
+            continue
+        z_ncc = _patch_ncc(e0[y1:y2, x1:x2], ek[y1:y2, x1:x2])
+        if z_ncc >= 0.72:
+            beaten = False
+            for dy_probe in (-5, -3, 3, 5):
+                ya1 = max(y1, -dy_probe)
+                ya2 = min(y2, h - dy_probe)
+                if ya2 - ya1 < min_ov:
+                    continue
+                val = _patch_ncc(
+                    e0[ya1:ya2, x1:x2],
+                    ek[ya1 + dy_probe : ya2 + dy_probe, x1:x2],
+                )
+                if val > z_ncc + 0.05:
+                    beaten = True
+                    break
+            if not beaten:
+                return False
+
+    max_dy = max(4, int(round(0.50 * h)))
+    max_dx = 2 if w >= 64 else 1
+    votes: list[float] = []
+    for k in neighbors:
+        ek = _get_edge(k)
+        if ek is None or ek.shape != e0.shape:
+            continue
+        best_dy, best_dx, best_ncc, zero_ncc = _best_vertical_shift_ncc(
+            e0, ek, x1, y1, x2, y2, max_dy, max_dx, min_ov
+        )
+        dt = frames[k][0] - t0
+        dy_norm = best_dy / float(h)
+        vy = dy_norm / dt
+        if abs(dy_norm) <= 0.018 and zero_ncc >= 0.55 and (best_ncc - zero_ncc) <= 0.10:
+            return False
+        if (
+            abs(dy_norm) >= 0.035
+            and abs(best_dy) >= max(3, 2 * abs(best_dx))
+            and abs(vy) >= 0.55
+            and best_ncc >= 0.50
+            and (best_ncc - zero_ncc) >= 0.18
+            and zero_ncc <= 0.55
+        ):
+            votes.append(vy)
+
+    neg_v = [v for v in votes if v < 0.0]
+    pos_v = [v for v in votes if v > 0.0]
+    dom = neg_v if len(neg_v) >= len(pos_v) else pos_v
+    if len(dom) < 2:
+        return False
+
+    med_vy = float(np.median(dom))
+    inliers = [v for v in dom if abs(v - med_vy) <= max(0.35, 0.45 * abs(med_vy))]
+    return len(inliers) >= 2

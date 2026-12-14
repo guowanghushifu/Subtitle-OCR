@@ -1896,6 +1896,9 @@ def filter_moving_scene_boxes(
 
     all_tracks = finished_tracks + [nodes for _, nodes in active_tracks]
     drop_keys: set[tuple[int, int]] = set()
+    vert_drop_by_frame: dict[int, list[tuple[DetBox, int]]] = {}
+    seen_vert_keys: set[tuple[int, int]] = set()
+    stationary_keys: set[tuple[int, int]] = set()
 
     for nodes in all_tracks:
         if len(nodes) < 3:
@@ -1963,9 +1966,52 @@ def filter_moving_scene_boxes(
                         if (k >= 2 and all(per_frame_steps[j] < 0.005 - 1e-6 for j in range(k)))
                         else k
                     )
+                    sign_vy = 1 if (b_end.cy - b_start.cy) > 0.0 else -1
+                    is_vert_dom = dy_c >= max(0.025 - 1e-6, 2.0 * dx_c)
                     for idx in range(drop_start, end_k + 1):
-                        drop_keys.add((nodes[idx][0], nodes[idx][1]))
+                        key = (nodes[idx][0], nodes[idx][1])
+                        drop_keys.add(key)
+                        if is_vert_dom and key not in seen_vert_keys:
+                            seen_vert_keys.add(key)
+                            vert_drop_by_frame.setdefault(key[0], []).append(
+                                (nodes[idx][2], sign_vy)
+                            )
             k = end_k
+
+        for f_i, b_i, _ in nodes:
+            if (f_i, b_i) not in drop_keys:
+                stationary_keys.add((f_i, b_i))
+
+    # Same-row co-motion propagation: drop non-stationary 1-2 frame fragments sharing a row
+    # with >= 2 same-direction vertically drifting boxes (e.g., merged credit-roll columns).
+    for f_idx, v_drops in vert_drop_by_frame.items():
+        if len(v_drops) < 2:
+            continue
+        boxes = frame_boxes[f_idx]
+        for b_idx, b in enumerate(boxes):
+            key = (f_idx, b_idx)
+            if key in drop_keys or key in stationary_keys:
+                continue
+            pos_matches = 0
+            neg_matches = 0
+            b_h = max(1e-4, b.bh)
+            for db, sgn in v_drops:
+                y_inter = min(b.y2, db.y2) - max(b.y1, db.y1)
+                if y_inter <= 0.0:
+                    continue
+                y_union = max(b.y2, db.y2) - min(b.y1, db.y1)
+                if (y_inter / max(1e-6, y_union)) < 0.50:
+                    continue
+                bh_ratio = b_h / max(1e-4, db.bh)
+                if not (0.60 <= bh_ratio <= 1.67):
+                    continue
+                if sgn > 0:
+                    pos_matches += 1
+                else:
+                    neg_matches += 1
+                if pos_matches >= 2 or neg_matches >= 2:
+                    drop_keys.add(key)
+                    break
 
     return [
         [b for b_idx, b in enumerate(boxes) if (f_idx, b_idx) not in drop_keys]

@@ -2166,5 +2166,165 @@ def test_build_stage2_interior_targets_densifies_short_events_and_skips_dropout_
     assert _build_stage2_interior_targets(ev2, step_sec=0.2) == [319.1, 319.3]
 
 
+def test_stage2_drops_vertically_scrolling_event_and_respects_filter_flag(monkeypatch) -> None:
+    import cv2
+
+    import subtitle_ocr.core.pipeline as pipeline_mod
+    from subtitle_ocr.core.box_filter import BoxVisualStats, build_det_box
+    from subtitle_ocr.core.visual_tracker import VisualSubtitleEvent
+    from subtitle_ocr.models import VideoMeta
+
+    rw, rh = 1000, 120
+    vis = BoxVisualStats(
+        p95=240.0,
+        p05=18.0,
+        p50=30.0,
+        contrast=222.0,
+        grad95=520.0,
+        light_fg_bgr=np.array([240.0, 240.0, 240.0], dtype=np.float32),
+        dark_fg_bgr=np.array([18.0, 18.0, 18.0], dtype=np.float32),
+        pixel_samples=np.zeros((4, 3), dtype=np.uint8),
+        v_p95=240.0,
+        outline_score=0.7,
+        edge_hash=1,
+    )
+    box_real = build_det_box(
+        np.array([[300, 28], [680, 28], [680, 96], [300, 96]], dtype=np.float32),
+        rw,
+        rh,
+        vis,
+    )
+    box_scroll = build_det_box(
+        np.array([[310, 32], [670, 32], [670, 96], [310, 96]], dtype=np.float32),
+        rw,
+        rh,
+        vis,
+    )
+    assert box_real is not None and box_scroll is not None
+
+    blank_frame = np.full((rh, rw, 3), 18, dtype=np.uint8)
+    real_frame = blank_frame.copy()
+    cv2.putText(real_frame, "HELLO REAL", (315, 82), cv2.FONT_HERSHEY_SIMPLEX, 1.35, (0, 0, 0), 5)
+    cv2.putText(real_frame, "HELLO REAL", (315, 82), cv2.FONT_HERSHEY_SIMPLEX, 1.35, (240, 240, 240), 2)
+
+    def _render_at(t: float) -> np.ndarray:
+        if 0.96 <= t < 1.92:
+            return real_frame
+        if 1.94 <= t <= 2.32:
+            im = blank_frame.copy()
+            y_pos = int(round(136.0 - 350.0 * (t - 1.94)))
+            cv2.putText(im, "CREDIT NAME", (320, y_pos), cv2.FONT_HERSHEY_SIMPLEX, 1.35, (0, 0, 0), 5)
+            cv2.putText(im, "CREDIT NAME", (320, y_pos), cv2.FONT_HERSHEY_SIMPLEX, 1.35, (240, 240, 240), 2)
+            return im
+        return blank_frame
+
+    def _fake_extract_window(**kwargs):
+        s = float(kwargs["start_sec"])
+        e = float(kwargs["end_sec"])
+        out: list[tuple[float, np.ndarray]] = []
+        t = s
+        while t <= e + 1e-6:
+            out.append((round(t, 4), _render_at(t)))
+            t += 0.04
+        return out
+
+    monkeypatch.setattr(pipeline_mod, "extract_window_frames", _fake_extract_window)
+
+    def _make_events() -> list[VisualSubtitleEvent]:
+        return [
+            VisualSubtitleEvent(
+                role=RoiRole.MAIN,
+                event_idx=0,
+                start_sec=0.90,
+                end_sec=1.95,
+                first_seen_t=1.0,
+                last_seen_t=1.8,
+                prev_diff_t=0.8,
+                next_diff_t=2.1,
+                abut_prev=False,
+                abut_next=True,
+                frame_indices=[5, 6, 7, 8, 9],
+                timestamps=[1.0, 1.2, 1.4, 1.6, 1.8],
+                band_boxes_per_frame=[{0: [box_real]} for _ in range(5)],
+                band_polarities={0: "light"},
+                interior_timestamps=[1.2, 1.4, 1.6],
+            ),
+            VisualSubtitleEvent(
+                role=RoiRole.MAIN,
+                event_idx=1,
+                start_sec=1.95,
+                end_sec=2.30,
+                first_seen_t=2.1,
+                last_seen_t=2.1,
+                prev_diff_t=1.8,
+                next_diff_t=2.3,
+                abut_prev=True,
+                abut_next=False,
+                frame_indices=[10],
+                timestamps=[2.1],
+                band_boxes_per_frame=[{0: [box_scroll]}],
+                band_polarities={0: "light"},
+                interior_timestamps=[2.1],
+            ),
+        ]
+
+    class _DummyEngine:
+        pass
+
+    pipe = SubtitleOcrPipeline(ocr_engine=_DummyEngine(), ffmpeg_path=Path("/usr/bin/true"))  # type: ignore[arg-type]
+    meta = VideoMeta(path=Path("scroll.mp4"), width=rw, height=rh, fps=25.0, duration_sec=4.0)
+
+    # 1) filter_background_text=True, enable_boundary_refine=True
+    evs_ref = _make_events()
+    lv_ref, amb_ref = pipe._run_v2_stage2(
+        video_path=Path("scroll.mp4"),
+        meta=meta,
+        pixel_rects={RoiRole.MAIN: (0, 0, rw, rh)},
+        events_by_role={RoiRole.MAIN: evs_ref},
+        settings=OcrSettings(sample_fps=5.0, filter_background_text=True, enable_boundary_refine=True),
+        safe_start=0.0,
+        safe_end=4.0,
+        hdr_lut=None,
+        cancel_event=None,
+        on_progress=None,
+    )
+    assert len(lv_ref[RoiRole.MAIN][0]) >= 1 and lv_ref[RoiRole.MAIN][0][0].views
+    assert lv_ref[RoiRole.MAIN][1] == []
+    assert all(not (a.mode == "switch" and a.right_idx == 1) for a in amb_ref)
+    assert evs_ref[0].end_sec <= 2.05
+
+    # 2) filter_background_text=True, enable_boundary_refine=False
+    lv_noref, _ = pipe._run_v2_stage2(
+        video_path=Path("scroll.mp4"),
+        meta=meta,
+        pixel_rects={RoiRole.MAIN: (0, 0, rw, rh)},
+        events_by_role={RoiRole.MAIN: _make_events()},
+        settings=OcrSettings(sample_fps=5.0, filter_background_text=True, enable_boundary_refine=False),
+        safe_start=0.0,
+        safe_end=4.0,
+        hdr_lut=None,
+        cancel_event=None,
+        on_progress=None,
+    )
+    assert len(lv_noref[RoiRole.MAIN][0]) >= 1 and lv_noref[RoiRole.MAIN][0][0].views
+    assert lv_noref[RoiRole.MAIN][1] == []
+
+    # 3) filter_background_text=False preserves both
+    lv_off, _ = pipe._run_v2_stage2(
+        video_path=Path("scroll.mp4"),
+        meta=meta,
+        pixel_rects={RoiRole.MAIN: (0, 0, rw, rh)},
+        events_by_role={RoiRole.MAIN: _make_events()},
+        settings=OcrSettings(sample_fps=5.0, filter_background_text=False, enable_boundary_refine=True),
+        safe_start=0.0,
+        safe_end=4.0,
+        hdr_lut=None,
+        cancel_event=None,
+        on_progress=None,
+    )
+    assert len(lv_off[RoiRole.MAIN][0]) >= 1 and lv_off[RoiRole.MAIN][0][0].views
+    assert len(lv_off[RoiRole.MAIN][1]) >= 1 and lv_off[RoiRole.MAIN][1][0].views
+
+
 
 
