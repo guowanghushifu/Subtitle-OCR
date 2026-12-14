@@ -297,7 +297,9 @@ def _build_stage2_interior_targets(
     if span < 0.20:
         return base
 
-    margin = min(0.06, 0.15 * span)
+    margin = (
+        min(0.10, 0.20 * span) if float(step_sec) <= 0.12 else min(0.06, 0.15 * span)
+    )
     safe_lo = ts[0] + margin
     safe_hi = ts[-1] - margin
     if safe_hi <= safe_lo + 0.06:
@@ -348,6 +350,26 @@ def _build_stage2_interior_targets(
         if not out or abs(t_val - out[-1]) > 1e-4:
             out.append(t_val)
     return out if len(out) > len(base) else base
+
+
+def _needs_stage2_scroll_probe(ev: VisualSubtitleEvent) -> bool:
+    """Return True if an event is too brief or vertically shifting to skip Stage-2 scroll check."""
+    if len(ev.timestamps) < 3 or (ev.last_seen_t - ev.first_seen_t) < 0.45:
+        return True
+    if len(ev.band_boxes_per_frame) < 3:
+        return True
+    per_band_cys: dict[int, list[float]] = {}
+    for frame_map in ev.band_boxes_per_frame:
+        for b_idx, boxes in frame_map.items():
+            if not boxes:
+                continue
+            y1 = min(float(b.y1) for b in boxes)
+            y2 = max(float(b.y2) for b in boxes)
+            per_band_cys.setdefault(b_idx, []).append(0.5 * (y1 + y2))
+    multi_frame_bands = [cys for cys in per_band_cys.values() if len(cys) >= 3]
+    if not multi_frame_bands:
+        return True
+    return any((max(cys) - min(cys)) > 0.025 for cys in multi_frame_bands)
 
 
 @dataclass(slots=True)
@@ -1202,7 +1224,9 @@ class SubtitleOcrPipeline:
             return [], {}, {}
 
         step_sec = 1.0 / max(0.2, float(settings.sample_fps))
-        b_half = 0.25 + 0.25 * step_sec
+        b_half = min(0.30, max(0.14, 1.40 * step_sec))
+        edge_pad_out = min(0.12, max(0.08, 0.70 * step_sec))
+        edge_pad_in = min(0.15, max(0.09, 0.85 * step_sec))
         max_end = (
             safe_end
             if safe_end is not None
@@ -1232,7 +1256,11 @@ class SubtitleOcrPipeline:
                 we = min(max_end, max(t + 0.06, ws + 0.11))
                 ks = max(safe_start, float(t) - int_keep_half)
                 ke = min(max_end, float(t) + int_keep_half)
-                if settings.filter_background_text and t_i == 0:
+                if (
+                    settings.filter_background_text
+                    and t_i == 0
+                    and _needs_stage2_scroll_probe(ev)
+                ):
                     ws = max(safe_start, min(ws, probe_t - 0.16))
                     we = min(max_end, max(we, probe_t + 0.16))
                     ks = max(safe_start, min(ks, probe_t - 0.16))
@@ -1252,8 +1280,8 @@ class SubtitleOcrPipeline:
                     if ev.prev_diff_t is not None
                     else (ev.first_seen_t - step_sec)
                 )
-                ws = max(safe_start, min(ev.start_sec - b_half, raw_start - 0.12))
-                we = min(max_end, max(ev.start_sec + b_half, ev.first_seen_t + 0.15))
+                ws = max(safe_start, min(ev.start_sec - b_half, raw_start - edge_pad_out))
+                we = min(max_end, max(ev.start_sec + b_half, ev.first_seen_t + edge_pad_in))
                 if idx > 0 and events[idx - 1].last_seen_t + 0.08 < ev.first_seen_t:
                     ws = max(ws, events[idx - 1].last_seen_t + 0.04)
                 if ev.abut_next and idx + 1 < len(events):
@@ -1284,12 +1312,12 @@ class SubtitleOcrPipeline:
                 ws = max(
                     safe_start,
                     ev.first_seen_t - 0.02,
-                    min(mid_t - b_half, ev.last_seen_t - 0.15),
+                    min(mid_t - b_half, ev.last_seen_t - edge_pad_in),
                 )
                 we = min(
                     max_end,
                     nxt.last_seen_t + 0.02,
-                    max(mid_t + b_half, nxt.first_seen_t + 0.15),
+                    max(mid_t + b_half, nxt.first_seen_t + edge_pad_in),
                 )
                 if we - ws > 0.05:
                     tid = len(boundary_tasks)
@@ -1311,8 +1339,8 @@ class SubtitleOcrPipeline:
                     if ev.next_diff_t is not None
                     else (ev.last_seen_t + step_sec)
                 )
-                ws = max(safe_start, min(ev.end_sec - b_half, ev.last_seen_t - 0.15))
-                we = min(max_end, max(ev.end_sec + b_half, raw_end + 0.12))
+                ws = max(safe_start, min(ev.end_sec - b_half, ev.last_seen_t - edge_pad_in))
+                we = min(max_end, max(ev.end_sec + b_half, raw_end + edge_pad_out))
                 if idx > 0 and not ev.abut_prev:
                     lower_lim = events[idx - 1].last_seen_t + 0.04
                 else:
@@ -1901,7 +1929,7 @@ class SubtitleOcrPipeline:
                         events = events_by_role[role]
                         crop_rect = pixel_rects[role]
                         _, _, roi_w, roi_h = crop_rect
-                        match_tol = max(0.15, step_sec)
+                        match_tol = max(0.10, step_sec)
 
                         touched_events: set[int] = set()
                         if ch.interior_targets:

@@ -441,20 +441,50 @@ def compute_visual_continuity(
     )
 
 
+def _score_record_for_fusion(rec: VisualFrameRecord) -> tuple[int, float]:
+    """Score one frame for fusion sampling by active band count and mean contrast/sharpness."""
+    n_bands = 0
+    scores: list[float] = []
+    for boxes in rec.band_boxes.values():
+        if not boxes:
+            continue
+        n_bands += 1
+        for b in boxes:
+            scores.append(float(b.visual.contrast) + 0.5 * float(b.visual.grad95))
+    if not scores:
+        return 0, 0.0
+    return n_bands, float(np.mean(scores))
+
+
 def _sample_interior_timestamps(
     timestamps: list[float],
     max_samples: int = 11,
     sample_fps: float = 5.0,
+    frame_scores: list[tuple[int, float]] | None = None,
 ) -> list[float]:
     n = len(timestamps)
     if n == 0:
         return []
     if n <= 2:
         return list(timestamps)
-    trim = max(1, int(round(max(0.2, float(sample_fps)) / 5.0)))
-    inner = timestamps[trim:-trim] if n > 2 * trim else timestamps[1:-1]
+    trim = 2 if (float(sample_fps) >= 7.5 and n >= 9) else 1
+    inner = timestamps[trim:-trim]
     if len(inner) <= max_samples:
         return list(inner)
+    if frame_scores is not None and len(frame_scores) == n:
+        inner_scores = frame_scores[trim:-trim]
+        edges = np.linspace(0, len(inner), max_samples + 1)
+        chosen: list[float] = []
+        for b in range(max_samples):
+            lo = int(round(edges[b]))
+            hi = min(len(inner), max(lo + 1, int(round(edges[b + 1]))))
+            mid = 0.5 * (lo + hi - 1)
+            best_i = max(
+                range(lo, hi),
+                key=lambda i: (inner_scores[i][0], inner_scores[i][1], -abs(i - mid)),
+            )
+            chosen.append(inner[best_i])
+        return chosen
     indices = np.round(np.linspace(0, len(inner) - 1, max_samples)).astype(int)
     return [inner[int(i)] for i in indices]
 
@@ -551,8 +581,8 @@ def segment_visual_events(
     if not raw_events:
         return []
 
-    # Bridge brief empty OCR/Det dropouts (<= 0.4s / ~0.2s gap) when continuity passes
-    max_bridge_idx_gap = max(2, int(math.ceil(0.20 * fps_val)) + 1)
+    # Bridge brief empty OCR/Det dropouts (<= 0.40s gap) when continuity passes
+    max_bridge_idx_gap = max(2, int(round(0.40 * fps_val)))
     merged_raw: list[_RawVisualEvent] = [raw_events[0]]
     for nxt in raw_events[1:]:
         prev_ev = merged_raw[-1]
@@ -600,7 +630,10 @@ def segment_visual_events(
                 band_boxes_per_frame=[r.band_boxes for r in recs],
                 band_polarities=dict(pol_map),
                 interior_timestamps=_sample_interior_timestamps(
-                    timestamps, max_samples=11, sample_fps=fps_val
+                    timestamps,
+                    max_samples=11,
+                    sample_fps=fps_val,
+                    frame_scores=[_score_record_for_fusion(r) for r in recs],
                 ),
             )
         )

@@ -614,21 +614,85 @@ def test_10fps_dropout_bridging_and_interior_trim() -> None:
             return VisualFrameRecord(idx, ts, empty_pm, None, None, {})
         return VisualFrameRecord(idx, ts, pm_a, gx_a, gy_a, bb_a)
 
-    # 2-frame empty dropout (gap of 3 indices = 0.30s center-to-center, 0.20s blank) bridges at 10 fps
+    # 2-frame and 3-frame empty dropouts (<= 0.40s gap) both bridge cleanly at 10 fps
     recs_drop2 = [_rec(0), _rec(1), _rec(2, True), _rec(3, True), _rec(4), _rec(5)]
     evs_bridged = segment_visual_events(RoiRole.MAIN, recs_drop2, sample_fps=10.0)
     assert len(evs_bridged) == 1
     assert evs_bridged[0].frame_indices == [0, 1, 4, 5]
+
+    recs_drop3 = [
+        _rec(0),
+        _rec(1),
+        _rec(2, True),
+        _rec(3, True),
+        _rec(4, True),
+        _rec(5),
+        _rec(6),
+    ]
+    evs_bridged3 = segment_visual_events(RoiRole.MAIN, recs_drop3, sample_fps=10.0)
+    assert len(evs_bridged3) == 1
+    assert evs_bridged3[0].frame_indices == [0, 1, 5, 6]
 
     # 4-frame empty dropout (0.50s > max_gap=0.40s) stays unbridged at 10 fps
     recs_drop4 = [_rec(0), _rec(1), _rec(2, True), _rec(3, True), _rec(4, True), _rec(5, True), _rec(6), _rec(7)]
     evs_split = segment_visual_events(RoiRole.MAIN, recs_drop4, sample_fps=10.0)
     assert len(evs_split) == 2
 
-    # _sample_interior_timestamps at 10 fps trims 2 frames (0.20s) on len>=6 cues and stays valid for 3-4 frames
+    # _sample_interior_timestamps trims 1 frame on 10fps cues with n < 9 (keeping 4 interior frames on 0.5s cues)
+    # and trims 2 frames on n >= 9
     ts6 = [round(0.1 * i, 1) for i in range(6)]
-    assert _sample_interior_timestamps(ts6, sample_fps=10.0) == [0.2, 0.3]
+    assert _sample_interior_timestamps(ts6, sample_fps=10.0) == [0.1, 0.2, 0.3, 0.4]
+    ts10 = [round(0.1 * i, 1) for i in range(10)]
+    assert _sample_interior_timestamps(ts10, sample_fps=10.0) == [0.2, 0.3, 0.4, 0.5, 0.6, 0.7]
     ts4 = [round(0.1 * i, 1) for i in range(4)]
     assert _sample_interior_timestamps(ts4, sample_fps=10.0) == [0.1, 0.2]
     ts3 = [round(0.1 * i, 1) for i in range(3)]
     assert _sample_interior_timestamps(ts3, sample_fps=10.0) == [0.1]
+
+
+def test_quality_guided_stratified_interior_sampling() -> None:
+    ts = [round(0.1 * i, 1) for i in range(20)]
+    # trim=2 leaves indices 2..17 (0.2..1.7), partitioned into 4 buckets of 4 each:
+    # [2..5], [6..9], [10..13], [14..17]
+    scores: list[tuple[int, float]] = [(1, 100.0) for _ in range(20)]
+    scores[3] = (2, 180.0)  # bucket 0 best (t=0.3)
+    scores[9] = (2, 220.0)  # bucket 1 best (t=0.9)
+    scores[10] = (1, 900.0)  # missing secondary band must lose to full-band frame in bucket 2
+    scores[11] = (2, 160.0)  # bucket 2 best (t=1.1)
+    scores[15] = (2, 250.0)  # bucket 3 best (t=1.5)
+    picked = _sample_interior_timestamps(ts, max_samples=4, sample_fps=10.0, frame_scores=scores)
+    assert picked == [0.3, 0.9, 1.1, 1.5]
+
+    # End-to-end segment_visual_events prefers crisp frames over blurred frames in each bucket
+    img_clean, bb_clean, pm_clean = _render_roi_with_text([("清晰内部字幕", 54, (255, 255, 255), None)])
+    gx_c, gy_c = extract_compact_gradients(img_clean)
+    img_blur = cv2.GaussianBlur(img_clean, (9, 9), 3.0)
+    b0 = next(iter(bb_clean[0]))
+    x1_px, y1_px = float(np.min(b0.box[:, 0])), float(np.min(b0.box[:, 1]))
+    x2_px, y2_px = float(np.max(b0.box[:, 0])), float(np.max(b0.box[:, 1]))
+    vis_blur = extract_box_visual_stats(img_blur, x1_px, y1_px, x2_px, y2_px)
+    blur_box = build_det_box(b0.box, img_clean.shape[1], img_clean.shape[0], vis_blur)
+    assert blur_box is not None
+    assert (blur_box.visual.contrast + 0.5 * blur_box.visual.grad95) < (
+        b0.visual.contrast + 0.5 * b0.visual.grad95
+    )
+
+    # 26 records at 10fps -> trim=2 leaves 22 inner records (idx 2..23) in 11 2-frame buckets
+    blur_indices = {3, 6, 9, 12, 14, 19}
+    recs = [
+        VisualFrameRecord(
+            idx,
+            0.05 + 0.10 * idx,
+            pm_clean,
+            gx_c,
+            gy_c,
+            {0: [blur_box]} if idx in blur_indices else bb_clean,
+        )
+        for idx in range(26)
+    ]
+    evs = segment_visual_events(RoiRole.MAIN, recs, sample_fps=10.0)
+    assert len(evs) == 1
+    chosen_ts = [round(t, 4) for t in evs[0].interior_timestamps]
+    assert len(chosen_ts) == 11
+    for bi in blur_indices:
+        assert round(0.05 + 0.10 * bi, 4) not in chosen_ts

@@ -77,35 +77,41 @@ _MAX_CLUSTER_UNIQUE_INPUTS = 256
 
 
 def _collect_distinct_hash_samples(
-    boxes: list[DetBox], max_per_hash: int = 2, max_unique: int = _MAX_CLUSTER_UNIQUE_INPUTS
+    boxes: list[DetBox],
+    max_per_hash: int = 2,
+    max_unique: int = _MAX_CLUSTER_UNIQUE_INPUTS,
+    min_repeat_hits: int = 2,
 ) -> list[DetBox]:
-    """Prioritize multi-frame repeated visual hashes so 1-frame random noise cannot swamp cues."""
-    first_seen: dict[int, DetBox] = {}
-    repeated: list[DetBox] = []
-    rep_counts: dict[int, int] = {}
+    """Prioritize multi-frame repeated visual hashes so brief flashes cannot swamp cues."""
+    req_hits = max(2, int(min_repeat_hits))
+    buckets: dict[int, list[DetBox]] = {}
+    hit_counts: dict[int, int] = {}
 
     for b in boxes:
         h = int(b.visual.edge_hash) & 0xFFFFFFFFFFFFFFFF
-        if h not in first_seen:
-            first_seen[h] = b
-        else:
-            cnt = rep_counts.get(h, 0)
-            if cnt == 0:
-                repeated.append(first_seen[h])
-                repeated.append(b)
-                rep_counts[h] = 2
-            elif cnt < max_per_hash:
-                repeated.append(b)
-                rep_counts[h] = cnt + 1
+        hit_counts[h] = hit_counts.get(h, 0) + 1
+        bucket = buckets.get(h)
+        if bucket is None:
+            buckets[h] = [b]
+        elif len(bucket) < max_per_hash:
+            bucket.append(b)
 
-    if len(rep_counts) >= 64:
+    repeated_hashes = [h for h, cnt in hit_counts.items() if cnt >= req_hits]
+    repeated: list[DetBox] = []
+    for h in repeated_hashes:
+        repeated.extend(buckets[h])
+
+    if len(repeated_hashes) >= 64:
         return _sample_bucket_items(repeated, max_unique * max_per_hash)
 
-    singletons = [b for h, b in first_seen.items() if h not in rep_counts]
-    rem = max(0, max_unique - len(rep_counts))
-    if len(singletons) > rem:
-        singletons = _sample_bucket_items(singletons, rem)
-    return repeated + singletons
+    rem = max(0, max_unique - len(repeated_hashes))
+    non_repeated: list[DetBox] = []
+    for h, cnt in hit_counts.items():
+        if cnt < req_hits:
+            non_repeated.extend(buckets[h])
+    if len(non_repeated) > rem:
+        non_repeated = _sample_bucket_items(non_repeated, rem)
+    return repeated + non_repeated
 
 
 def _cluster_by_edge_hash(
@@ -113,13 +119,19 @@ def _cluster_by_edge_hash(
     max_hamming: int = _EDGE_HASH_DISTINCT_DIST,
     max_clusters: int | None = None,
     max_unique_inputs: int | None = _MAX_CLUSTER_UNIQUE_INPUTS,
+    min_repeat_hits: int = 2,
 ) -> list[list[DetBox]]:
     """Group DetBoxes into visual clusters using a capacity-doubling uint64 rep buffer."""
     if not boxes:
         return []
 
     sampled = (
-        _collect_distinct_hash_samples(boxes, max_per_hash=_MAX_PER_TEXT_SAMPLES, max_unique=max_unique_inputs)
+        _collect_distinct_hash_samples(
+            boxes,
+            max_per_hash=_MAX_PER_TEXT_SAMPLES,
+            max_unique=max_unique_inputs,
+            min_repeat_hits=min_repeat_hits,
+        )
         if max_unique_inputs is not None and len(boxes) > max_unique_inputs
         else boxes
     )
@@ -191,12 +203,15 @@ def _dedup_boxes_by_visual(
     boxes: list[DetBox],
     max_per_cluster: int = _MAX_PER_TEXT_SAMPLES,
     max_hamming: int = _EDGE_HASH_DISTINCT_DIST,
+    min_repeat_hits: int = 2,
 ) -> list[DetBox]:
     """Cap samples per visual edge_hash cluster so static watermarks cannot dominate."""
     if max_per_cluster <= 0 or not boxes:
         return []
     out: list[DetBox] = []
-    for cluster in _cluster_by_edge_hash(boxes, max_hamming=max_hamming):
+    for cluster in _cluster_by_edge_hash(
+        boxes, max_hamming=max_hamming, min_repeat_hits=min_repeat_hits
+    ):
         out.extend(_sample_bucket_items(cluster, max_per_cluster))
     return out
 
@@ -477,9 +492,16 @@ def _build_vertical_band(boxes: list[BoxFeature]) -> VerticalBand:
     return _build_vertical_band_from_samples(stats_boxes, len(boxes))
 
 
-def _build_visual_vertical_band(boxes: list[DetBox]) -> VerticalBand:
+def _build_visual_vertical_band(
+    boxes: list[DetBox], min_repeat_hits: int = 2
+) -> VerticalBand:
     """Compute per-band geometric and visual medians from visually deduplicated DetBoxes."""
-    stats_boxes = _dedup_boxes_by_visual(boxes, _MAX_PER_TEXT_SAMPLES) or boxes
+    stats_boxes = (
+        _dedup_boxes_by_visual(
+            boxes, _MAX_PER_TEXT_SAMPLES, min_repeat_hits=min_repeat_hits
+        )
+        or boxes
+    )
     return _build_vertical_band_from_samples(stats_boxes, len(boxes))
 
 
@@ -1398,6 +1420,7 @@ def _learn_alignment_from_frames(
     best_cy: float,
     cluster_key_fn: Callable[[list[_T]], object],
     line_key_fn: Callable[[list[_T]], object],
+    min_repeat_hits: int = 1,
 ) -> tuple[str, float, float]:
     """Learn horizontal alignment mode from primary-band lines while filtering static row logos."""
     prim_frame_lines: list[list[list[tuple[object, list[_T]]]]] = []
@@ -1460,6 +1483,7 @@ def _learn_alignment_from_frames(
                     static_keys.add(cl_key)
 
     line_extents_by_key: dict[object, list[tuple[float, float, float]]] = {}
+    key_hits: dict[object, int] = {}
     for frame_lines in prim_frame_lines:
         for tagged_clusters in frame_lines:
             if len(tagged_clusters) >= 2:
@@ -1475,9 +1499,19 @@ def _learn_alignment_from_frames(
             nx2 = max(b.x2 for b in kept_boxes)  # type: ignore[attr-defined]
             ncx = 0.5 * (nx1 + nx2)
             lkey = line_key_fn(kept_boxes)
+            key_hits[lkey] = key_hits.get(lkey, 0) + 1
             bucket = line_extents_by_key.setdefault(lkey, [])
             if len(bucket) < _MAX_PER_TEXT_SAMPLES:
                 bucket.append((ncx, nx1, nx2))
+
+    req_hits = max(1, int(min_repeat_hits))
+    if req_hits >= 2:
+        stable_keys = [k for k, cnt in key_hits.items() if cnt >= req_hits]
+        if len(stable_keys) >= 6:
+            flat_extents = [
+                ext for k in stable_keys for ext in line_extents_by_key[k]
+            ]
+            return _select_alignment_from_extents(flat_extents)
 
     flat_extents = [ext for ext_list in line_extents_by_key.values() for ext in ext_list]
     return _select_alignment_from_extents(flat_extents)
@@ -1921,6 +1955,7 @@ def filter_moving_scene_boxes(
         for i in range(n_frames)
     ]
     rate_scale = _estimate_sample_rate_scale(ts)
+    vel_thresh = 0.005 / float(rate_scale)
 
     # Each active track stores (last_frame_idx, [(frame_idx, box_idx, DetBox), ...])
     active_tracks: list[tuple[int, list[tuple[int, int, DetBox]]]] = []
@@ -1942,26 +1977,52 @@ def filter_moving_scene_boxes(
         edges: list[tuple[float, int, int]] = []
         for t_pos, (last_f, nodes) in enumerate(active_tracks):
             prev_box = nodes[-1][2]
+            cur_gap = max(1, f_idx - last_f)
             has_vel = len(nodes) >= 2
             pdx = prev_box.cx - nodes[-2][2].cx if has_vel else 0.0
             pdy = prev_box.cy - nodes[-2][2].cy if has_vel else 0.0
+            prev_gap = max(1, last_f - nodes[-2][0]) if has_vel else 1
             for b_idx, cur in enumerate(boxes):
                 bh_ratio = cur.bh / max(1e-4, prev_box.bh)
                 bw_ratio = cur.bw / max(1e-4, prev_box.bw)
-                if not (0.65 <= bh_ratio <= 1.54 and 0.55 <= bw_ratio <= 1.82):
+                if not (0.55 <= bw_ratio <= 1.82):
                     continue
                 dx = cur.cx - prev_box.cx
                 dy = cur.cy - prev_box.cy
+                vert_col_aligned = (
+                    abs(dx) <= 0.025
+                    and abs(cur.x1 - prev_box.x1) <= 0.025
+                    and abs(cur.x2 - prev_box.x2) <= 0.025
+                    and 0.75 <= bw_ratio <= 1.33
+                )
+                edge_clipped = (
+                    prev_box.y1 <= 0.04
+                    or prev_box.y2 >= 0.96
+                    or cur.y1 <= 0.04
+                    or cur.y2 >= 0.96
+                )
+                bh_ok = (0.65 <= bh_ratio <= 1.54) or (
+                    edge_clipped and vert_col_aligned and 0.18 <= bh_ratio <= 5.5
+                )
+                if not bh_ok:
+                    continue
                 if abs(dy) > max(0.10, 1.5 * max(prev_box.bh, cur.bh)) or abs(dx) > 0.25:
                     continue
                 dist = math.hypot(dx, dy)
-                if dist > 0.25:
+                max_dist = 0.60 if (vert_col_aligned and cur_gap == 1) else 0.25
+                if dist > max_dist:
                     continue
-                if has_vel and math.hypot(pdx, pdy) >= 0.005:
-                    pred_dist = math.hypot(cur.cx - (prev_box.cx + pdx), cur.cy - (prev_box.cy + pdy))
+                if has_vel and math.hypot(pdx, pdy) >= vel_thresh:
+                    scale_g = float(cur_gap) / float(prev_gap)
+                    pred_dist = math.hypot(
+                        cur.cx - (prev_box.cx + pdx * scale_g),
+                        cur.cy - (prev_box.cy + pdy * scale_g),
+                    )
                     cost = min(dist, 0.7 * dist + 0.5 * pred_dist)
                 else:
                     cost = dist
+                if cur_gap > 1:
+                    cost += 0.05 * float(cur_gap - 1)
                 if prev_box.visual.edge_hash != 0 and cur.visual.edge_hash != 0:
                     cost += 0.002 * edge_hash_distance(
                         prev_box.visual.edge_hash, cur.visual.edge_hash
@@ -2154,6 +2215,7 @@ def detect_static_watermark_zones(
         for i in range(n_frames)
     ]
     rate_scale = _estimate_sample_rate_scale(ts)
+    vel_thresh = 0.005 / float(rate_scale)
     min_frames_eff = max(1, int(min_frames) * rate_scale)
     pos_dts = [ts[i + 1] - ts[i] for i in range(n_frames - 1) if ts[i + 1] > ts[i]]
     step_est = float(np.median(pos_dts)) if pos_dts else 0.0
@@ -2323,6 +2385,7 @@ def fit_visual_subtitle_profile(
 ) -> SubtitleProfile | None:
     """Dim 3: Fit a SubtitleProfile from pre-Rec DetBoxes using visual edge_hash diversity."""
     rate_scale = _estimate_sample_rate_scale(timestamps)
+    min_repeat_hits = 1 + rate_scale
     unique_frames = _dedup_unique_frames(frame_det_boxes)
 
     def _learn_visual_align(uframes: list[list[DetBox]], cy: float) -> tuple[str, float, float]:
@@ -2368,6 +2431,7 @@ def fit_visual_subtitle_profile(
             cy,
             cluster_key_fn=_vis_cluster_key,
             line_key_fn=lambda kboxes: _vis_cluster_key(kboxes),
+            min_repeat_hits=min_repeat_hits,
         )
 
     return _fit_profile_core(
@@ -2377,8 +2441,12 @@ def fit_visual_subtitle_profile(
         distinct_count_fn=lambda boxes, cap=17: _count_distinct_visual_clusters(
             boxes, cap=cap, max_hamming=_EDGE_HASH_DISTINCT_DIST
         ),
-        dedup_fn=lambda boxes: _dedup_boxes_by_visual(boxes, _MAX_PER_TEXT_SAMPLES),
-        build_band_fn=_build_visual_vertical_band,
+        dedup_fn=lambda boxes: _dedup_boxes_by_visual(
+            boxes, _MAX_PER_TEXT_SAMPLES, min_repeat_hits=min_repeat_hits
+        ),
+        build_band_fn=lambda boxes: _build_visual_vertical_band(
+            boxes, min_repeat_hits=min_repeat_hits
+        ),
         learn_align_fn=_learn_visual_align,
         weight_by_height=True,
         pass_a_min_bh_ratio=0.35,

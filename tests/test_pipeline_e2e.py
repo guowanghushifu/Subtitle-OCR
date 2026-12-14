@@ -2165,6 +2165,28 @@ def test_build_stage2_interior_targets_densifies_short_events_and_skips_dropout_
     ev2 = _mk_ev([319.1, 319.3], [319.1, 319.3])
     assert _build_stage2_interior_targets(ev2, step_sec=0.2) == [319.1, 319.3]
 
+    # 5) At 10 fps (step_sec=0.1), a 0.5s (6-frame) cue keeps its 4 real interior frames
+    ev_10_6 = _mk_ev(
+        [100.0, 100.1, 100.2, 100.3, 100.4, 100.5],
+        [100.1, 100.2, 100.3, 100.4],
+    )
+    assert _build_stage2_interior_targets(ev_10_6, step_sec=0.1) == [
+        100.1,
+        100.2,
+        100.3,
+        100.4,
+    ]
+
+    # 6) At 10 fps, a 0.4s (5-frame) cue keeps its 3 real interior frames safely;
+    #    a 0.3s (4-frame) cue densifies from 2 to 3 frames within >=0.06s edge margin.
+    ev_10_5 = _mk_ev([200.0, 200.1, 200.2, 200.3, 200.4], [200.1, 200.2, 200.3])
+    assert _build_stage2_interior_targets(ev_10_5, step_sec=0.1) == [200.1, 200.2, 200.3]
+
+    ev_10_4 = _mk_ev([300.0, 300.1, 300.2, 300.3], [300.1, 300.2])
+    t_10_4 = _build_stage2_interior_targets(ev_10_4, step_sec=0.1)
+    assert len(t_10_4) == 3
+    assert t_10_4[0] >= 300.06 and t_10_4[-1] <= 300.24
+
 
 def test_stage2_drops_vertically_scrolling_event_and_respects_filter_flag(monkeypatch) -> None:
     import cv2
@@ -2324,6 +2346,144 @@ def test_stage2_drops_vertically_scrolling_event_and_respects_filter_flag(monkey
     )
     assert len(lv_off[RoiRole.MAIN][0]) >= 1 and lv_off[RoiRole.MAIN][0][0].views
     assert len(lv_off[RoiRole.MAIN][1]) >= 1 and lv_off[RoiRole.MAIN][1][0].views
+
+
+def test_stage2_10fps_tighter_boundary_windows_and_stationary_scroll_probe_gating() -> None:
+    from subtitle_ocr.core.box_filter import BoxVisualStats, build_det_box
+    from subtitle_ocr.core.pipeline import _needs_stage2_scroll_probe
+    from subtitle_ocr.core.visual_tracker import VisualSubtitleEvent
+    from subtitle_ocr.models import VideoMeta
+
+    rw, rh = 1000, 120
+    vis = BoxVisualStats(
+        p95=240.0,
+        p05=18.0,
+        p50=30.0,
+        contrast=222.0,
+        grad95=520.0,
+        light_fg_bgr=np.array([240.0, 240.0, 240.0], dtype=np.float32),
+        dark_fg_bgr=np.array([18.0, 18.0, 18.0], dtype=np.float32),
+        pixel_samples=np.zeros((4, 3), dtype=np.uint8),
+        v_p95=240.0,
+        outline_score=0.7,
+        edge_hash=1,
+    )
+
+    def _box_at_y(y1_px: float, y2_px: float):
+        b = build_det_box(
+            np.array([[300, y1_px], [680, y1_px], [680, y2_px], [300, y2_px]], dtype=np.float32),
+            rw,
+            rh,
+            vis,
+        )
+        assert b is not None
+        return b
+
+    stat_box = _box_at_y(30.0, 90.0)
+    stat_ev = VisualSubtitleEvent(
+        role=RoiRole.MAIN,
+        event_idx=0,
+        start_sec=9.95,
+        end_sec=10.55,
+        first_seen_t=10.0,
+        last_seen_t=10.5,
+        prev_diff_t=9.9,
+        next_diff_t=10.6,
+        abut_prev=False,
+        abut_next=False,
+        frame_indices=[0, 1, 2, 3, 4, 5],
+        timestamps=[10.0, 10.1, 10.2, 10.3, 10.4, 10.5],
+        band_boxes_per_frame=[{0: [stat_box]} for _ in range(6)],
+        band_polarities={0: "light"},
+        interior_timestamps=[10.1, 10.2, 10.3, 10.4],
+    )
+    short_ev = VisualSubtitleEvent(
+        role=RoiRole.MAIN,
+        event_idx=1,
+        start_sec=12.95,
+        end_sec=13.15,
+        first_seen_t=13.0,
+        last_seen_t=13.1,
+        prev_diff_t=12.9,
+        next_diff_t=13.2,
+        abut_prev=False,
+        abut_next=False,
+        frame_indices=[30, 31],
+        timestamps=[13.0, 13.1],
+        band_boxes_per_frame=[{0: [stat_box]}, {0: [stat_box]}],
+        band_polarities={0: "light"},
+        interior_timestamps=[13.0, 13.1],
+    )
+    drift_ev = VisualSubtitleEvent(
+        role=RoiRole.MAIN,
+        event_idx=2,
+        start_sec=15.95,
+        end_sec=16.45,
+        first_seen_t=16.0,
+        last_seen_t=16.4,
+        prev_diff_t=15.9,
+        next_diff_t=16.5,
+        abut_prev=False,
+        abut_next=False,
+        frame_indices=[60, 61, 62, 63, 64],
+        timestamps=[16.0, 16.1, 16.2, 16.3, 16.4],
+        band_boxes_per_frame=[{0: [_box_at_y(24.0 + 4.0 * i, 74.0 + 4.0 * i)]} for i in range(5)],
+        band_polarities={0: "light"},
+        interior_timestamps=[16.1, 16.2, 16.3],
+    )
+
+    assert _needs_stage2_scroll_probe(stat_ev) is False
+    assert _needs_stage2_scroll_probe(short_ev) is True
+    assert _needs_stage2_scroll_probe(drift_ev) is True
+
+    class _DummyEngine:
+        pass
+
+    pipe = SubtitleOcrPipeline(ocr_engine=_DummyEngine(), ffmpeg_path=Path("/usr/bin/true"))  # type: ignore[arg-type]
+    meta = VideoMeta(path=Path("dummy.mp4"), width=rw, height=rh, fps=25.0, duration_sec=30.0)
+
+    ev_5 = VisualSubtitleEvent(
+        role=RoiRole.MAIN,
+        event_idx=0,
+        start_sec=9.9,
+        end_sec=10.5,
+        first_seen_t=10.0,
+        last_seen_t=10.4,
+        prev_diff_t=9.8,
+        next_diff_t=10.6,
+        abut_prev=False,
+        abut_next=False,
+        frame_indices=[0, 1, 2],
+        timestamps=[10.0, 10.2, 10.4],
+        band_boxes_per_frame=[{0: [stat_box]} for _ in range(3)],
+        band_polarities={0: "light"},
+        interior_timestamps=[10.2],
+    )
+    chunks_5, _, _ = pipe._build_stage2_role_chunks(
+        meta=meta,
+        crop_rect=(0, 0, rw, rh),
+        events=[ev_5],
+        settings=OcrSettings(sample_fps=5.0, filter_background_text=True, enable_boundary_refine=True),
+        safe_start=0.0,
+        safe_end=30.0,
+    )
+    chunks_10, _, _ = pipe._build_stage2_role_chunks(
+        meta=meta,
+        crop_rect=(0, 0, rw, rh),
+        events=[stat_ev, short_ev, drift_ev],
+        settings=OcrSettings(sample_fps=10.0, filter_background_text=True, enable_boundary_refine=True),
+        safe_start=0.0,
+        safe_end=30.0,
+    )
+    bts_5 = [bt for ch in chunks_5 for bt in ch.boundary_tasks]
+    bts_10 = [bt for ch in chunks_10 for bt in ch.boundary_tasks if bt.right_idx == 0 or bt.left_idx == 0]
+    w5 = [round(bt.win_end - bt.win_start, 3) for bt in bts_5]
+    w10 = [round(bt.win_end - bt.win_start, 3) for bt in bts_10]
+    assert len(w5) == 2 and all(w >= 0.50 for w in w5)
+    assert len(w10) == 2 and all(w <= 0.34 for w in w10)
+
+    probe_evs = {ev_idx for ch in chunks_10 for ev_idx, _ in ch.scroll_probes}
+    assert probe_evs == {1, 2}
 
 
 

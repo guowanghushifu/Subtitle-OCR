@@ -15,6 +15,7 @@ from subtitle_ocr.core.box_filter import (
     DetBox,
     SubtitleProfile,
     VerticalBand,
+    _collect_distinct_hash_samples,
     apply_watermark_zones,
     build_det_box,
     detect_static_watermark_zones,
@@ -2394,3 +2395,140 @@ def test_dimensionless_self_normalized_sharpness_and_color_direction_generalizes
     assert len(fitted.bands) == 2
     assert abs(fitted.bands[0].cy - 0.29) <= 0.03
     assert abs(fitted.bands[1].cy - 0.71) <= 0.03
+
+
+def test_10fps_hash_repeat_threshold_and_slow_velocity_prediction() -> None:
+    # 1) _collect_distinct_hash_samples(..., min_repeat_hits=3) prioritizes >=3-hit stable cues
+    #    over 2-hit transient flashes once >=64 stable repeated hashes exist.
+    boxes_pool: list[DetBox] = []
+    stable_hashes = {_distinct_edge_hash(1000 + i) for i in range(64)}
+    flash_hashes = {_distinct_edge_hash(2000 + i) for i in range(64)}
+    for h in sorted(stable_hashes):
+        for _ in range(3):
+            boxes_pool.append(_make_det(0.35, 0.65, 0.2, 0.5, edge_hash=h))
+    for h in sorted(flash_hashes):
+        for _ in range(2):
+            boxes_pool.append(_make_det(0.35, 0.65, 0.2, 0.5, edge_hash=h))
+
+    sampled_10 = _collect_distinct_hash_samples(
+        boxes_pool, max_per_hash=2, max_unique=256, min_repeat_hits=3
+    )
+    sampled_hashes_10 = {b.visual.edge_hash for b in sampled_10}
+    assert sampled_hashes_10 == stable_hashes
+    assert sampled_hashes_10.isdisjoint(flash_hashes)
+
+    # 2) Dim 1 at 10 fps: slow velocity prediction (0.004/frame >= 0.0025) preserves track direction
+    #    past a slightly closer backward decoy, allowing the full slow drift to be dropped.
+    ts = [round(0.1 * i, 1) for i in range(10)]
+    h_drift = _distinct_edge_hash(3001)
+    h_decoy = _distinct_edge_hash(3002)
+    frames: list[list[DetBox]] = []
+    for i in range(10):
+        cx = 0.200 + 0.004 * i
+        row = [_make_det(cx - 0.04, cx + 0.04, 0.15, 0.35, edge_hash=h_drift)]
+        if i == 2:
+            # Decoy closer in Euclidean distance to prev (0.204 - 0.0032 = 0.2008),
+            # but opposite velocity direction -> predicted track continues to 0.208
+            dcx = 0.2008
+            row.append(_make_det(dcx - 0.04, dcx + 0.04, 0.15, 0.35, edge_hash=h_decoy))
+        frames.append(row)
+
+    out = filter_moving_scene_boxes(frames, ts)
+    for f_idx, kept in enumerate(out):
+        kept_hashes = {b.visual.edge_hash for b in kept}
+        assert h_drift not in kept_hashes, f"Frame {f_idx} failed to drop slow 10fps drift"
+
+
+def test_dim1_tracks_fast_vertical_scroll_with_roi_edge_clipping() -> None:
+    # Fast vertically scrolling credit column at 10 fps (dy ~ -0.34/frame) entering from y2=1.0
+    # and exiting at y1=0.0 alongside a stationary centered dialogue cue.
+    ts = [round(0.1 * i, 1) for i in range(6)]
+    scroll_boxes = [
+        _make_det(0.166, 0.237, 0.705, 1.000, edge_hash=_distinct_edge_hash(4000)),
+        _make_det(0.166, 0.237, 0.348, 0.969, edge_hash=_distinct_edge_hash(4001)),
+        _make_det(0.165, 0.237, 0.008, 0.629, edge_hash=_distinct_edge_hash(4002)),
+        _make_det(0.167, 0.234, 0.000, 0.189, edge_hash=_distinct_edge_hash(4003)),
+    ]
+    h_sub = _distinct_edge_hash(4010)
+    frames: list[list[DetBox]] = []
+    for i in range(6):
+        row = [_make_det(0.36, 0.64, 0.20, 0.70, edge_hash=h_sub)]
+        if i < len(scroll_boxes):
+            row.append(scroll_boxes[i])
+        frames.append(row)
+
+    out = filter_moving_scene_boxes(frames, ts)
+    for i in range(6):
+        kept_hashes = {b.visual.edge_hash for b in out[i]}
+        assert kept_hashes == {h_sub}, f"Unexpected boxes at frame {i}: {kept_hashes}"
+
+
+def test_visual_alignment_learning_prioritizes_multiframe_cues_over_singletons() -> None:
+    # 1) 10 multi-frame centered dialogue cues (>=3 frames each at 10fps) mixed with
+    #    30 off-center 1-frame credit/noise singletons must stay align_mode=="center".
+    frames: list[list[DetBox]] = []
+    for i in range(10):
+        w = 0.14 + 0.02 * (i % 5)
+        h = _distinct_edge_hash(5000 + i)
+        for _ in range(3):
+            frames.append(
+                [
+                    _make_det(
+                        0.50 - 0.5 * w,
+                        0.50 + 0.5 * w,
+                        0.32,
+                        0.68,
+                        edge_hash=h,
+                        p95=215.0,
+                        p05=0.0,
+                        grad95=680.0,
+                    )
+                ]
+            )
+    for j in range(30):
+        h_s = _distinct_edge_hash(5100 + j)
+        cx = 0.16 if (j % 2 == 0) else 0.84
+        frames.append(
+            [
+                _make_det(
+                    cx - 0.06,
+                    cx + 0.06,
+                    0.32,
+                    0.68,
+                    edge_hash=h_s,
+                    p95=215.0,
+                    p05=0.0,
+                    grad95=680.0,
+                )
+            ]
+        )
+    ts_10 = [round(0.1 * k, 1) for k in range(len(frames))]
+    prof = fit_visual_subtitle_profile(RoiRole.MAIN, frames, timestamps=ts_10)
+    assert prof is not None
+    assert prof.align_mode == "center"
+    assert abs(prof.align_anchor - 0.50) <= 0.03
+    assert prof.align_tol <= 0.12
+
+    # 2) Fallback: when all cues are single-frame (fewer than 6 repeated keys),
+    #    alignment learning still succeeds from all observed extents.
+    sparse_frames: list[list[DetBox]] = []
+    for i in range(8):
+        w = 0.14 + 0.02 * (i % 4)
+        sparse_frames.append(
+            [
+                _make_det(
+                    0.50 - 0.5 * w,
+                    0.50 + 0.5 * w,
+                    0.32,
+                    0.68,
+                    edge_hash=_distinct_edge_hash(5200 + i),
+                    p95=215.0,
+                    p05=0.0,
+                    grad95=680.0,
+                )
+            ]
+        )
+    ts_5 = [round(0.2 * k, 1) for k in range(len(sparse_frames))]
+    sparse_prof = fit_visual_subtitle_profile(RoiRole.MAIN, sparse_frames, timestamps=ts_5)
+    assert sparse_prof is not None
+    assert sparse_prof.align_mode == "center"
