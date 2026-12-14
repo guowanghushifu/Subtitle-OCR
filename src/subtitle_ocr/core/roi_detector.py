@@ -43,9 +43,6 @@ DEFAULT_PASS1_SAMPLES = 32
 SHORT_VIDEO_STREAM_THRESHOLD_SEC = 45.0
 PASS2_TRIGGER_MIN_HITS = 8
 MIN_AUTO_ROI_WIDTH = 0.85
-VERTICAL_PAD_RATIO = 0.08
-VERTICAL_PAD_MIN = 0.004
-VERTICAL_PAD_MAX = 0.010
 
 
 @dataclass(slots=True)
@@ -639,13 +636,11 @@ def estimate_main_roi_from_detections(
 
         _append_companion_bands(wrap_cands, min_hits=2, bands=bands)
 
-    # Compute final tight vertical bounds and safe horizontal width
+    # Compute final tight vertical bounds (no extra vertical padding) and safe horizontal width
     y1 = min(float(np.percentile([b.y1 for b in bs], 10)) for _, _, bs in bands)
     y2 = max(float(np.percentile([b.y2 for b in bs], 90)) for _, _, bs in bands)
-    ref_h = float(np.median([bh for _, bh, _ in bands]))
-    pad_y = max(VERTICAL_PAD_MIN, min(VERTICAL_PAD_MAX, VERTICAL_PAD_RATIO * ref_h))
-    ry1 = max(0.0, y1 - pad_y)
-    ry2 = min(1.0, y2 + pad_y)
+    ry1 = max(0.0, y1)
+    ry2 = min(1.0, y2)
 
     all_kept = [b for _, _, bs in bands for b in bs]
     if align_mode == "center":

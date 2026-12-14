@@ -126,9 +126,9 @@ def test_estimate_single_line_centered_and_safe_width() -> None:
     assert res.band_count == 1
     assert res.rect.w >= 0.85 - 1e-6
     assert abs((res.rect.x + 0.5 * res.rect.w) - 0.50) <= 0.01
-    assert 0.84 - 0.010 - 1e-6 <= res.rect.y <= 0.84
-    assert 0.91 <= (res.rect.y + res.rect.h) <= 0.91 + 0.010 + 1e-6
-    assert res.rect.h <= 0.09
+    assert abs(res.rect.y - 0.84) < 1e-6
+    assert abs((res.rect.y + res.rect.h) - 0.91) < 1e-6
+    assert abs(res.rect.h - 0.07) < 1e-6
 
 
 def test_estimate_extra_wide_centered_expands_safely() -> None:
@@ -185,9 +185,8 @@ def test_estimate_bilingual_two_line_rejects_left_opening_credits() -> None:
     assert res.rect is not None
     assert res.band_count == 2
     assert res.align_mode == "center"
-    assert res.rect.y >= 0.86
-    assert res.rect.y < 0.87
-    assert (res.rect.y + res.rect.h) >= 0.985
+    assert abs(res.rect.y - 0.87) < 1e-6
+    assert abs((res.rect.y + res.rect.h) - 0.985) < 1e-6
 
 
 def test_estimate_centered_dialogue_beats_left_opening_theme_lyrics() -> None:
@@ -294,8 +293,8 @@ def test_estimate_alternating_one_and_two_line_wrapped_subtitles() -> None:
     assert res.detected is True
     assert res.rect is not None
     assert res.band_count == 3
-    assert res.rect.y <= 0.82
-    assert (res.rect.y + res.rect.h) >= 0.96
+    assert abs(res.rect.y - 0.8225) < 1e-6
+    assert abs((res.rect.y + res.rect.h) - 0.9575) < 1e-6
 
 
 def test_estimate_transient_single_cue_second_line_vs_static_watermark() -> None:
@@ -317,7 +316,7 @@ def test_estimate_transient_single_cue_second_line_vs_static_watermark() -> None
     res_ok = estimate_main_roi_from_detections(frames_transient, timestamps, 16.0)
     assert res_ok.detected is True and res_ok.rect is not None
     assert res_ok.band_count == 2
-    assert (res_ok.rect.y + res_ok.rect.h) >= 0.93
+    assert (res_ok.rect.y + res_ok.rect.h) >= 0.93 - 1e-6
 
     # 2a) Static watermark also appearing outside prim_kept -> rejected
     frames_outside = [list(fb) for fb in frames_transient]
