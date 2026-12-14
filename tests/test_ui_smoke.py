@@ -2653,3 +2653,254 @@ def test_worker_cleanup_and_post_ocr_session_release(
     assert win._ocr_engine is None
     assert engine.release_calls == [(0, 0)]
     win.close()
+
+
+def test_subtitle_overlay_syncs_and_scrolls_subtitle_table(
+    qapp: QtWidgets.QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("subtitle_ocr.config.get_app_config_dir", lambda: tmp_path / "cfg")
+    fake_ffmpeg = tmp_path / "ffmpeg"
+    fake_ffmpeg.write_bytes(b"")
+    demo_video = tmp_path / "demo.mp4"
+    demo_video.write_bytes(b"")
+    monkeypatch.setattr("subtitle_ocr.ui.main_window.find_ffmpeg", lambda _custom=None: fake_ffmpeg)
+    monkeypatch.setattr(
+        "subtitle_ocr.ui.main_window.probe_video",
+        lambda path, _ff: VideoMeta(path=path, width=1280, height=720, fps=25.0, duration_sec=400.0),
+    )
+
+    apply_theme(qapp, "dark")
+    win = MainWindow(check_ffmpeg_on_start=False)
+    win.show()
+    qapp.processEvents()
+
+    assert win.load_video_file(demo_video) is True
+
+    entries: list[SubtitleEntry] = []
+    for i in range(50):
+        entries.append(
+            SubtitleEntry(
+                RoiRole.MAIN,
+                i * 3.0 + 1.0,
+                i * 3.0 + 2.5,
+                f"第 {i + 1} 条主字幕",
+                0.65 if i == 45 else 0.98,
+            )
+        )
+    # Rows 50..52: long TOP_NOTE spanning across two MAIN subtitles
+    entries.append(SubtitleEntry(RoiRole.TOP_NOTE, 150.0, 160.0, "顶部长期注释", 0.96))
+    entries.append(SubtitleEntry(RoiRole.MAIN, 151.0, 153.0, "重叠主字幕一", 0.98))
+    entries.append(SubtitleEntry(RoiRole.MAIN, 155.0, 157.0, "重叠主字幕二", 0.98))
+    for i in range(53, 85):
+        base_t = 162.0 + (i - 53) * 3.0
+        entries.append(SubtitleEntry(RoiRole.MAIN, base_t, base_t + 1.5, f"第 {i + 1} 条主字幕", 0.97))
+
+    win._on_single_finished(entries, "CPU")
+    qapp.processEvents()
+
+    table = win.subtitle_table.table
+    vbar = table.verticalScrollBar()
+    hbar = table.horizontalScrollBar()
+    assert vbar.maximum() > 0
+
+    def _assert_row_centered(row: int) -> None:
+        qapp.processEvents()
+        item = table.item(row, SubtitleTableWidget.COL_INDEX)
+        assert item is not None
+        item_rect = table.visualItemRect(item)
+        vp_rect = table.viewport().rect()
+        assert vp_rect.intersects(item_rect)
+        assert abs(item_rect.center().y() - vp_rect.center().y()) <= item_rect.height() + 4
+
+    def _assert_row_brush(row: int, expected: QtGui.QBrush) -> None:
+        for col in range(table.columnCount()):
+            cell = table.item(row, col)
+            assert cell is not None
+            assert cell.background() == expected
+
+    # 2) With 字幕对照 OFF, advancing position does NOT scroll or highlight.
+    win.player_widget._on_position_changed(136500)
+    qapp.processEvents()
+    assert vbar.value() == 0
+    assert win.subtitle_table.active_playback_rows() == ()
+    win.player_widget._on_position_changed(0)
+    qapp.processEvents()
+
+    # 3) Clicking Play enables 字幕对照; hitting row 45 highlights without selecting and centers it.
+    win.player_widget.btn_play.click()
+    win.player_widget.player.pause()
+    qapp.processEvents()
+    assert win.player_widget.is_subtitle_overlay_enabled() is True
+
+    win.player_widget._on_position_changed(136500)
+    qapp.processEvents()
+    assert win.subtitle_table.active_playback_rows() == (45,)
+    _assert_row_brush(45, win.subtitle_table._active_playback_brush())
+    assert table.selectionModel() is not None and table.selectionModel().selectedRows() == []
+    assert win.subtitle_table.btn_delete.isEnabled() is False
+    _assert_row_centered(45)
+    assert hbar.value() == 0
+
+    # 4) Manual scroll within the same active cue does NOT re-scroll; hitting row 46 scrolls again.
+    vbar.setValue(0)
+    qapp.processEvents()
+    win.player_widget._on_position_changed(136800)
+    qapp.processEvents()
+    assert vbar.value() == 0
+    assert win.subtitle_table.active_playback_rows() == (45,)
+
+    win.player_widget._on_position_changed(139500)
+    qapp.processEvents()
+    assert win.subtitle_table.active_playback_rows() == (46,)
+    _assert_row_brush(45, win.subtitle_table._low_conf_brush)
+    _assert_row_brush(46, win.subtitle_table._active_playback_brush())
+    _assert_row_centered(46)
+
+    # 5) Entering a gap clears highlight and restores low-confidence tint without scrolling.
+    win.player_widget._on_position_changed(136500)
+    qapp.processEvents()
+    assert win.subtitle_table.active_playback_rows() == (45,)
+    vbar_before_gap = vbar.value()
+    win.player_widget._on_position_changed(138000)
+    qapp.processEvents()
+    assert win.subtitle_table.active_playback_rows() == ()
+    _assert_row_brush(45, win.subtitle_table._low_conf_brush)
+    assert vbar.value() == vbar_before_gap
+
+    # 6) Overlapping TOP_NOTE + multiple MAIN cues:
+    win.player_widget._on_position_changed(150500)
+    qapp.processEvents()
+    assert win.subtitle_table.active_playback_rows() == (50,)
+    _assert_row_centered(50)
+
+    win.player_widget._on_position_changed(151500)
+    qapp.processEvents()
+    assert win.subtitle_table.active_playback_rows() == (50, 51)
+    _assert_row_brush(50, win.subtitle_table._active_playback_brush())
+    _assert_row_brush(51, win.subtitle_table._active_playback_brush())
+    _assert_row_centered(51)
+
+    # When MAIN (row 51) ends while TOP_NOTE (row 50) remains active, do NOT scroll backwards.
+    vbar.setValue(0)
+    qapp.processEvents()
+    win.player_widget._on_position_changed(153500)
+    qapp.processEvents()
+    assert win.subtitle_table.active_playback_rows() == (50,)
+    _assert_row_brush(50, win.subtitle_table._active_playback_brush())
+    _assert_row_brush(51, QtGui.QBrush())
+    assert vbar.value() == 0
+
+    # When the next MAIN (row 52) hits, highlight both and scroll to row 52.
+    win.player_widget._on_position_changed(155500)
+    qapp.processEvents()
+    assert win.subtitle_table.active_playback_rows() == (50, 52)
+    _assert_row_brush(50, win.subtitle_table._active_playback_brush())
+    _assert_row_brush(52, win.subtitle_table._active_playback_brush())
+    _assert_row_centered(52)
+
+    # 7) Clicking a row in table seeks & highlights without scrolling (including delayed positionChanged).
+    vbar.setValue(10)
+    qapp.processEvents()
+    win.subtitle_table._on_cell_clicked(2, SubtitleTableWidget.COL_TEXT)
+    qapp.processEvents()
+    assert win.player_widget._last_pos_ms == 7750
+    assert win.player_widget.lbl_time.text().startswith("00:00:07.750")
+    assert win.player_widget._suppress_position_scroll is True
+    assert win.subtitle_table.active_playback_rows() == (2,)
+    _assert_row_brush(2, win.subtitle_table._active_playback_brush())
+    assert vbar.value() == 10
+
+    win.player_widget._on_position_changed(7750)
+    win.player_widget._on_position_changed(7800)
+    qapp.processEvents()
+    assert vbar.value() == 10
+
+    # Relative seek / stepping re-enables sync scroll and centers the newly hit cue.
+    monkeypatch.setattr(win.player_widget.player, "position", lambda: 136500)
+    win.player_widget.seek_relative_ms(3000)
+    qapp.processEvents()
+    assert win.player_widget._suppress_position_scroll is False
+    assert win.subtitle_table.active_playback_rows() == (46,)
+    _assert_row_centered(46)
+
+    # Poll tick inside the same cue does NOT re-scroll after manual scroll.
+    vbar.setValue(0)
+    qapp.processEvents()
+    monkeypatch.setattr(win.player_widget.player, "position", lambda: 139700)
+    win.player_widget._on_subtitle_poll_tick()
+    qapp.processEvents()
+    assert vbar.value() == 0
+    monkeypatch.setattr(win.player_widget.player, "position", lambda: 142500)
+    win.player_widget._on_subtitle_poll_tick()
+    qapp.processEvents()
+    assert win.subtitle_table.active_playback_rows() == (47,)
+    _assert_row_centered(47)
+
+    # 8) Inline edit and row deletion (after & before active row) preserve/shift highlight without scrolling.
+    win.player_widget.seek_to_sec(168.5, pause=True)
+    qapp.processEvents()
+    assert win.subtitle_table.active_playback_rows() == (55,)
+    _assert_row_centered(55)
+    vbar_before_edit = vbar.value()
+
+    item55 = table.item(55, SubtitleTableWidget.COL_TEXT)
+    assert item55 is not None
+    item55.setText("修改后的第56条字幕")
+    qapp.processEvents()
+    assert win.player_widget.canvas.subtitle_texts()[RoiRole.MAIN] == "修改后的第56条字幕"
+    assert win.subtitle_table.active_playback_rows() == (55,)
+    _assert_row_brush(55, win.subtitle_table._active_playback_brush())
+    assert vbar.value() == vbar_before_edit
+
+    table.selectRow(60)
+    win.subtitle_table.delete_selected()
+    qapp.processEvents()
+    assert win.subtitle_table.active_playback_rows() == (55,)
+    _assert_row_brush(55, win.subtitle_table._active_playback_brush())
+    assert vbar.value() == vbar_before_edit
+
+    sel_model = table.selectionModel()
+    assert sel_model is not None
+    sel_flags = (
+        QtCore.QItemSelectionModel.SelectionFlag.ClearAndSelect
+        | QtCore.QItemSelectionModel.SelectionFlag.Rows
+    )
+    sel_model.select(table.model().index(10, 0), sel_flags)
+    win.subtitle_table.delete_selected()
+    qapp.processEvents()
+    assert win.subtitle_table.active_playback_rows() == (54,)
+    _assert_row_brush(54, win.subtitle_table._active_playback_brush())
+    _assert_row_brush(55, QtGui.QBrush())
+    assert vbar.value() == vbar_before_edit
+
+    # 9) Toggling 字幕对照 OFF clears highlight & stops sync scroll; toggling ON restores & centers current hit.
+    win.player_widget.btn_subtitle_overlay.click()
+    qapp.processEvents()
+    assert win.player_widget.is_subtitle_overlay_enabled() is False
+    assert win.subtitle_table.active_playback_rows() == ()
+    _assert_row_brush(54, QtGui.QBrush())
+
+    win.player_widget._on_position_changed(198500)
+    qapp.processEvents()
+    assert win.subtitle_table.active_playback_rows() == ()
+    assert vbar.value() == vbar_before_edit
+
+    win.player_widget.btn_subtitle_overlay.click()
+    qapp.processEvents()
+    assert win.player_widget.is_subtitle_overlay_enabled() is True
+    assert win.subtitle_table.active_playback_rows() == (63,)
+    _assert_row_brush(63, win.subtitle_table._active_playback_brush())
+    _assert_row_centered(63)
+
+    # 10) Theme switching updates active highlight brush cleanly and renders cleanly.
+    for mode in ("light", "dark"):
+        apply_theme(qapp, mode)
+        qapp.processEvents()
+        _assert_row_brush(63, win.subtitle_table._active_playback_brush())
+        img = QtGui.QImage(win.size(), QtGui.QImage.Format.Format_ARGB32)
+        win.render(img)
+        assert not img.isNull()
+
+    win.close()

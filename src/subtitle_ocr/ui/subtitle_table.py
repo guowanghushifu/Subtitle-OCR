@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..constants import LOW_CONFIDENCE_HIGHLIGHT_THRESHOLD
@@ -262,6 +264,7 @@ class SubtitleTableWidget(QtWidgets.QWidget):
         super().__init__(parent)
         self._entries: list[SubtitleEntry] = []
         self._populating = False
+        self._active_playback_rows: tuple[int, ...] = ()
         self._index_digits = 3
         self._meta_font = QtGui.QFont()
         self._low_conf_brush = QtGui.QBrush(QtGui.QColor(245, 158, 11, 36))
@@ -413,6 +416,10 @@ class SubtitleTableWidget(QtWidgets.QWidget):
             self._apply_column_widths()
             if self._entries:
                 self._relayout_row_heights()
+            if self._active_playback_rows:
+                active_brush = self._active_playback_brush()
+                for row in self._active_playback_rows:
+                    self._apply_row_background(row, active_brush)
 
     def _text_col_width(self) -> int:
         w = self.table.columnWidth(self.COL_TEXT)
@@ -532,6 +539,94 @@ class SubtitleTableWidget(QtWidgets.QWidget):
         for col, it in enumerate(row_items):
             self.table.setItem(row, col, it)
 
+    @staticmethod
+    def _active_playback_brush() -> QtGui.QBrush:
+        color = (
+            QtGui.QColor(16, 185, 129, 52)
+            if is_dark_theme_active()
+            else QtGui.QColor(16, 185, 129, 44)
+        )
+        return QtGui.QBrush(color)
+
+    def _default_row_brush(self, row: int) -> QtGui.QBrush:
+        if 0 <= row < len(self._entries):
+            conf = self._entries[row].confidence
+            if conf is not None and conf < LOW_CONFIDENCE_HIGHLIGHT_THRESHOLD:
+                return self._low_conf_brush
+        return QtGui.QBrush()
+
+    def _apply_row_background(self, row: int, brush: QtGui.QBrush) -> None:
+        if not (0 <= row < self.table.rowCount()):
+            return
+        editing_row = -1
+        if self.table.state() == QtWidgets.QAbstractItemView.State.EditingState:
+            cur = self.table.currentIndex()
+            if cur.isValid():
+                editing_row = cur.row()
+
+        prev_pop = self._populating
+        self._populating = True
+        prev_sig = self.table.blockSignals(True)
+        try:
+            for col in range(self.table.columnCount()):
+                if row == editing_row and col == self.COL_TEXT:
+                    continue
+                item = self.table.item(row, col)
+                if item is not None:
+                    item.setBackground(brush)
+        finally:
+            self.table.blockSignals(prev_sig)
+            self._populating = prev_pop
+
+    def active_playback_rows(self) -> tuple[int, ...]:
+        return self._active_playback_rows
+
+    def scroll_to_row(self, row: int) -> None:
+        if not (0 <= row < self.table.rowCount()):
+            return
+        item = self.table.item(row, self.COL_INDEX)
+        if item is None:
+            return
+        hbar = self.table.horizontalScrollBar()
+        prev_h = hbar.value() if hbar is not None else 0
+        self.table.scrollToItem(item, QtWidgets.QAbstractItemView.ScrollHint.PositionAtCenter)
+        if hbar is not None and hbar.value() != prev_h:
+            hbar.setValue(prev_h)
+
+    def set_active_playback_rows(
+        self,
+        rows: Sequence[int],
+        scroll_to_row: int | None = None,
+    ) -> None:
+        row_count = self.table.rowCount()
+        valid_rows = tuple(sorted({int(r) for r in rows if 0 <= int(r) < row_count}))
+        if valid_rows != self._active_playback_rows:
+            prev_set = set(self._active_playback_rows)
+            next_set = set(valid_rows)
+            active_brush = self._active_playback_brush()
+            for row in self._active_playback_rows:
+                if row not in next_set:
+                    self._apply_row_background(row, self._default_row_brush(row))
+            for row in valid_rows:
+                if row not in prev_set:
+                    self._apply_row_background(row, active_brush)
+            self._active_playback_rows = valid_rows
+
+        if (
+            scroll_to_row is not None
+            and 0 <= scroll_to_row < row_count
+            and self.table.state() != QtWidgets.QAbstractItemView.State.EditingState
+        ):
+            self.scroll_to_row(scroll_to_row)
+
+    def clear_active_playback_rows(self) -> None:
+        if not self._active_playback_rows:
+            return
+        prev_rows = self._active_playback_rows
+        self._active_playback_rows = ()
+        for row in prev_rows:
+            self._apply_row_background(row, self._default_row_brush(row))
+
     def set_import_enabled(self, enabled: bool) -> None:
         self.btn_import.setEnabled(bool(enabled))
 
@@ -573,6 +668,7 @@ class SubtitleTableWidget(QtWidgets.QWidget):
         return list(self._entries)
 
     def _refresh_table(self) -> None:
+        self._active_playback_rows = ()
         self._update_index_column_width()
         fm = self.table.fontMetrics()
         base_h = self._base_row_height(fm)
@@ -644,6 +740,13 @@ class SubtitleTableWidget(QtWidgets.QWidget):
                 text, fm, base_h, two_line_h, cjk_w, self._text_col_width()
             )
             self.table.setRowHeight(row, row_h)
+            expected_brush = (
+                self._active_playback_brush()
+                if row in self._active_playback_rows
+                else self._default_row_brush(row)
+            )
+            if item.background() != expected_brush:
+                self._apply_row_background(row, expected_brush)
             self.entryEdited.emit(row)
 
     def delete_selected(self) -> None:
@@ -659,6 +762,7 @@ class SubtitleTableWidget(QtWidgets.QWidget):
             self.clear()
             return
 
+        self.clear_active_playback_rows()
         selected_set = set(selected)
         self._entries = [e for i, e in enumerate(self._entries) if i not in selected_set]
 

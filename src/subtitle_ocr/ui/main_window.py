@@ -458,12 +458,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.player_widget.roisChanged.connect(self._on_rois_changed)
         self.player_widget.testCurrentFrameRequested.connect(self.test_current_frame)
         self.player_widget.autoDetectMainRoiRequested.connect(self.auto_detect_main_roi)
+        self.player_widget.activeSubtitlesChanged.connect(self._on_active_subtitles_changed)
         self.combo_quick_model.currentIndexChanged.connect(self._on_quick_model_changed)
         self.spin_quick_conf.valueChanged.connect(self._on_quick_conf_changed)
         self.btn_start_ocr.clicked.connect(self.start_single_ocr)
         self.btn_cancel_ocr.clicked.connect(self.cancel_active_ocr)
 
-        self.subtitle_table.seekRequested.connect(lambda sec: self.player_widget.seek_to_sec(sec, pause=True))
+        self.subtitle_table.seekRequested.connect(
+            lambda sec: self.player_widget.seek_to_sec(sec, pause=True, sync_scroll=False)
+        )
         self.subtitle_table.importRequested.connect(self.import_srt_dialog)
         self.subtitle_table.exportRequested.connect(self.export_current_srt)
         self.subtitle_table.entriesChanged.connect(self._on_entries_count_changed)
@@ -845,6 +848,13 @@ class MainWindow(QtWidgets.QMainWindow):
     def _sync_player_subtitles(self) -> None:
         if self.player_widget.has_completed_subtitles():
             self.player_widget.update_subtitles(self.subtitle_table.entries())
+
+    def _on_active_subtitles_changed(
+        self,
+        active_rows: tuple[int, ...],
+        scroll_row: int | None,
+    ) -> None:
+        self.subtitle_table.set_active_playback_rows(active_rows, scroll_to_row=scroll_row)
 
     def test_current_frame(self) -> None:
         if self._current_meta is None or self._is_any_ocr_task_running():

@@ -400,6 +400,7 @@ class VideoPlayerWidget(QtWidgets.QWidget):
     roisChanged = QtCore.Signal(object)
     testCurrentFrameRequested = QtCore.Signal()
     autoDetectMainRoiRequested = QtCore.Signal()
+    activeSubtitlesChanged = QtCore.Signal(object, object)
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
@@ -412,13 +413,15 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         self._duration_ms = 0
         self._last_nonzero_volume: int = 80
         self._syncing_volume: bool = False
-        self._subtitle_cues: dict[RoiRole, list[tuple[int, int, str]]] = {
+        self._subtitle_cues: dict[RoiRole, list[tuple[int, int, str, int]]] = {
             RoiRole.MAIN: [],
             RoiRole.TOP_NOTE: [],
         }
         self._has_completed_subtitles: bool = False
         self._overlay_loaded_for_ocr: bool = False
         self._overlay_enabled: bool = False
+        self._active_subtitle_rows: tuple[int, ...] = ()
+        self._suppress_position_scroll: bool = False
         self._last_pos_ms: int = 0
         self._subtitle_timer = QtCore.QTimer(self)
         self._subtitle_timer.setInterval(33)
@@ -552,7 +555,7 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         self.btn_subtitle_overlay.setCheckable(True)
         self.btn_subtitle_overlay.setEnabled(False)
         self.btn_subtitle_overlay.setToolTip(
-            "完成 OCR 或导入 SRT 后点击播放将自动在画面叠加字幕（主字幕在主框上方，注释在注释框下方）"
+            "完成 OCR 或导入 SRT 后点击播放将自动在画面叠加字幕（主字幕在主框上方，注释在注释框下方），并同步滚动右侧字幕列表"
         )
         self.combo_subtitle_font_size = QtWidgets.QComboBox()
         self.combo_subtitle_font_size.setObjectName("subtitleFontSizeCombo")
@@ -723,9 +726,10 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         if not emit_signal:
             self._sync_roi_toolbar_state()
 
-    def seek_to_sec(self, seconds: float, pause: bool = True) -> None:
+    def seek_to_sec(self, seconds: float, pause: bool = True, sync_scroll: bool = True) -> None:
         if self._video_meta is None or self._playback_locked:
             return
+        self._suppress_position_scroll = not sync_scroll
         ms = max(0, int(round(seconds * 1000)))
         if self._duration_ms > 0:
             ms = min(self._duration_ms, ms)
@@ -735,18 +739,19 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         self._update_time_label(ms, self._duration_ms)
         self._last_pos_ms = ms
         if self._overlay_enabled:
-            self._update_subtitle_overlay(ms)
+            self._update_subtitle_overlay(ms, allow_scroll=sync_scroll)
 
     def seek_relative_ms(self, delta_ms: int) -> None:
         if self._video_meta is None or self._playback_locked:
             return
+        self._suppress_position_scroll = False
         target = max(0, self.player.position() + delta_ms)
         if self._duration_ms > 0:
             target = min(self._duration_ms, target)
         self.player.setPosition(target)
         self._last_pos_ms = target
         if self._overlay_enabled:
-            self._update_subtitle_overlay(target)
+            self._update_subtitle_overlay(target, allow_scroll=True)
 
     def step_frames(self, count: int) -> None:
         if self._video_meta is None or self._playback_locked:
@@ -762,19 +767,20 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         if self.player.playbackState() == QtMultimedia.QMediaPlayer.PlaybackState.PlayingState:
             self.player.pause()
         else:
+            self._suppress_position_scroll = False
             self._sync_default_audio_output()
-            self._activate_subtitles_for_playback()
+            self._activate_subtitles_for_playback(force_scroll=True)
             self.player.play()
 
     @staticmethod
     def _index_subtitle_entries(
         entries: Sequence[SubtitleEntry],
-    ) -> dict[RoiRole, list[tuple[int, int, str]]]:
-        indexed: dict[RoiRole, list[tuple[int, int, str]]] = {
+    ) -> dict[RoiRole, list[tuple[int, int, str, int]]]:
+        indexed: dict[RoiRole, list[tuple[int, int, str, int]]] = {
             RoiRole.MAIN: [],
             RoiRole.TOP_NOTE: [],
         }
-        for entry in entries:
+        for row_index, entry in enumerate(entries):
             text = entry.text.strip()
             if not text:
                 continue
@@ -782,29 +788,75 @@ class VideoPlayerWidget(QtWidgets.QWidget):
             end_ms = max(0, int(round(entry.end_sec * 1000.0)))
             if end_ms <= start_ms:
                 continue
-            indexed.setdefault(entry.role, []).append((start_ms, end_ms, text))
+            indexed.setdefault(entry.role, []).append((start_ms, end_ms, text, row_index))
         for cue_list in indexed.values():
-            cue_list.sort(key=lambda item: (item[0], item[1]))
+            cue_list.sort(key=lambda item: (item[0], item[1], item[3]))
         return indexed
 
-    def _active_subtitle_texts(self, pos_ms: int) -> dict[RoiRole, str]:
+    def _active_subtitle_state(
+        self, pos_ms: int
+    ) -> tuple[dict[RoiRole, str], list[tuple[int, int, RoiRole]]]:
         active: dict[RoiRole, str] = {}
+        hits: list[tuple[int, int, RoiRole]] = []
         for role, cue_list in self._subtitle_cues.items():
             lines: list[str] = []
-            for start_ms, end_ms, text in cue_list:
+            for start_ms, end_ms, text, row_index in cue_list:
                 if start_ms > pos_ms:
                     break
                 if start_ms <= pos_ms < end_ms:
                     lines.append(text)
+                    hits.append((row_index, start_ms, role))
             if lines:
                 active[role] = "\n".join(lines)
-        return active
+        return active, hits
 
-    def _update_subtitle_overlay(self, pos_ms: int) -> None:
+    @staticmethod
+    def _pick_scroll_row(hits: Sequence[tuple[int, int, RoiRole]]) -> int | None:
+        if not hits:
+            return None
+        return max(
+            hits,
+            key=lambda item: (item[1], 1 if item[2] == RoiRole.MAIN else 0, -item[0]),
+        )[0]
+
+    def _clear_active_subtitle_rows(self) -> None:
+        if self._active_subtitle_rows:
+            self._active_subtitle_rows = ()
+            self.activeSubtitlesChanged.emit((), None)
+
+    def active_subtitle_rows(self) -> tuple[int, ...]:
+        return self._active_subtitle_rows
+
+    def _update_subtitle_overlay(
+        self,
+        pos_ms: int,
+        *,
+        allow_scroll: bool = True,
+        force_scroll: bool = False,
+        force_emit: bool = False,
+    ) -> None:
         if not self._overlay_enabled:
             self.canvas.set_subtitle_texts({})
+            self._clear_active_subtitle_rows()
             return
-        self.canvas.set_subtitle_texts(self._active_subtitle_texts(pos_ms))
+        texts, hits = self._active_subtitle_state(pos_ms)
+        self.canvas.set_subtitle_texts(texts)
+
+        prev_rows = self._active_subtitle_rows
+        active_rows = tuple(sorted({row_idx for row_idx, _, _ in hits}))
+        self._active_subtitle_rows = active_rows
+
+        scroll_row: int | None = None
+        if allow_scroll and hits:
+            prev_set = set(prev_rows)
+            newly_hit = [h for h in hits if h[0] not in prev_set]
+            if newly_hit:
+                scroll_row = self._pick_scroll_row(newly_hit)
+            elif force_scroll:
+                scroll_row = self._pick_scroll_row(hits)
+
+        if active_rows != prev_rows or scroll_row is not None or force_emit:
+            self.activeSubtitlesChanged.emit(active_rows, scroll_row)
 
     def set_completed_subtitles(self, entries: Sequence[SubtitleEntry]) -> None:
         self._subtitle_cues = self._index_subtitle_entries(entries)
@@ -812,6 +864,7 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         self._has_completed_subtitles = has_any
         self._overlay_loaded_for_ocr = False
         self._overlay_enabled = False
+        self._suppress_position_scroll = False
         self._subtitle_timer.stop()
 
         prev = self.btn_subtitle_overlay.blockSignals(True)
@@ -822,6 +875,7 @@ class VideoPlayerWidget(QtWidgets.QWidget):
             self.btn_subtitle_overlay.blockSignals(prev)
         self.combo_subtitle_font_size.setVisible(False)
         self.canvas.set_subtitle_texts({})
+        self._clear_active_subtitle_rows()
 
     def update_subtitles(self, entries: Sequence[SubtitleEntry]) -> None:
         if not self._has_completed_subtitles:
@@ -832,13 +886,14 @@ class VideoPlayerWidget(QtWidgets.QWidget):
             return
         self._subtitle_cues = indexed
         if self._overlay_enabled:
-            self._update_subtitle_overlay(self._last_pos_ms)
+            self._update_subtitle_overlay(self._last_pos_ms, allow_scroll=False, force_emit=True)
 
     def clear_subtitles(self) -> None:
         self._subtitle_cues = {RoiRole.MAIN: [], RoiRole.TOP_NOTE: []}
         self._has_completed_subtitles = False
         self._overlay_loaded_for_ocr = False
         self._overlay_enabled = False
+        self._suppress_position_scroll = False
         self._subtitle_timer.stop()
 
         prev = self.btn_subtitle_overlay.blockSignals(True)
@@ -849,6 +904,7 @@ class VideoPlayerWidget(QtWidgets.QWidget):
             self.btn_subtitle_overlay.blockSignals(prev)
         self.combo_subtitle_font_size.setVisible(False)
         self.canvas.set_subtitle_texts({})
+        self._clear_active_subtitle_rows()
 
     def subtitle_font_size(self) -> int:
         return self.canvas.subtitle_font_size()
@@ -886,26 +942,28 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         self.combo_subtitle_font_size.setVisible(active)
 
         if active:
-            self._update_subtitle_overlay(self._last_pos_ms)
+            self._suppress_position_scroll = False
+            self._update_subtitle_overlay(self._last_pos_ms, allow_scroll=True, force_scroll=True)
             if self.player.playbackState() == QtMultimedia.QMediaPlayer.PlaybackState.PlayingState:
                 self._subtitle_timer.start()
         else:
             self._subtitle_timer.stop()
             self.canvas.set_subtitle_texts({})
+            self._clear_active_subtitle_rows()
 
-    def _activate_subtitles_for_playback(self) -> None:
+    def _activate_subtitles_for_playback(self, *, force_scroll: bool = False) -> None:
         if self._has_completed_subtitles and not self._overlay_loaded_for_ocr:
             self._overlay_loaded_for_ocr = True
             self.set_subtitle_overlay_enabled(True)
         elif self._overlay_enabled:
-            self._update_subtitle_overlay(self._last_pos_ms)
+            self._update_subtitle_overlay(self._last_pos_ms, allow_scroll=True, force_scroll=force_scroll)
 
     def _on_subtitle_poll_tick(self) -> None:
         if not self._overlay_enabled or self._slider_dragging:
             return
         pos_ms = max(0, self.player.position())
         self._last_pos_ms = pos_ms
-        self._update_subtitle_overlay(pos_ms)
+        self._update_subtitle_overlay(pos_ms, allow_scroll=True)
 
     def _hdr_fallback_transfer(self) -> str:
         if self._video_meta is not None and self._video_meta.is_hdr:
@@ -1071,20 +1129,23 @@ class VideoPlayerWidget(QtWidgets.QWidget):
 
     def _on_slider_pressed(self) -> None:
         self._slider_dragging = True
+        self._suppress_position_scroll = False
 
     def _on_slider_released(self) -> None:
         self._slider_dragging = False
+        self._suppress_position_scroll = False
         val = self.seek_slider.value()
         self._last_pos_ms = val
         self.player.setPosition(val)
         if self._overlay_enabled:
-            self._update_subtitle_overlay(val)
+            self._update_subtitle_overlay(val, allow_scroll=True)
 
     def _on_slider_moved(self, value: int) -> None:
+        self._suppress_position_scroll = False
         self._last_pos_ms = value
         self._update_time_label(value, self._duration_ms)
         if self._overlay_enabled:
-            self._update_subtitle_overlay(value)
+            self._update_subtitle_overlay(value, allow_scroll=True)
 
     def _on_position_changed(self, pos_ms: int) -> None:
         if not self._slider_dragging:
@@ -1092,7 +1153,7 @@ class VideoPlayerWidget(QtWidgets.QWidget):
             self.seek_slider.setValue(pos_ms)
             self._update_time_label(pos_ms, self._duration_ms)
             if self._overlay_enabled:
-                self._update_subtitle_overlay(pos_ms)
+                self._update_subtitle_overlay(pos_ms, allow_scroll=not self._suppress_position_scroll)
 
     def _on_duration_changed(self, dur_ms: int) -> None:
         if dur_ms > 0:
@@ -1120,7 +1181,8 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         self.btn_play.setText("暂停" if playing else "播放")
         self._sleep_inhibitor.set_active(playing)
         if playing:
-            self._activate_subtitles_for_playback()
+            self._suppress_position_scroll = False
+            self._activate_subtitles_for_playback(force_scroll=False)
             if self._overlay_enabled:
                 self._subtitle_timer.start()
         else:
