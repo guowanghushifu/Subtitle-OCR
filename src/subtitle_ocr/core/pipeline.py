@@ -55,8 +55,13 @@ from .temporal_fusion import (
     AlignedLineViews,
     ConsensusLineBox,
     compute_consensus_line_boxes,
+    detect_ctc_narrow_punct_squeeze,
     detect_raw_view_text_conflict,
     fuse_aligned_ctc_probs,
+    fuse_aligned_ctc_probs_with_diagnostics,
+    refine_line_boxes_with_frames,
+    shift_rec_crop_half_stride,
+    should_accept_phase_shifted_result,
     synthesize_aligned_line_views,
 )
 from .text_merger import (
@@ -693,7 +698,10 @@ class SubtitleOcrPipeline:
                 profile = fit_visual_subtitle_profile(role, f2, timestamps)
                 profiles_by_role[role] = profile
                 if profile is not None:
-                    band_boxes_list = [profile.filter_det_boxes(fb) for fb in f2]
+                    band_boxes_list = [
+                        profile.filter_det_boxes(fb, roi_height=pixel_rects[role][3])
+                        for fb in f2
+                    ]
                     band_pols = {
                         b_idx: (band.polarity or profile.polarity)
                         for b_idx, band in enumerate(profile.bands)
@@ -1418,6 +1426,10 @@ class SubtitleOcrPipeline:
                 roi_height=roi_h,
                 band_polarities=ev.band_polarities,
             )
+            if line_boxes and frames_for_ev:
+                line_boxes = refine_line_boxes_with_frames(
+                    frames_for_ev, line_boxes, max_frames=11
+                )
             views: list[AlignedLineViews] = []
             for lb in line_boxes:
                 alv = synthesize_aligned_line_views(frames_for_ev, lb, max_frames=11)
@@ -2255,6 +2267,11 @@ class SubtitleOcrPipeline:
                 mid_pos = _select_nearest_frame_index(win_ts_arr, 0.5 * (sub_s + sub_e))
                 sub_frames = [win_frames[mid_pos][1]]
 
+            if sub_lboxes and sub_frames:
+                sub_lboxes = refine_line_boxes_with_frames(
+                    sub_frames, sub_lboxes, max_frames=11
+                )
+
             sub_views = [
                 synthesize_aligned_line_views(sub_frames, lb, max_frames=11)
                 for lb in sub_lboxes
@@ -2266,14 +2283,30 @@ class SubtitleOcrPipeline:
                 alv_crops = [downscale_crop_for_rec(v) for v in alv.views]
                 alv.views.clear()
                 alv_probs = self.ocr_engine.run_rec_probs_batch(alv_crops)
-                del alv_crops
-                txt, conf = fuse_aligned_ctc_probs(
+                txt, conf, fused_2d = fuse_aligned_ctc_probs_with_diagnostics(
                     alv_probs,
                     alv.weights,
                     character,
                     has_cleaned_view=alv.has_cleaned_view,
                 )
                 del alv_probs
+                suspected = detect_ctc_narrow_punct_squeeze(fused_2d, character)
+                if suspected and alv_crops:
+                    shifted_crops = [shift_rec_crop_half_stride(c) for c in alv_crops]
+                    shift_probs = self.ocr_engine.run_rec_probs_batch(shifted_crops)
+                    del shifted_crops
+                    s_txt, s_conf, s_fused = fuse_aligned_ctc_probs_with_diagnostics(
+                        shift_probs,
+                        alv.weights,
+                        character,
+                        has_cleaned_view=alv.has_cleaned_view,
+                    )
+                    del shift_probs
+                    if should_accept_phase_shifted_result(
+                        txt, conf, s_txt, s_conf, s_fused, character, suspected
+                    ):
+                        txt, conf = s_txt, s_conf
+                del alv_crops
                 parts.append((alv.line_box, txt, conf))
             if not parts:
                 continue
@@ -2391,19 +2424,48 @@ class SubtitleOcrPipeline:
         def _fuse_event_lines(
             ready_lines: list[tuple[RoiRole, int, list[Any], AlignedLineViews]],
         ) -> tuple[
-            list[tuple[RoiRole, int, ConsensusLineBox, str, float]],
+            list[
+                tuple[
+                    RoiRole,
+                    int,
+                    ConsensusLineBox,
+                    str,
+                    float,
+                    tuple[AlignedLineViews, set[str], list[np.ndarray]] | None,
+                ]
+            ],
             list[tuple[RoiRole, int]],
         ]:
-            out_lines: list[tuple[RoiRole, int, ConsensusLineBox, str, float]] = []
+            out_lines: list[
+                tuple[
+                    RoiRole,
+                    int,
+                    ConsensusLineBox,
+                    str,
+                    float,
+                    tuple[AlignedLineViews, set[str], list[np.ndarray]] | None,
+                ]
+            ] = []
             out_conflicts: list[tuple[RoiRole, int]] = []
             for role, ev_idx, slice_probs, alv in ready_lines:
-                txt, conf = fuse_aligned_ctc_probs(
-                    slice_probs,
-                    alv.weights,
-                    character,
-                    has_cleaned_view=alv.has_cleaned_view,
-                )
-                out_lines.append((role, ev_idx, alv.line_box, txt, conf))
+                try:
+                    txt, conf, fused_2d = fuse_aligned_ctc_probs_with_diagnostics(
+                        slice_probs,
+                        alv.weights,
+                        character,
+                        has_cleaned_view=alv.has_cleaned_view,
+                    )
+                    suspected = detect_ctc_narrow_punct_squeeze(fused_2d, character)
+                    retry_info: tuple[AlignedLineViews, set[str], list[np.ndarray]] | None = None
+                    if suspected and alv.views:
+                        retry_info = (
+                            alv,
+                            suspected,
+                            [shift_rec_crop_half_stride(c) for c in alv.views],
+                        )
+                finally:
+                    alv.views.clear()
+                out_lines.append((role, ev_idx, alv.line_box, txt, conf, retry_info))
                 if (
                     video_path is not None
                     and len(events_by_role[role][ev_idx].timestamps) >= 3
@@ -2439,6 +2501,21 @@ class SubtitleOcrPipeline:
 
         n_fuse = min(4, max(1, (os.cpu_count() or 4) // 2))
         pending_fuses: deque[tuple[str, int, Future[Any]]] = deque()
+        phase_retries_by_bucket: dict[
+            int,
+            list[
+                tuple[
+                    RoiRole,
+                    int,
+                    int,
+                    AlignedLineViews,
+                    str,
+                    float,
+                    set[str],
+                    list[np.ndarray],
+                ]
+            ],
+        ] = {}
 
         def _drain_one_fuse() -> None:
             nonlocal processed_crops
@@ -2446,8 +2523,25 @@ class SubtitleOcrPipeline:
             res = fut.result()
             if kind == "event":
                 out_lines, out_conflicts = res
-                for role, ev_idx, lbox, txt, conf in out_lines:
-                    decoded_lines.setdefault((role, ev_idx), []).append((lbox, txt, conf))
+                for role, ev_idx, lbox, txt, conf, retry_info in out_lines:
+                    line_list = decoded_lines.setdefault((role, ev_idx), [])
+                    line_pos = len(line_list)
+                    line_list.append((lbox, txt, conf))
+                    if retry_info is not None:
+                        alv_ref, suspected, shifted_crops = retry_info
+                        retry_bw = _predict_crop_rec_bucket(shifted_crops[0])
+                        phase_retries_by_bucket.setdefault(retry_bw, []).append(
+                            (
+                                role,
+                                ev_idx,
+                                line_pos,
+                                alv_ref,
+                                txt,
+                                conf,
+                                suspected,
+                                shifted_crops,
+                            )
+                        )
                 for ckey in out_conflicts:
                     conflict_event_keys.add(ckey)
             else:
@@ -2459,6 +2553,139 @@ class SubtitleOcrPipeline:
         iter_bucket_fn = getattr(self.ocr_engine, "iter_rec_probs_bucket", None)
         run_texts_fn = getattr(self.ocr_engine, "run_rec_texts_batch", None)
         bs_fn = getattr(self.ocr_engine, "rec_batch_size_for_bucket", None)
+
+        def _apply_phase_retry_result(
+            item: tuple[
+                RoiRole,
+                int,
+                int,
+                AlignedLineViews,
+                str,
+                float,
+                set[str],
+                list[np.ndarray],
+            ],
+            shift_probs: list[Any],
+        ) -> None:
+            role, ev_idx, line_pos, alv_ref, orig_txt, orig_conf, suspected, _ = item
+            s_txt, s_conf, s_fused = fuse_aligned_ctc_probs_with_diagnostics(
+                shift_probs,
+                alv_ref.weights,
+                character,
+                has_cleaned_view=alv_ref.has_cleaned_view,
+            )
+            if should_accept_phase_shifted_result(
+                orig_txt,
+                orig_conf,
+                s_txt,
+                s_conf,
+                s_fused,
+                character,
+                suspected,
+            ):
+                decoded_lines[(role, ev_idx)][line_pos] = (
+                    alv_ref.line_box,
+                    s_txt,
+                    s_conf,
+                )
+
+        def _run_phase_retries_for_bucket(
+            retry_bw: int,
+            retry_items: list[
+                tuple[
+                    RoiRole,
+                    int,
+                    int,
+                    AlignedLineViews,
+                    str,
+                    float,
+                    set[str],
+                    list[np.ndarray],
+                ]
+            ],
+        ) -> bool:
+            if not retry_items:
+                return True
+            if callable(iter_bucket_fn):
+                r_counts = [len(item[7]) for item in retry_items]
+
+                def _iter_retry_crops() -> Iterator[np.ndarray]:
+                    for item in retry_items:
+                        crops = item[7]
+                        for c in crops:
+                            yield c
+                        crops.clear()
+
+                r_pos = 0
+                cur_probs: list[Any] = []
+                cur_need = r_counts[0]
+                prob_iter = iter(iter_bucket_fn(retry_bw, _iter_retry_crops()))
+                try:
+                    for batch_probs in prob_iter:
+                        if cancel_event is not None and cancel_event.is_set():
+                            return False
+                        for po in batch_probs:
+                            cur_probs.append(po)
+                            if len(cur_probs) == cur_need:
+                                _apply_phase_retry_result(retry_items[r_pos], cur_probs)
+                                r_pos += 1
+                                cur_probs = []
+                                cur_need = r_counts[r_pos] if r_pos < len(r_counts) else 0
+                finally:
+                    close_fn = getattr(prob_iter, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+                if r_pos != len(retry_items):
+                    raise RuntimeError(
+                        f"Stage 3 phase-retry streaming Rec count mismatch for bucket {retry_bw}: "
+                        f"consumed {r_pos}/{len(retry_items)} lines"
+                    )
+                return True
+
+            sub_limit = 64 if retry_bw >= 640 else 128
+            batch_items: list[
+                tuple[
+                    RoiRole,
+                    int,
+                    int,
+                    AlignedLineViews,
+                    str,
+                    float,
+                    set[str],
+                    list[np.ndarray],
+                ]
+            ] = []
+            batch_crops: list[np.ndarray] = []
+
+            def _flush_retry_batch() -> bool:
+                if not batch_crops:
+                    return True
+                if cancel_event is not None and cancel_event.is_set():
+                    return False
+                all_probs = self.ocr_engine.run_rec_probs_batch(batch_crops)
+                off = 0
+                for item in batch_items:
+                    cnt = len(item[7])
+                    _apply_phase_retry_result(item, all_probs[off : off + cnt])
+                    item[7].clear()
+                    off += cnt
+                batch_items.clear()
+                batch_crops.clear()
+                return True
+
+            for item in retry_items:
+                if cancel_event is not None and cancel_event.is_set():
+                    return False
+                crops = item[7]
+                if batch_crops and len(batch_crops) + len(crops) > sub_limit:
+                    if not _flush_retry_batch():
+                        return False
+                batch_items.append(item)
+                batch_crops.extend(crops)
+                if len(batch_crops) >= sub_limit:
+                    if not _flush_retry_batch():
+                        return False
+            return _flush_retry_batch()
 
         with ThreadPoolExecutor(
             max_workers=n_fuse, thread_name_prefix="Stage3Fuse"
@@ -2480,10 +2707,8 @@ class SubtitleOcrPipeline:
 
                             def _iter_bucket_crops() -> Iterator[np.ndarray]:
                                 for _, _, alv, _ in plan:
-                                    views = alv.views
-                                    for crop in views:
+                                    for crop in alv.views:
                                         yield crop
-                                    views.clear()
 
                             plan_pos = 0
                             cur_probs: list[Any] = []
@@ -2534,7 +2759,6 @@ class SubtitleOcrPipeline:
                             chunk_meta: list[
                                 tuple[RoiRole, int, int, int, AlignedLineViews]
                             ] = []
-                            chunk_alvs: list[AlignedLineViews] = []
 
                             def _flush_event_subbatch() -> bool:
                                 if not chunk_crops:
@@ -2543,8 +2767,6 @@ class SubtitleOcrPipeline:
                                     return False
                                 n_c = len(chunk_crops)
                                 chunk_probs = self.ocr_engine.run_rec_probs_batch(chunk_crops)
-                                for alv_item in chunk_alvs:
-                                    alv_item.views.clear()
                                 ready_items = [
                                     (
                                         role,
@@ -2559,7 +2781,6 @@ class SubtitleOcrPipeline:
                                 pending_fuses.append(("event", n_c, fut))
                                 chunk_crops.clear()
                                 chunk_meta.clear()
-                                chunk_alvs.clear()
                                 while len(pending_fuses) >= 2:
                                     if cancel_event is not None and cancel_event.is_set():
                                         return False
@@ -2575,14 +2796,23 @@ class SubtitleOcrPipeline:
                                 start_i = len(chunk_crops)
                                 chunk_crops.extend(alv.views)
                                 chunk_meta.append((role, ev_idx, start_i, len(alv.views), alv))
-                                chunk_alvs.append(alv)
                                 if len(chunk_crops) >= sub_limit:
                                     if not _flush_event_subbatch():
                                         return []
 
                             if not _flush_event_subbatch():
                                 return []
-                            del chunk_crops, chunk_meta, chunk_alvs, bucket_lines
+                            del chunk_crops, chunk_meta, bucket_lines
+
+                        while pending_fuses:
+                            if cancel_event is not None and cancel_event.is_set():
+                                return []
+                            _drain_one_fuse()
+
+                    same_bw_retries = phase_retries_by_bucket.pop(bucket_w, [])
+                    if same_bw_retries:
+                        if not _run_phase_retries_for_bucket(bucket_w, same_bw_retries):
+                            return []
 
                     amb_items = amb_items_by_bucket.pop(bucket_w, [])
                     if amb_items:
@@ -2637,6 +2867,14 @@ class SubtitleOcrPipeline:
                     if cancel_event is not None and cancel_event.is_set():
                         return []
                     _drain_one_fuse()
+
+                for rem_bw in sorted(phase_retries_by_bucket):
+                    if cancel_event is not None and cancel_event.is_set():
+                        return []
+                    if not _run_phase_retries_for_bucket(
+                        rem_bw, phase_retries_by_bucket.pop(rem_bw)
+                    ):
+                        return []
             finally:
                 for _, _, fut in pending_fuses:
                     fut.cancel()

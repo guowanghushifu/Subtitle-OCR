@@ -12,9 +12,14 @@ from subtitle_ocr.core.temporal_fusion import (
     AlignedLineViews,
     ConsensusLineBox,
     _align_ctc_probs_to_anchor,
+    _pad_and_clamp_box,
     compute_consensus_line_boxes,
+    detect_ctc_narrow_punct_squeeze,
     detect_raw_view_text_conflict,
     fuse_aligned_ctc_probs,
+    refine_line_boxes_with_frames,
+    shift_rec_crop_half_stride,
+    should_accept_phase_shifted_result,
     synthesize_aligned_line_views,
 )
 
@@ -660,3 +665,248 @@ def test_synthesize_views_single_sort_parity_odd_and_even_and_lazy_align() -> No
     assert int(aligned_moved[1][2].argmax()) == c2i["A"]
     assert int(aligned_moved[1][3].argmax()) == 0
     assert np.array_equal(p2, p2_orig)
+
+
+def test_ctc_alignment_preserves_repeated_runs_and_blocks_cross_token_swap() -> None:
+    # 1) Exact reproduction of "Are you hurt?": multi-step 'u' run must NOT split on adjacent space
+    chars = ["blank", "A", "r", "e", "y", "o", "u", "h", "t", "?", " "]
+    c2i = {c: i for i, c in enumerate(chars)}
+    p0 = _build_sparse_ctc_probs(
+        c2i,
+        len(chars),
+        {2: "A", 5: "r", 7: "e", 9: " ", 11: "y", 13: "o", 15: "u", 17: " ", 18: " ", 20: "h", 22: "u", 24: "r", 26: "t", 28: "?"},
+        30,
+    )
+    p0[17, c2i[" "]] = 0.52
+    p0[17, 0] = 0.48
+    p1 = _build_sparse_ctc_probs(
+        c2i,
+        len(chars),
+        {2: "A", 5: "r", 7: "e", 9: " ", 11: "y", 13: "o", 15: "u", 16: "u", 18: " ", 20: "h", 22: "u", 24: "r", 26: "t", 28: "?"},
+        30,
+    )
+    p1[15, c2i["u"]] = 0.965
+    p1[15, 0] = 0.035
+    p1[17, 0] = 0.508
+    p1[17, c2i[" "]] = 0.492
+
+    aligned = _align_ctc_probs_to_anchor([p0, p1], 30, [0.5, 0.5], space_idx=c2i[" "])
+    # 'u' run in view 1 stays contiguous at (15, 16) without inserting a blank
+    assert int(aligned[1][15].argmax()) == c2i["u"]
+    assert int(aligned[1][16].argmax()) == c2i["u"]
+    txt, conf = fuse_aligned_ctc_probs(
+        [_FakeRecProbOutput(p0, 30, 239, 320), _FakeRecProbOutput(p1, 30, 239, 320)],
+        [0.5, 0.5],
+        chars,
+    )
+    assert txt == "Are you hurt?"
+    assert conf >= 0.95
+
+    # 2) Uniform left-shifted double-letter "Hello" aligns all runs cleanly without merging 'll'
+    chars_h = ["blank", "H", "e", "l", "o", " "]
+    c2i_h = {c: i for i, c in enumerate(chars_h)}
+    ph0 = _build_sparse_ctc_probs(c2i_h, len(chars_h), {1: "H", 3: "e", 5: "l", 7: "l", 9: "o"}, 14)
+    ph1 = _build_sparse_ctc_probs(c2i_h, len(chars_h), {2: "H", 4: "e", 6: "l", 8: "l", 10: "o"}, 14)
+    txt_h, conf_h = fuse_aligned_ctc_probs(
+        [_FakeRecProbOutput(ph0, 14, 120, 192), _FakeRecProbOutput(ph1, 14, 120, 192)],
+        [0.5, 0.5],
+        chars_h,
+    )
+    assert txt_h == "Hello"
+    assert conf_h >= 0.99
+
+    # 3) Confusable variant char ('减' vs '減') shifted by +/-1 with >= 0.02 cross-prob still aligns
+    chars_v = ["blank", "减", "減", "盐", " "]
+    c2i_v = {c: i for i, c in enumerate(chars_v)}
+    pv0 = _build_sparse_ctc_probs(c2i_v, len(chars_v), {3: "减", 7: "盐"}, 12)
+    pv1 = _build_sparse_ctc_probs(c2i_v, len(chars_v), {4: "減", 7: "盐"}, 12)
+    pv1[4, c2i_v["減"]] = 0.75
+    pv1[4, c2i_v["减"]] = 0.25
+    pv1[4, 0] = 0.0
+    txt_v, _ = fuse_aligned_ctc_probs(
+        [_FakeRecProbOutput(pv0, 12, 100, 192), _FakeRecProbOutput(pv1, 12, 100, 192)],
+        [0.5, 0.5],
+        chars_v,
+    )
+    assert txt_v == "减盐"
+
+    # 4) Unrelated tokens with zero cross-prob ('a' vs 'z') separated by blank must NOT swap
+    chars_u = ["blank", "a", "z", " "]
+    c2i_u = {c: i for i, c in enumerate(chars_u)}
+    pu0 = _build_sparse_ctc_probs(c2i_u, len(chars_u), {2: "a"}, 8)
+    pu1 = _build_sparse_ctc_probs(c2i_u, len(chars_u), {3: "z"}, 8)
+    al_u = _align_ctc_probs_to_anchor([pu0, pu1], 8, [0.5, 0.5], space_idx=c2i_u[" "])
+    assert int(al_u[1][3].argmax()) == c2i_u["z"]
+    assert int(al_u[1][2].argmax()) == 0
+
+
+def test_pad_and_clamp_box_scales_horizontally_on_4k() -> None:
+    # 1080p scale (bh = 44) keeps 4px x-pad and 2px y-pad
+    x1_sd, y1_sd, x2_sd, y2_sd = _pad_and_clamp_box(100.0, 20.0, 400.0, 64.0, 1000, 120)
+    assert (x1_sd, y1_sd, x2_sd, y2_sd) == (96, 18, 404, 66)
+
+    # 4K scale (bh = 100) scales x-pad proportionally to 8px; 0.025 * 100 = 2.5 -> round(2.5) = 2
+    x1_4k, y1_4k, x2_4k, y2_4k = _pad_and_clamp_box(1500.0, 160.0, 2200.0, 260.0, 3840, 280)
+    assert (x1_4k, y1_4k, x2_4k, y2_4k) == (1492, 158, 2208, 262)
+
+    # Larger 4K line height (bh = 120) scales both x-pad (10px) and y-pad (3px)
+    x1_lg, y1_lg, x2_lg, y2_lg = _pad_and_clamp_box(1500.0, 150.0, 2200.0, 270.0, 3840, 300)
+    assert (x1_lg, y1_lg, x2_lg, y2_lg) == (1490, 147, 2210, 273)
+
+
+def test_refine_line_boxes_with_frames_recovers_clipped_edges_and_guards_neighbors() -> None:
+    # 1) 4K-like light-on-dark with moving distracting bright block + clipped leading "I"
+    roi_h, roi_w = 140, 900
+    frames_light: list[np.ndarray] = []
+    for k in range(5):
+        img = np.full((roi_h, roi_w, 3), 24, dtype=np.uint8)
+        # Moving bright distractor left of text (must be ignored by temporal stability)
+        dx = 160 + k * 25
+        cv2.rectangle(img, (dx, 25), (dx + 30, 115), (240, 240, 240), -1)
+        # Smooth bright cyan column right next to left edge (no sharp text strokes inside)
+        cv2.rectangle(img, (295, 0), (345, roi_h), (210, 210, 140), -1)
+        # Crisp static white outlined subtitle "I can"
+        cv2.putText(img, "I can", (355, 105), cv2.FONT_HERSHEY_SIMPLEX, 2.4, (0, 0, 0), 10)
+        cv2.putText(img, "I can", (355, 105), cv2.FONT_HERSHEY_SIMPLEX, 2.4, (240, 240, 240), 5)
+        frames_light.append(img)
+
+    # Simulate DBNet clipping the leading 'I' (x1 starts around 'c' at x=415)
+    clipped_box = ConsensusLineBox(
+        band_idx=0, line_order=0, x1=415, y1=20, x2=620, y2=120, polarity="light"
+    )
+    refined = refine_line_boxes_with_frames(frames_light, [clipped_box], max_frames=5)
+    assert len(refined) == 1
+    assert refined[0].x1 <= 360  # Expanded left to include the 'I'
+    assert refined[0].x1 >= 335  # Did NOT expand into the smooth cyan pillar or moving distractor
+    assert refined[0].x2 == 620  # Right edge untouched (no over-expansion)
+
+    # Already-complete box does not over-expand into distant noise
+    complete_box = ConsensusLineBox(
+        band_idx=0, line_order=0, x1=350, y1=20, x2=620, y2=120, polarity="light"
+    )
+    refined_complete = refine_line_boxes_with_frames(frames_light, [complete_box], max_frames=5)
+    assert refined_complete[0].x1 == 350
+    assert refined_complete[0].x2 == 620
+
+    # 2) Dark-on-light (polarity="dark") clipped trailing punctuation recovers rightward
+    dark_img = np.full((120, 600, 3), 235, dtype=np.uint8)
+    cv2.putText(dark_img, "Go!", (150, 88), cv2.FONT_HERSHEY_SIMPLEX, 2.2, (20, 20, 20), 5)
+    clipped_dark = ConsensusLineBox(
+        band_idx=0, line_order=0, x1=145, y1=20, x2=232, y2=102, polarity="dark"
+    )
+    refined_dark = refine_line_boxes_with_frames([dark_img], [clipped_dark], max_frames=3)
+    assert refined_dark[0].x2 >= 246
+
+    # 3) Same-row dual-speaker sibling guard rail prevents crossing midpoint
+    dual_img = np.full((100, 700, 3), 20, dtype=np.uint8)
+    cv2.putText(dual_img, "AB", (80, 72), cv2.FONT_HERSHEY_SIMPLEX, 1.8, (240, 240, 240), 4)
+    cv2.putText(dual_img, "CD", (220, 72), cv2.FONT_HERSHEY_SIMPLEX, 1.8, (240, 240, 240), 4)
+    left_speaker = ConsensusLineBox(band_idx=0, line_order=0, x1=75, y1=18, x2=135, y2=84, polarity="light")
+    right_speaker = ConsensusLineBox(band_idx=0, line_order=1, x1=215, y1=18, x2=295, y2=84, polarity="light")
+    refined_dual = refine_line_boxes_with_frames([dual_img], [left_speaker, right_speaker])
+    midpoint = (135 + 215) // 2
+    assert refined_dual[0].x2 <= midpoint
+    assert refined_dual[1].x1 >= midpoint
+
+    # 4) Stacked abutting vertical pair snaps seam to clean inter-line gradient valley
+    stacked_img = np.full((220, 400, 3), 18, dtype=np.uint8)
+    cv2.putText(stacked_img, "TOP", (120, 95), cv2.FONT_HERSHEY_SIMPLEX, 1.8, (245, 245, 245), 4)
+    cv2.putText(stacked_img, "Go.", (130, 148), cv2.FONT_HERSHEY_SIMPLEX, 1.8, (245, 245, 245), 4)
+    # Initial naive split cuts right across top of 'G' (y=120 instead of clean gap 96..110)
+    upper_b = ConsensusLineBox(band_idx=0, line_order=0, x1=110, y1=42, x2=280, y2=120, polarity="light")
+    lower_b = ConsensusLineBox(band_idx=1, line_order=1, x1=110, y1=120, x2=280, y2=165, polarity="light")
+    refined_stacked = refine_line_boxes_with_frames([stacked_img], [upper_b, lower_b])
+    assert 96 <= refined_stacked[0].y2 <= 108
+    assert 95 <= refined_stacked[1].y1 <= 108
+
+    # 5) Clean stacked DBNet boxes already resting inside flat gap must stay untouched
+    clean_upper = ConsensusLineBox(band_idx=0, line_order=0, x1=110, y1=42, x2=280, y2=106, polarity="light")
+    clean_lower = ConsensusLineBox(band_idx=1, line_order=1, x1=110, y1=100, x2=280, y2=165, polarity="light")
+    refined_clean = refine_line_boxes_with_frames([stacked_img], [clean_upper, clean_lower])
+    assert refined_clean[0].y2 == 106
+    assert refined_clean[1].y1 == 100
+
+    # 6) Asymmetric bleed (only upper.y2 cuts into lower glyph) fixes ONLY upper.y2
+    asym_upper = ConsensusLineBox(band_idx=0, line_order=0, x1=110, y1=42, x2=280, y2=120, polarity="light")
+    asym_lower = ConsensusLineBox(band_idx=1, line_order=1, x1=110, y1=107, x2=280, y2=165, polarity="light")
+    refined_asym = refine_line_boxes_with_frames([stacked_img], [asym_upper, asym_lower])
+    assert 96 <= refined_asym[0].y2 <= 108
+    assert refined_asym[1].y1 == 107
+
+
+def test_detect_narrow_punct_squeeze_and_phase_shift_acceptance() -> None:
+    chars = ["blank", "a", "n", "d", "I", "l", "g", "o", "h", "m", "e", ".", "'", "一", "-"]
+    c2i = {c: i for i, c in enumerate(chars)}
+    T, V = 14, len(chars)
+
+    def _base_mat(tokens: list[int | tuple[int, float, int, float]]) -> np.ndarray:
+        p = np.zeros((T, V), dtype=np.float32)
+        for t in range(T):
+            spec = tokens[t] if t < len(tokens) else 0
+            if isinstance(spec, int):
+                p[t, spec] = 0.99
+                if V > 1:
+                    p[t, 1 if spec == 0 else 0] = 0.01
+            else:
+                k1, p1, k2, p2 = spec
+                p[t, k1] = p1
+                p[t, k2] = p2
+                p[t, 0] = max(0.0, 1.0 - p1 - p2)
+        return p
+
+    # 1) Squeezed "'" across 'I'(0.865)/"'"(0.104) + 'l'(0.888)/"'"(0.108) triggers squeeze
+    squeezed = _base_mat(
+        [
+            c2i["I"],
+            (c2i["I"], 0.865, c2i["'"], 0.104),
+            (c2i["l"], 0.888, c2i["'"], 0.108),
+            0,
+            c2i["l"],
+        ]
+    )
+    assert detect_ctc_narrow_punct_squeeze(squeezed, chars) == {"'"}
+
+    # 2) Already-emitted "'" at adjacent step suppresses redundant retry
+    already_decoded = _base_mat(
+        [
+            c2i["I"],
+            c2i["'"],
+            (c2i["l"], 0.88, c2i["'"], 0.11),
+            0,
+            c2i["l"],
+        ]
+    )
+    assert detect_ctc_narrow_punct_squeeze(already_decoded, chars) == set()
+
+    # 3) CJK token holding secondary '-' must NOT trigger narrow punctuation retry
+    cjk_mat = _base_mat([(c2i["一"], 0.84, c2i["-"], 0.15)])
+    assert detect_ctc_narrow_punct_squeeze(cjk_mat, chars) == set()
+
+    # 4) Half-stride left padding adds 4px replicate border at REC_IMG_HEIGHT=48
+    crop_dark = np.full((48, 120, 3), 235, dtype=np.uint8)
+    crop_dark[:, 10:] = 20
+    shifted = shift_rec_crop_half_stride(crop_dark)
+    assert shifted.shape == (48, 124, 3)
+    assert np.all(shifted[:, :4] == 235)
+
+    # 5) Acceptance guard checks exact inserted-punct diff and >=0.85 peak prob
+    shift_ok_mat = _base_mat([c2i["I"], c2i["'"], c2i["l"], 0, c2i["l"]])
+    assert should_accept_phase_shifted_result(
+        "Ill", 0.92, "I'll", 0.96, shift_ok_mat, chars, {"'"}
+    )
+    # Rejects if shifted prob on inserted "'" is weak
+    shift_weak_mat = _base_mat(
+        [c2i["I"], (c2i["'"], 0.72, 0, 0.28), c2i["l"], 0, c2i["l"]]
+    )
+    assert not should_accept_phase_shifted_result(
+        "Ill", 0.92, "I'll", 0.90, shift_weak_mat, chars, {"'"}
+    )
+    # Rejects if any existing letter changed (e.g. 'm' -> 'n')
+    assert not should_accept_phase_shifted_result(
+        "I'll home", 0.92, "I'll horne", 0.96, shift_ok_mat, chars, {"'"}
+    )
+    # Rejects if non-suspected punctuation was inserted
+    dot_mat = _base_mat([c2i["I"], c2i["."], c2i["l"], 0, c2i["l"]])
+    assert not should_accept_phase_shifted_result(
+        "Ill", 0.92, "I.ll", 0.96, dot_mat, chars, {"'"}
+    )

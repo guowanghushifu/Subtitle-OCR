@@ -1963,5 +1963,162 @@ def test_stage3_streaming_bucket_byte_order_and_direct_text_ambiguous() -> None:
     assert abs(entries[4].start_sec - 8.40) <= 0.04
 
 
+def test_stage3_streaming_phase_shift_narrow_punct_rescue() -> None:
+    from collections.abc import Iterable, Iterator, Sequence
+    from dataclasses import dataclass
+
+    from subtitle_ocr.core.coreml_static import REC_IMG_HEIGHT
+    from subtitle_ocr.core.temporal_fusion import AlignedLineViews
+    from subtitle_ocr.core.visual_tracker import VisualSubtitleEvent
+    from subtitle_ocr.models import VideoMeta
+
+    chars = ["blank", "I", "l", "'", "A", " "]
+    c2i = {c: i for i, c in enumerate(chars)}
+
+    @dataclass(slots=True)
+    class _FakeProb:
+        probs: np.ndarray
+        valid_steps: int
+        resized_w: int
+        bucket_w: int
+
+    def _mk_squeezed_ill() -> np.ndarray:
+        arr = np.zeros((10, len(chars)), dtype=np.float32)
+        arr[:, 0] = 0.99
+        arr[1, :] = [0.01, 0.87, 0.01, 0.11, 0.0, 0.0]
+        arr[2, :] = [0.01, 0.0, 0.88, 0.11, 0.0, 0.0]
+        arr[3, :] = [0.99, 0.01, 0.0, 0.0, 0.0, 0.0]
+        arr[4, :] = [0.01, 0.0, 0.99, 0.0, 0.0, 0.0]
+        return arr
+
+    def _mk_rescued_ill() -> np.ndarray:
+        arr = np.zeros((10, len(chars)), dtype=np.float32)
+        arr[:, 0] = 0.99
+        arr[1, :] = [0.01, 0.99, 0.0, 0.0, 0.0, 0.0]
+        arr[2, :] = [0.01, 0.0, 0.0, 0.99, 0.0, 0.0]
+        arr[3, :] = [0.01, 0.0, 0.99, 0.0, 0.0, 0.0]
+        arr[4, :] = [0.99, 0.01, 0.0, 0.0, 0.0, 0.0]
+        arr[5, :] = [0.01, 0.0, 0.99, 0.0, 0.0, 0.0]
+        return arr
+
+    def _mk_clean_a() -> np.ndarray:
+        arr = np.zeros((8, len(chars)), dtype=np.float32)
+        arr[:, 0] = 0.99
+        arr[2, :] = [0.01, 0.0, 0.0, 0.0, 0.99, 0.0]
+        return arr
+
+    class _SpyPhaseEngine:
+        character_list = chars
+        cached_rec_buckets = [320]
+
+        def __init__(self) -> None:
+            self.calls: list[tuple[int, list[int]]] = []
+
+        def rec_batch_size_for_bucket(self, bucket_w: int) -> int:
+            del bucket_w
+            return 4
+
+        def iter_rec_probs_bucket(
+            self, bucket_w: int, crops_bgr: Iterable[np.ndarray]
+        ) -> Iterator[list[_FakeProb]]:
+            widths: list[int] = []
+            batch: list[_FakeProb] = []
+            for crop in crops_bgr:
+                ch, cw = crop.shape[:2]
+                widths.append(int(cw))
+                rw = max(1, int(np.ceil(REC_IMG_HEIGHT * (cw / float(ch)))))
+                if int(bucket_w) == 192:
+                    probs, vt = _mk_clean_a(), 8
+                elif cw >= 244:
+                    probs, vt = _mk_rescued_ill(), 10
+                else:
+                    probs, vt = _mk_squeezed_ill(), 10
+                batch.append(_FakeProb(probs=probs, valid_steps=vt, resized_w=rw, bucket_w=int(bucket_w)))
+                if len(batch) == 4:
+                    yield batch
+                    batch = []
+            if batch:
+                yield batch
+            self.calls.append((int(bucket_w), widths))
+
+        def run_rec_texts_batch(self, crops_bgr: Sequence[np.ndarray]) -> list[tuple[str, float]]:
+            return [("A", 0.99) for _ in crops_bgr]
+
+        def run_rec_probs_batch(self, crops_bgr: list[np.ndarray]) -> list[_FakeProb]:
+            raise AssertionError("run_rec_probs_batch must not be called in streaming Stage 3")
+
+    rw, rh = 600, 80
+    ev0 = VisualSubtitleEvent(
+        role=RoiRole.MAIN,
+        event_idx=0,
+        start_sec=1.0,
+        end_sec=2.0,
+        first_seen_t=1.05,
+        last_seen_t=1.95,
+        prev_diff_t=0.9,
+        next_diff_t=2.1,
+        abut_prev=False,
+        abut_next=False,
+        frame_indices=[0],
+        timestamps=[1.5],
+        band_boxes_per_frame=[{}],
+        band_polarities={0: "light"},
+        interior_timestamps=[1.5],
+    )
+    ev1 = VisualSubtitleEvent(
+        role=RoiRole.MAIN,
+        event_idx=1,
+        start_sec=3.0,
+        end_sec=4.0,
+        first_seen_t=3.05,
+        last_seen_t=3.95,
+        prev_diff_t=2.9,
+        next_diff_t=4.1,
+        abut_prev=False,
+        abut_next=False,
+        frame_indices=[1],
+        timestamps=[3.5],
+        band_boxes_per_frame=[{}],
+        band_polarities={0: "light"},
+        interior_timestamps=[3.5],
+    )
+    alv0 = AlignedLineViews(
+        line_box=ConsensusLineBox(band_idx=0, line_order=0, x1=10, y1=10, x2=250, y2=58),
+        views=[np.full((48, 240, 3), 128, dtype=np.uint8) for _ in range(2)],
+        weights=[0.5, 0.5],
+        has_cleaned_view=False,
+    )
+    alv1 = AlignedLineViews(
+        line_box=ConsensusLineBox(band_idx=0, line_order=0, x1=10, y1=10, x2=130, y2=58),
+        views=[np.full((48, 120, 3), 128, dtype=np.uint8)],
+        weights=[1.0],
+        has_cleaned_view=False,
+    )
+
+    spy = _SpyPhaseEngine()
+    pipe = SubtitleOcrPipeline(ocr_engine=spy, ffmpeg_path=Path("/usr/bin/true"))  # type: ignore[arg-type]
+    meta = VideoMeta(path=Path("phase_test.mp4"), width=rw, height=rh, fps=25.0, duration_sec=10.0)
+    entries = pipe._run_v2_stage3(
+        meta=meta,
+        pixel_rects={RoiRole.MAIN: (0, 0, rw, rh)},
+        events_by_role={RoiRole.MAIN: [ev0, ev1]},
+        line_views_by_role={RoiRole.MAIN: {0: [alv0], 1: [alv1]}},
+        ambiguous_boundaries=[],
+        profiles_by_role={RoiRole.MAIN: None},
+        settings=OcrSettings(min_confidence=0.80, filter_background_text=False),
+        cancel_event=None,
+        on_progress=None,
+        video_path=None,
+    )
+
+    assert [e.text for e in entries] == ["I'll", "A"]
+    assert spy.calls == [
+        (320, [240, 240]),
+        (320, [244, 244]),
+        (192, [120]),
+    ]
+    assert len(alv0.views) == 0 and len(alv1.views) == 0
+
+
 
 

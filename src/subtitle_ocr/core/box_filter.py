@@ -784,21 +784,27 @@ class SubtitleProfile:
             med_v_p95 = max(med_p95, peak_fg)
         return polarity, med_p95, med_p05, med_v_p95, med_con, med_grad95, med_fg_bgr
 
-    def _matches_band(self, feat: BoxFeature | DetBox, band: VerticalBand) -> bool:
-        """Return True if ``feat`` matches both geometry and visual profile of ``band``."""
+    def _matches_band_geometry(self, feat: BoxFeature | DetBox, band: VerticalBand) -> bool:
+        """Return True if ``feat`` matches the vertical position and height of ``band``."""
         cy_tol = max(0.06, min(0.11, 0.15 * band.bh))
         bh_lo = 0.60 * band.bh
         bh_hi = max(1.0, 1.42 * band.bh) if band.bh >= 0.65 else 1.45 * band.bh
-        if abs(feat.cy - band.cy) > cy_tol or not (bh_lo <= feat.bh <= bh_hi):
-            return False
+        return abs(feat.cy - band.cy) <= cy_tol and (bh_lo <= feat.bh <= bh_hi)
 
+    def _matches_band_visual(
+        self,
+        feat: BoxFeature | DetBox,
+        band: VerticalBand,
+        grad_relax: float = 1.0,
+    ) -> bool:
+        """Return True if ``feat`` matches the contrast, sharpness, polarity, and color of ``band``."""
         polarity, med_p95, med_p05, med_v_p95, med_con, med_grad95, med_fg_bgr = (
             self._band_visual_params(band)
         )
         v = feat.visual
         if v.contrast < max(32.0, 0.42 * med_con):
             return False
-        if v.grad95 < 0.34 * med_grad95:
+        if v.grad95 < 0.34 * grad_relax * med_grad95:
             return False
 
         box_fg = v.light_fg_bgr if polarity == "light" else v.dark_fg_bgr
@@ -816,7 +822,7 @@ class SubtitleProfile:
             and med_fg_chroma <= 75.0
             and v.p95 >= 145.0
             and v.contrast >= max(130.0, 0.58 * med_con)
-            and v.grad95 >= 0.50 * med_grad95
+            and v.grad95 >= 0.50 * grad_relax * med_grad95
         )
 
         if polarity == "light":
@@ -848,7 +854,7 @@ class SubtitleProfile:
             else:
                 luma_ok = abs(v.p05 - med_p05) <= max(32.0, 0.22 * (255.0 - med_p05))
 
-            min_grad_ratio = 0.55 if fg_dist <= 65.0 else 0.65
+            min_grad_ratio = (0.55 if fg_dist <= 65.0 else 0.65) * grad_relax
             crisp_highlight = (
                 v.grad95 >= min_grad_ratio * med_grad95
                 and v.contrast >= 0.72 * med_con
@@ -858,6 +864,160 @@ class SubtitleProfile:
                 return False
 
         return True
+
+    def _matches_band(self, feat: BoxFeature | DetBox, band: VerticalBand) -> bool:
+        """Return True if ``feat`` matches both geometry and visual profile of ``band``."""
+        return self._matches_band_geometry(feat, band) and self._matches_band_visual(feat, band)
+
+    def _select_covered_non_overlapping_bands(
+        self, raw_covered: list[tuple[int, VerticalBand]]
+    ) -> list[tuple[int, VerticalBand]]:
+        """Select mutually non-overlapping covered bands maximizing span & support count."""
+        n = len(raw_covered)
+        if n < 2:
+            return []
+
+        compat = [[True] * n for _ in range(n)]
+        for i in range(n):
+            bi = raw_covered[i][1]
+            iy1 = max(0.0, bi.cy - 0.5 * bi.bh)
+            iy2 = min(1.0, bi.cy + 0.5 * bi.bh)
+            for j in range(i + 1, n):
+                bj = raw_covered[j][1]
+                jy1 = max(0.0, bj.cy - 0.5 * bj.bh)
+                jy2 = min(1.0, bj.cy + 0.5 * bj.bh)
+                v_ov = min(iy2, jy2) - max(iy1, jy1)
+                if v_ov >= 0.20 * min(bi.bh, bj.bh):
+                    compat[i][j] = False
+                    compat[j][i] = False
+
+        best_score: tuple[float, int, int] = (-1.0, -1, -1)
+        best_subset: list[tuple[int, VerticalBand]] = []
+        # raw_covered has at most _MAX_TOTAL_BANDS (4) elements
+        for mask in range(1, 1 << n):
+            chosen = [idx for idx in range(n) if mask & (1 << idx)]
+            if len(chosen) < 2:
+                continue
+            if any(
+                not compat[chosen[a]][chosen[b]]
+                for a in range(len(chosen))
+                for b in range(a + 1, len(chosen))
+            ):
+                continue
+            span = sum(raw_covered[idx][1].bh for idx in chosen)
+            counts = sum(raw_covered[idx][1].count for idx in chosen)
+            score = (round(span, 4), len(chosen), counts)
+            if score > best_score:
+                best_score = score
+                best_subset = [raw_covered[idx] for idx in chosen]
+
+        best_subset.sort(key=lambda item: item[1].cy)
+        return best_subset
+
+    def _split_multiband_merged_box(
+        self,
+        b: DetBox,
+        already_matched: list[tuple[int, DetBox]],
+        roi_height: int | None = None,
+    ) -> list[tuple[int, DetBox]]:
+        """Split an unmatched vertical box spanning >=2 fitted bands into per-band sub-boxes."""
+        if len(self.bands) < 2 or b.angle_deg > _box_angle_limit(b, 7.0):
+            return []
+
+        max_band_bh = max(band.bh for band in self.bands)
+        raw_covered: list[tuple[int, VerticalBand]] = []
+        for idx, band in enumerate(self.bands):
+            if band.bh < 0.35 * max_band_bh:
+                continue
+            if not (b.y1 <= band.cy <= b.y2):
+                continue
+            band_y1 = max(0.0, band.cy - 0.5 * band.bh)
+            band_y2 = min(1.0, band.cy + 0.5 * band.bh)
+            v_ov = min(b.y2, band_y2) - max(b.y1, band_y1)
+            if v_ov >= 0.55 * band.bh:
+                raw_covered.append((idx, band))
+
+        covered = self._select_covered_non_overlapping_bands(raw_covered)
+        if len(covered) < 2:
+            return []
+
+        union_y1 = min(max(0.0, band.cy - 0.5 * band.bh) for _, band in covered)
+        union_y2 = max(min(1.0, band.cy + 0.5 * band.bh) for _, band in covered)
+        if b.bh > 1.35 * max(1e-4, union_y2 - union_y1):
+            return []
+
+        covered_indices = {idx for idx, _ in covered}
+        for m_band, other in already_matched:
+            if m_band in covered_indices:
+                h_ov = min(b.x2, other.x2) - max(b.x1, other.x1)
+                if h_ov >= 0.30 * min(b.bw, other.bw):
+                    return []
+
+        if not any(
+            self._matches_band_visual(b, band, grad_relax=0.80)
+            for _, band in covered
+        ):
+            return []
+
+        splits: list[float] = []
+        for k in range(len(covered) - 1):
+            b_u = covered[k][1]
+            b_l = covered[k + 1][1]
+            split_y = (b_u.cy * b_l.bh + b_l.cy * b_u.bh) / max(1e-6, b_u.bh + b_l.bh)
+            lo_lim = b_u.cy + 0.05 * b_u.bh
+            hi_lim = b_l.cy - 0.05 * b_l.bh
+            if lo_lim < hi_lim:
+                split_y = max(lo_lim, min(hi_lim, split_y))
+            splits.append(split_y)
+
+        px1 = float(np.min(b.box[:, 0]))
+        px2 = float(np.max(b.box[:, 0]))
+        if roi_height is not None and roi_height > 0:
+            rh = float(roi_height)
+        else:
+            px_h = float(np.max(b.box[:, 1]) - np.min(b.box[:, 1]))
+            rh = (px_h / max(1e-4, b.bh)) if px_h > 0.0 else 100.0
+
+        sub_boxes: list[tuple[int, DetBox]] = []
+        for k, (band_idx, band) in enumerate(covered):
+            sub_y1 = max(b.y1, band.cy - 0.65 * band.bh) if k == 0 else splits[k - 1]
+            sub_y2 = (
+                min(b.y2, band.cy + 0.65 * band.bh)
+                if k == len(covered) - 1
+                else splits[k]
+            )
+            sub_y1 = max(0.0, min(1.0, sub_y1))
+            sub_y2 = max(0.0, min(1.0, sub_y2))
+            if (sub_y2 - sub_y1) <= 1e-3:
+                return []
+            sub_quad = np.array(
+                [
+                    [px1, sub_y1 * rh],
+                    [px2, sub_y1 * rh],
+                    [px2, sub_y2 * rh],
+                    [px1, sub_y2 * rh],
+                ],
+                dtype=np.float32,
+            )
+            sub_boxes.append(
+                (
+                    band_idx,
+                    DetBox(
+                        box=sub_quad,
+                        x1=b.x1,
+                        y1=sub_y1,
+                        x2=b.x2,
+                        y2=sub_y2,
+                        cx=b.cx,
+                        cy=0.5 * (sub_y1 + sub_y2),
+                        bh=max(1e-4, sub_y2 - sub_y1),
+                        bw=b.bw,
+                        angle_deg=0.0,
+                        visual=b.visual,
+                    ),
+                )
+            )
+        return sub_boxes
 
     def match_band_index(self, feat: BoxFeature | DetBox) -> int | None:
         """Return best-matching VerticalBand index, or None when geometry/visuals fail."""
@@ -951,13 +1111,27 @@ class SubtitleProfile:
                 kept_lines.append(kept_items)
         return kept_lines
 
-    def filter_det_boxes(self, boxes: list[DetBox]) -> dict[int, list[DetBox]]:
+    def filter_det_boxes(
+        self, boxes: list[DetBox], roi_height: int | None = None
+    ) -> dict[int, list[DetBox]]:
         """Filter pre-Rec DetBoxes against bands + alignment and return boxes grouped by band_idx."""
         candidates: list[tuple[int, BoxFeature | DetBox]] = []
+        matched_single: list[tuple[int, DetBox]] = []
+        unmatched: list[DetBox] = []
         for b in boxes:
             band_idx = self.match_band_index(b)
             if band_idx is not None:
                 candidates.append((band_idx, b))
+                matched_single.append((band_idx, b))
+            else:
+                unmatched.append(b)
+        for b in unmatched:
+            split_subs = self._split_multiband_merged_box(
+                b, matched_single, roi_height=roi_height
+            )
+            if split_subs:
+                candidates.extend(split_subs)
+                matched_single.extend(split_subs)
         kept_pairs: list[tuple[int, DetBox]] = []
         for line in self._align_filter_lines(candidates):
             for _, _, _, _, (band_idx, b) in line:

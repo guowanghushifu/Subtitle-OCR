@@ -1872,3 +1872,125 @@ def test_dim1_filter_moving_scene_boxes_preserves_vertical_dbnet_jitter() -> Non
     ]
     out_e = filter_moving_scene_boxes(case_e, [0.0, 0.2, 0.4])
     assert [len(fb) for fb in out_e] == [0, 0, 0]
+
+
+def test_filter_det_boxes_splits_multiband_merged_short_bilingual_box() -> None:
+    white_fg = np.array([250.0, 250.0, 250.0], dtype=np.float32)
+    yellow_fg = np.array([20.0, 210.0, 240.0], dtype=np.float32)
+
+    # 1) Standard monochrome 2-band bilingual profile (matches 走 / Go. geometry)
+    prof = SubtitleProfile(
+        role=RoiRole.MAIN,
+        bands=[
+            VerticalBand(
+                cy=0.31,
+                bh=0.58,
+                count=120,
+                polarity="light",
+                med_p95=255.0,
+                med_p05=0.0,
+                med_v_p95=255.0,
+                med_con=255.0,
+                med_grad95=950.0,
+                med_fg_bgr=white_fg,
+            ),
+            VerticalBand(
+                cy=0.78,
+                bh=0.41,
+                count=120,
+                polarity="light",
+                med_p95=255.0,
+                med_p05=0.0,
+                med_v_p95=255.0,
+                med_con=255.0,
+                med_grad95=1000.0,
+                med_fg_bgr=white_fg,
+            ),
+        ],
+        align_mode="center",
+        align_anchor=0.50,
+        align_tol=0.09,
+        polarity="light",
+        med_p95=255.0,
+        med_p05=0.0,
+        med_con=255.0,
+        med_grad95=950.0,
+        med_fg_bgr=white_fg,
+        med_v_p95=255.0,
+    )
+
+    merged_short = _make_det(
+        0.47, 0.53, 0.0, 1.0, p95=213.0, p05=0.0, grad95=800.0, fg_bgr=(210.0, 210.0, 210.0), match_ratio=0.10
+    )
+    split_res = prof.filter_det_boxes([merged_short], roi_height=275)
+    assert set(split_res.keys()) == {0, 1}
+    assert len(split_res[0]) == 1 and len(split_res[1]) == 1
+    assert split_res[0][0].y2 == split_res[1][0].y1
+    assert 0.54 <= split_res[0][0].y2 <= 0.62
+
+    # 2) Dual-color bilingual profile (yellow top + white bottom) splits merged box matching one band
+    dual_prof = SubtitleProfile(
+        role=RoiRole.MAIN,
+        bands=[
+            VerticalBand(
+                cy=0.30,
+                bh=0.50,
+                count=80,
+                polarity="light",
+                med_p95=240.0,
+                med_p05=0.0,
+                med_v_p95=245.0,
+                med_con=240.0,
+                med_grad95=700.0,
+                med_fg_bgr=yellow_fg,
+            ),
+            VerticalBand(
+                cy=0.76,
+                bh=0.40,
+                count=80,
+                polarity="light",
+                med_p95=245.0,
+                med_p05=0.0,
+                med_v_p95=245.0,
+                med_con=245.0,
+                med_grad95=720.0,
+                med_fg_bgr=white_fg,
+            ),
+        ],
+        align_mode="center",
+        align_anchor=0.50,
+        align_tol=0.09,
+        polarity="light",
+        med_p95=240.0,
+        med_p05=0.0,
+        med_con=240.0,
+        med_grad95=700.0,
+        med_fg_bgr=yellow_fg,
+    )
+    merged_dual = _make_det(
+        0.46, 0.54, 0.04, 0.96, p95=240.0, p05=0.0, grad95=620.0, fg_bgr=(240.0, 240.0, 240.0), match_ratio=0.10
+    )
+    assert set(dual_prof.filter_det_boxes([merged_dual], roi_height=200).keys()) == {0, 1}
+
+    # 3) Off-center vertical street sign is rejected by alignment filter
+    off_center_sign = _make_det(
+        0.12, 0.18, 0.0, 1.0, p95=240.0, p05=0.0, grad95=800.0, fg_bgr=(240.0, 240.0, 240.0), match_ratio=0.10
+    )
+    assert prof.filter_det_boxes([off_center_sign], roi_height=275) == {}
+
+    # 4) Blurry / low-contrast vertical prop is rejected by visual check
+    blurry_prop = _make_det(
+        0.47, 0.53, 0.0, 1.0, p95=75.0, p05=35.0, grad95=100.0, fg_bgr=(75.0, 75.0, 75.0), match_ratio=0.0
+    )
+    assert prof.filter_det_boxes([blurry_prop], roi_height=275) == {}
+
+    # 5) Frame that already has overlapping single-band match does NOT duplicate/split
+    normal_top = _make_det(
+        0.45, 0.55, 0.02, 0.60, p95=255.0, p05=0.0, grad95=950.0, fg_bgr=(250.0, 250.0, 250.0), match_ratio=0.25
+    )
+    normal_bot = _make_det(
+        0.46, 0.54, 0.58, 0.98, p95=255.0, p05=0.0, grad95=980.0, fg_bgr=(250.0, 250.0, 250.0), match_ratio=0.25
+    )
+    dup_res = prof.filter_det_boxes([normal_top, normal_bot, merged_short], roi_height=275)
+    assert len(dup_res[0]) == 1 and len(dup_res[1]) == 1
+    assert dup_res[0][0] is normal_top and dup_res[1][0] is normal_bot
