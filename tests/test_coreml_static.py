@@ -24,7 +24,9 @@ from subtitle_ocr.core.coreml_static import (
     DetPostResult,
     RecProbOutput,
     StaticCoreMLRunner,
+    _calc_rec_resized_w,
     decode_ctc_with_spaces,
+    downscale_crop_for_rec,
     preprocess_det_chw,
     preprocess_det_static,
     preprocess_rec_chw,
@@ -627,3 +629,128 @@ def test_adaptive_rec_session_cache_capacity_by_ram(
         det_path=det_path, rec_path=rec_path, model_variant="small", force_cpu_providers=False
     )
     assert gpu_runner_lo.max_cached_rec_sessions == MAX_CACHED_REC_SESSIONS == 2
+
+
+def test_downscale_crop_for_rec_and_preprocess_bit_exact_parity() -> None:
+    import math
+
+    rng = np.random.default_rng(42)
+    heights = (20, 32, 48, 49, 96, 116, 151, 200)
+    widths = (60, 192, 320, 480, 640, 1024, 1055, 1224, 1500, 2400)
+
+    def _baseline_preprocess_rec_chw(crop_bgr: np.ndarray, bucket_w: int) -> tuple[np.ndarray, int]:
+        h, w = crop_bgr.shape[:2]
+        ratio = float(w) / float(max(1, h))
+        resized_w = max(1, min(bucket_w, int(math.ceil(REC_IMG_HEIGHT * ratio))))
+        resized = cv2.resize(crop_bgr, (resized_w, REC_IMG_HEIGHT))
+        norm = (resized.astype(np.float32) * (1.0 / 255.0) - 0.5) / 0.5
+        tensor = np.zeros((3, REC_IMG_HEIGHT, bucket_w), dtype=np.float32)
+        tensor[:, :, :resized_w] = norm.transpose((2, 0, 1))
+        return tensor, resized_w
+
+    for h in heights:
+        for w in widths:
+            crop = rng.integers(0, 256, size=(h, w, 3), dtype=np.uint8)
+            orig_rw = _calc_rec_resized_w(h, w)
+            orig_bw = select_rec_width_bucket(orig_rw)
+
+            down = downscale_crop_for_rec(crop)
+            dh, dw = down.shape[:2]
+            assert dh <= REC_IMG_HEIGHT
+            assert dw <= REC_WIDTH_BUCKETS[-1]
+            assert down.base is None
+
+            down_rw = _calc_rec_resized_w(dh, dw)
+            down_bw = select_rec_width_bucket(down_rw)
+            assert down_bw == orig_bw
+
+            t_orig, rw_orig = preprocess_rec_chw(crop, orig_bw)
+            t_down, rw_down = preprocess_rec_chw(down, down_bw)
+            assert rw_down == rw_orig
+            assert np.array_equal(t_orig, t_down)
+
+            if h != REC_IMG_HEIGHT:
+                t_base, rw_base = _baseline_preprocess_rec_chw(crop, orig_bw)
+                assert rw_down == rw_base
+                assert np.array_equal(t_down, t_base)
+
+
+def test_static_runner_owned_probs_streaming_text_parity_and_session_release() -> None:
+    model_dir = get_bundled_model_dir("small")
+    runner = StaticCoreMLRunner(
+        det_path=model_dir / "PP-OCRv6_det_small.onnx",
+        rec_path=model_dir / "PP-OCRv6_rec_small.onnx",
+        model_variant="small",
+        force_cpu_providers=True,
+    )
+    chars = runner.character_list
+    font = _load_font(40)
+
+    def _mk_line(txt: str, width: int = 440, height: int = 120) -> np.ndarray:
+        pil = Image.new("RGB", (width, height), color=(20, 24, 30))
+        draw = ImageDraw.Draw(pil)
+        draw.text((20, 30), txt, font=font, fill=(255, 255, 255))
+        return np.asarray(pil)[:, :, ::-1].copy()
+
+    crops = [
+        _mk_line("你好世界", width=360, height=110),
+        _mk_line("Hello World", width=460, height=110),
+        np.zeros((0, 0, 3), dtype=np.uint8),
+        _mk_line("字幕测试 2026", width=420, height=110),
+    ]
+    prob_outs = runner.run_rec_probs_batch(crops)
+    assert len(prob_outs) == len(crops)
+    for po in prob_outs:
+        assert po.probs.base is None
+        assert po.probs.flags["C_CONTIGUOUS"] is True
+
+    # Streaming bucket iterator matches run_rec_probs_batch bit-for-bit on same bucket
+    bw_stream = 192
+    stream_crops = [crops[0], crops[2], crops[3]]
+    streamed: list[RecProbOutput] = []
+    for batch_outs in runner.iter_rec_probs_bucket(bw_stream, stream_crops):
+        for po in batch_outs:
+            assert po.probs.base is None
+            assert po.probs.flags["C_CONTIGUOUS"] is True
+        streamed.extend(batch_outs)
+    assert len(streamed) == len(stream_crops)
+    assert np.array_equal(streamed[0].probs, prob_outs[0].probs)
+    assert streamed[1].probs.shape == (1, len(chars))
+    assert np.array_equal(streamed[2].probs, prob_outs[3].probs)
+
+    # Direct text decode matches run_rec_probs_batch + decode_ctc_with_spaces
+    expected_texts = [
+        decode_ctc_with_spaces(po.probs[np.newaxis, ...], [po.valid_steps], chars)[0]
+        for po in prob_outs
+    ]
+    direct_texts = runner.run_rec_texts_batch(crops)
+    assert len(direct_texts) == len(crops)
+    assert direct_texts[0][0] == expected_texts[0][0] == "你好世界"
+    assert abs(direct_texts[0][1] - expected_texts[0][1]) < 1e-6
+    assert direct_texts[1][0] == expected_texts[1][0] == "Hello World"
+    assert direct_texts[2] == ("", 0.0)
+    assert direct_texts[3][0] == expected_texts[3][0] == "字幕测试 2026"
+
+    # Populate multiple cached Det/Rec sessions, trim partially, then release completely
+    runner._get_det_session_with_lock(256, 960, worker_idx=0)
+    runner._get_rec_session_with_lock(320, worker_idx=0)
+    assert len(runner._det_sessions) == 2
+    assert len(runner._rec_sessions) == 2
+
+    released_partial = runner.release_cached_sessions(keep_rec=1, keep_det=1)
+    assert released_partial == 2
+    assert len(runner._det_sessions) == 1
+    assert len(runner._rec_sessions) == 1
+    assert len(runner.cached_rec_buckets) == 1
+
+    released_rest = runner.release_cached_sessions(keep_rec=0, keep_det=0)
+    assert released_rest == 2
+    assert runner._det_sessions == {}
+    assert runner._rec_sessions == {}
+    assert runner.cached_rec_buckets == []
+    assert runner.release_cached_sessions(keep_rec=0, keep_det=0) == 0
+
+    # Lazy reload after release continues to produce identical results
+    reloaded_texts = runner.run_rec_texts_batch([crops[0]])
+    assert reloaded_texts == [direct_texts[0]]
+    assert len(runner._rec_sessions) == 1

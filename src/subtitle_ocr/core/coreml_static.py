@@ -9,6 +9,7 @@ import os
 import sys
 import tempfile
 import threading
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -202,15 +203,49 @@ def preprocess_det_static(
     return tensor_chw[np.newaxis, ...], new_h, new_w
 
 
+def _calc_rec_resized_w(
+    h: int, w: int, bucket_w: int | None = None, img_h: int = REC_IMG_HEIGHT
+) -> int:
+    """Compute target width at height ``img_h`` without float jitter when ``h == img_h``."""
+    if h == img_h:
+        rw = max(1, int(w))
+    else:
+        rw = max(1, int(math.ceil(img_h * (float(w) / float(max(1, h))))))
+    if bucket_w is not None:
+        return min(int(bucket_w), rw)
+    return rw
+
+
+def downscale_crop_for_rec(
+    crop_bgr: np.ndarray,
+    img_h: int = REC_IMG_HEIGHT,
+    max_w: int = REC_WIDTH_BUCKETS[-1],
+) -> np.ndarray:
+    """Pre-downscale oversized Rec crops to exact ``img_h`` / ``max_w`` target size."""
+    if crop_bgr is None or crop_bgr.size == 0 or crop_bgr.ndim < 2:
+        return crop_bgr
+    h, w = crop_bgr.shape[:2]
+    if h <= 0 or w <= 0:
+        return crop_bgr
+    if h <= img_h and w <= max_w:
+        if crop_bgr.base is not None or not crop_bgr.flags["C_CONTIGUOUS"]:
+            return np.array(crop_bgr, dtype=crop_bgr.dtype, copy=True)
+        return crop_bgr
+    resized_w = _calc_rec_resized_w(h, w, bucket_w=max_w, img_h=img_h)
+    return cv2.resize(crop_bgr, (resized_w, img_h))
+
+
 def preprocess_rec_chw(
     crop_bgr: np.ndarray, bucket_w: int, img_h: int = REC_IMG_HEIGHT
 ) -> tuple[np.ndarray, int]:
     """Resize cropped text line to height ``img_h`` and zero-pad right into (3, img_h, bucket_w)."""
     h, w = crop_bgr.shape[:2]
-    ratio = float(w) / float(max(1, h))
-    resized_w = max(1, min(bucket_w, int(math.ceil(img_h * ratio))))
-
-    resized = cv2.resize(crop_bgr, (resized_w, img_h))
+    if h == img_h and w <= bucket_w:
+        resized = crop_bgr
+        resized_w = max(1, w)
+    else:
+        resized_w = _calc_rec_resized_w(h, w, bucket_w=bucket_w, img_h=img_h)
+        resized = cv2.resize(crop_bgr, (resized_w, img_h))
     norm = (resized.astype(np.float32) * (1.0 / 255.0) - 0.5) / 0.5
     tensor = np.zeros((3, img_h, bucket_w), dtype=np.float32)
     tensor[:, :, :resized_w] = norm.transpose((2, 0, 1))
@@ -718,6 +753,43 @@ class StaticCoreMLRunner:
         sess, _ = self._get_rec_session_with_lock(bucket_w, worker_idx=worker_idx)
         return sess
 
+    def release_cached_sessions(self, *, keep_rec: int = 0, keep_det: int = 0) -> int:
+        """Release cached Det/Rec ORT sessions (down to ``keep_*`` MRU items) to reclaim RAM."""
+        keep_r = max(0, int(keep_rec))
+        keep_d = max(0, int(keep_det))
+        released = 0
+
+        with self._det_lock:
+            if keep_d <= 0:
+                released += len(self._det_sessions)
+                self._det_sessions.clear()
+                self._det_session_locks.clear()
+            else:
+                det_keys = list(self._det_sessions.keys())
+                while len(det_keys) > keep_d:
+                    evict_key = det_keys.pop(0)
+                    if self._det_sessions.pop(evict_key, None) is not None:
+                        released += 1
+                    self._det_session_locks.pop(evict_key, None)
+
+        with self._rec_lock:
+            if keep_r <= 0:
+                released += len(self._rec_sessions)
+                self._rec_sessions.clear()
+                self._rec_session_locks.clear()
+                self._rec_session_order.clear()
+            else:
+                while len(self._rec_session_order) > keep_r:
+                    evict_bw = self._rec_session_order.pop(0)
+                    evict_key = (evict_bw, 0)
+                    if self._rec_sessions.pop(evict_key, None) is not None:
+                        released += 1
+                    self._rec_session_locks.pop(evict_key, None)
+
+        if released > 0:
+            gc.collect()
+        return released
+
     def _warmup(self) -> None:
         det_h, det_w = DET_BUCKETS[0]
         det_bs = self.det_batch_size_for_bucket(det_h, det_w)
@@ -769,7 +841,11 @@ class StaticCoreMLRunner:
                 inp[:valid_n] = chunk
             with sess_lock:
                 pred = det_sess.run(None, {self._det_input_name: inp})[0]
-            outputs.append(np.asarray(pred[:valid_n], dtype=np.float32))
+            if valid_n == expected_bs:
+                outputs.append(np.asarray(pred, dtype=np.float32))
+            else:
+                outputs.append(np.array(pred[:valid_n], dtype=np.float32, copy=True))
+            del pred
         return np.concatenate(outputs, axis=0) if len(outputs) > 1 else outputs[0]
 
     def postprocess_det_map(
@@ -786,25 +862,176 @@ class StaticCoreMLRunner:
             prob_map_size=prob_map_size,
         )
 
+    def _ordered_rec_buckets(self, buckets: Iterable[int]) -> list[int]:
+        """Order width buckets with cached MRU sessions first, then remaining ascending."""
+        bucket_set = set(int(bw) for bw in buckets)
+        if not bucket_set:
+            return []
+        with self._rec_lock:
+            cached = list(self._rec_session_order)
+        ordered: list[int] = []
+        seen: set[int] = set()
+        for bw in reversed(cached):
+            if bw in bucket_set and bw not in seen:
+                seen.add(bw)
+                ordered.append(bw)
+        for bw in sorted(bucket_set):
+            if bw not in seen:
+                seen.add(bw)
+                ordered.append(bw)
+        return ordered
+
+    def _group_rec_crops_by_bucket(
+        self, crops_bgr: Sequence[np.ndarray]
+    ) -> tuple[dict[int, list[tuple[int, np.ndarray]]], list[int]]:
+        by_bucket: dict[int, list[tuple[int, np.ndarray]]] = {}
+        invalid_indices: list[int] = []
+        for idx, crop in enumerate(crops_bgr):
+            norm_crop = normalize_rec_crop_bgr(crop)
+            if norm_crop is None:
+                invalid_indices.append(idx)
+                continue
+            ch, cw = norm_crop.shape[:2]
+            bucket_w = select_rec_width_bucket(_calc_rec_resized_w(ch, cw))
+            by_bucket.setdefault(bucket_w, []).append((idx, norm_crop))
+        return by_bucket, invalid_indices
+
+    def _run_rec_minibatch(
+        self,
+        rec_sess: ort.InferenceSession,
+        sess_lock: threading.Lock,
+        batch_tensor: np.ndarray,
+        bucket_w: int,
+        bs: int,
+        norm_crops: Sequence[np.ndarray],
+    ) -> tuple[np.ndarray, list[int], list[int]]:
+        """Preprocess ``norm_crops`` into ``batch_tensor`` and run one static ORT mini-batch."""
+        valid_n = len(norm_crops)
+        actual_rws: list[int] = []
+        for local_i, norm_crop in enumerate(norm_crops):
+            rec_chw, actual_rw = preprocess_rec_chw(norm_crop, bucket_w, REC_IMG_HEIGHT)
+            batch_tensor[local_i] = rec_chw
+            actual_rws.append(actual_rw)
+        if valid_n < bs:
+            batch_tensor[valid_n:].fill(0.0)
+        with sess_lock:
+            full_probs = rec_sess.run(None, {self._rec_input_name: batch_tensor})[0]
+        probs_arr = np.asarray(full_probs, dtype=np.float32)
+        del full_probs
+        max_t = int(probs_arr.shape[1])
+        valid_steps = [
+            max(1, min(max_t, int(math.ceil(max_t * (arw / float(bucket_w))))))
+            for arw in actual_rws
+        ]
+        return probs_arr, valid_steps, actual_rws
+
+    def iter_rec_probs_bucket(
+        self, bucket_w: int, crops_bgr: Iterable[np.ndarray]
+    ) -> Iterator[list[RecProbOutput]]:
+        """Stream crops sharing ``bucket_w`` through bounded GPU mini-batches.
+
+        Yields one list of owned ``RecProbOutput`` objects per GPU mini-batch so
+        underlying ORT output buffers are freed immediately on each iteration.
+        """
+        bw = int(bucket_w)
+        vocab_size = len(self._ctc_decode.character)
+        crop_iter = iter(crops_bgr)
+        bs = max(1, int(self.rec_batch_size_for_bucket(bw)))
+        rec_sess: ort.InferenceSession | None = None
+        sess_lock: threading.Lock | None = None
+        batch_tensor: np.ndarray | None = None
+
+        while True:
+            slot_indices: list[int] = []
+            valid_crops: list[np.ndarray] = []
+            batch_outs: list[RecProbOutput | None] = []
+            for _ in range(bs):
+                try:
+                    crop = next(crop_iter)
+                except StopIteration:
+                    break
+                slot_idx = len(batch_outs)
+                norm_crop = normalize_rec_crop_bgr(crop)
+                if norm_crop is None:
+                    batch_outs.append(_empty_rec_prob_output(vocab_size))
+                    continue
+                if batch_tensor is None:
+                    rec_sess, sess_lock = self._get_rec_session_with_lock(bw, worker_idx=0)
+                    batch_tensor = np.zeros((bs, 3, REC_IMG_HEIGHT, bw), dtype=np.float32)
+                slot_indices.append(slot_idx)
+                valid_crops.append(norm_crop)
+                batch_outs.append(None)
+
+            if not batch_outs:
+                break
+
+            if valid_crops:
+                assert rec_sess is not None and sess_lock is not None and batch_tensor is not None
+                probs_arr, valid_steps, actual_rws = self._run_rec_minibatch(
+                    rec_sess, sess_lock, batch_tensor, bw, bs, valid_crops
+                )
+                for row_i, (slot_idx, vt, actual_rw) in enumerate(
+                    zip(slot_indices, valid_steps, actual_rws)
+                ):
+                    # Must copy=True: slice of C-contiguous probs_arr would pin full ORT buffer.
+                    item_probs = np.array(probs_arr[row_i, :vt], dtype=np.float32, copy=True)
+                    batch_outs[slot_idx] = RecProbOutput(
+                        probs=item_probs,
+                        valid_steps=vt,
+                        resized_w=actual_rw,
+                        bucket_w=bw,
+                    )
+                del probs_arr
+
+            yield [
+                out if out is not None else _empty_rec_prob_output(vocab_size)
+                for out in batch_outs
+            ]
+
+    def run_rec_texts_batch(
+        self, crops_bgr: Sequence[np.ndarray]
+    ) -> list[tuple[str, float]]:
+        """Run bucketed batched recognition returning decoded ``(text, conf)`` without retaining logits."""
+        if not crops_bgr:
+            return []
+
+        results: list[tuple[str, float]] = [("", 0.0)] * len(crops_bgr)
+        by_bucket, _ = self._group_rec_crops_by_bucket(crops_bgr)
+        chars = self._ctc_decode.character
+        for bucket_w in self._ordered_rec_buckets(by_bucket.keys()):
+            items = by_bucket[bucket_w]
+            bs = self.rec_batch_size_for_bucket(bucket_w)
+            rec_sess, sess_lock = self._get_rec_session_with_lock(
+                bucket_w, worker_idx=0
+            )
+            batch_tensor = np.zeros((bs, 3, REC_IMG_HEIGHT, bucket_w), dtype=np.float32)
+            for start in range(0, len(items), bs):
+                chunk = items[start : start + bs]
+                probs_arr, valid_steps, _ = self._run_rec_minibatch(
+                    rec_sess,
+                    sess_lock,
+                    batch_tensor,
+                    bucket_w,
+                    bs,
+                    [norm_crop for _, norm_crop in chunk],
+                )
+                decoded = decode_ctc_with_spaces(probs_arr[: len(chunk)], valid_steps, chars)
+                for (orig_idx, _), (txt, conf) in zip(chunk, decoded):
+                    results[orig_idx] = (txt, float(conf))
+                del probs_arr
+
+        return results
+
     def run_rec_probs_batch(self, crops_bgr: list[np.ndarray]) -> list[RecProbOutput]:
-        """Run bucketed batched recognition and return per-crop CTC probability matrices."""
+        """Run bucketed batched recognition and return owned per-crop CTC probability matrices."""
         if not crops_bgr:
             return []
 
         vocab_size = len(self._ctc_decode.character)
         outputs: list[RecProbOutput | None] = [None] * len(crops_bgr)
-        by_bucket: dict[int, list[tuple[int, np.ndarray, int]]] = {}
-
-        for idx, crop in enumerate(crops_bgr):
-            norm_crop = normalize_rec_crop_bgr(crop)
-            if norm_crop is None:
-                outputs[idx] = _empty_rec_prob_output(vocab_size)
-                continue
-            ch, cw = norm_crop.shape[:2]
-            resized_w = max(1, int(math.ceil(REC_IMG_HEIGHT * (cw / float(ch)))))
-            bucket_w = select_rec_width_bucket(resized_w)
-            rec_chw, actual_rw = preprocess_rec_chw(norm_crop, bucket_w, REC_IMG_HEIGHT)
-            by_bucket.setdefault(bucket_w, []).append((idx, rec_chw, actual_rw))
+        by_bucket, invalid_indices = self._group_rec_crops_by_bucket(crops_bgr)
+        for idx in invalid_indices:
+            outputs[idx] = _empty_rec_prob_output(vocab_size)
 
         for bucket_w in sorted(by_bucket.keys()):
             items = by_bucket[bucket_w]
@@ -812,24 +1039,29 @@ class StaticCoreMLRunner:
             rec_sess, sess_lock = self._get_rec_session_with_lock(
                 bucket_w, worker_idx=0
             )
+            batch_tensor = np.zeros((bs, 3, REC_IMG_HEIGHT, bucket_w), dtype=np.float32)
             for start in range(0, len(items), bs):
                 chunk = items[start : start + bs]
-                batch_tensor = np.zeros((bs, 3, REC_IMG_HEIGHT, bucket_w), dtype=np.float32)
-                for local_i, (_, rec_chw, _) in enumerate(chunk):
-                    batch_tensor[local_i] = rec_chw
-                with sess_lock:
-                    full_probs = rec_sess.run(None, {self._rec_input_name: batch_tensor})[0]
-                probs_arr = np.asarray(full_probs, dtype=np.float32)
-                max_t = int(probs_arr.shape[1])
-                for local_i, (orig_idx, _, actual_rw) in enumerate(chunk):
-                    vt = max(1, min(max_t, int(math.ceil(max_t * (actual_rw / float(bucket_w))))))
-                    item_probs = np.ascontiguousarray(probs_arr[local_i, :vt], dtype=np.float32)
+                probs_arr, valid_steps, actual_rws = self._run_rec_minibatch(
+                    rec_sess,
+                    sess_lock,
+                    batch_tensor,
+                    bucket_w,
+                    bs,
+                    [norm_crop for _, norm_crop in chunk],
+                )
+                for local_i, ((orig_idx, _), vt, actual_rw) in enumerate(
+                    zip(chunk, valid_steps, actual_rws)
+                ):
+                    # Must copy=True: slice of C-contiguous probs_arr would pin full ORT buffer.
+                    item_probs = np.array(probs_arr[local_i, :vt], dtype=np.float32, copy=True)
                     outputs[orig_idx] = RecProbOutput(
                         probs=item_probs,
                         valid_steps=vt,
                         resized_w=actual_rw,
                         bucket_w=bucket_w,
                     )
+                del probs_arr
 
         return [
             out if out is not None else _empty_rec_prob_output(vocab_size)

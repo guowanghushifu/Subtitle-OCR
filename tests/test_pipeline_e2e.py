@@ -1644,5 +1644,324 @@ def test_stage2_short_25fps_cue_tie_break_invariant_to_ulp_jitter(monkeypatch) -
         assert float(views[1].max()) >= 200.0
 
 
+def test_stage2_backpressure_deadlock_free_and_pre_downscales_crops(monkeypatch) -> None:
+    import time
+
+    import cv2
+
+    import subtitle_ocr.core.pipeline as pipeline_mod
+    from subtitle_ocr.core.box_filter import BoxVisualStats, build_det_box
+    from subtitle_ocr.core.coreml_static import REC_IMG_HEIGHT
+    from subtitle_ocr.core.visual_tracker import VisualSubtitleEvent
+    from subtitle_ocr.models import VideoMeta
+
+    # 4K-like oversized line box height (> 48px) to exercise post-synthesis pre-downscaling
+    rw, rh = 1200, 180
+    quad = np.array([[100, 20], [1100, 20], [1100, 160], [100, 160]], dtype=np.float32)
+    vis = BoxVisualStats(
+        p95=235.0,
+        p05=20.0,
+        p50=35.0,
+        contrast=215.0,
+        grad95=500.0,
+        light_fg_bgr=np.array([235.0, 235.0, 235.0], dtype=np.float32),
+        dark_fg_bgr=np.array([20.0, 20.0, 20.0], dtype=np.float32),
+        pixel_samples=np.zeros((4, 3), dtype=np.uint8),
+        v_p95=235.0,
+        outline_score=0.7,
+        edge_hash=1,
+    )
+    det_box = build_det_box(quad, rw, rh, vis)
+    assert det_box is not None
+
+    # Create a long event spanning > 16s so it splits across >= 2 chunks, plus a second event
+    # separated by > 2.5s and a uniform low-margin boundary so ambiguous crops are emitted too.
+    def _make_events() -> list[VisualSubtitleEvent]:
+        int_ts_long = [0.6 + 2.0 * i for i in range(9)]  # 0.6 .. 16.6 (spans chunks)
+        all_ts_long = [0.4, *int_ts_long, 16.8]
+        return [
+            VisualSubtitleEvent(
+                role=RoiRole.MAIN,
+                event_idx=0,
+                start_sec=0.3,
+                end_sec=16.9,
+                first_seen_t=0.4,
+                last_seen_t=16.8,
+                prev_diff_t=0.2,
+                next_diff_t=17.0,
+                abut_prev=False,
+                abut_next=False,
+                frame_indices=list(range(len(all_ts_long))),
+                timestamps=all_ts_long,
+                band_boxes_per_frame=[{0: [det_box]} for _ in all_ts_long],
+                band_polarities={0: "light"},
+                interior_timestamps=int_ts_long,
+            ),
+            VisualSubtitleEvent(
+                role=RoiRole.MAIN,
+                event_idx=1,
+                start_sec=22.4,
+                end_sec=23.6,
+                first_seen_t=22.5,
+                last_seen_t=23.5,
+                prev_diff_t=22.3,
+                next_diff_t=23.7,
+                abut_prev=False,
+                abut_next=False,
+                frame_indices=[100, 101, 102, 103],
+                timestamps=[22.5, 22.7, 23.3, 23.5],
+                band_boxes_per_frame=[{0: [det_box]} for _ in range(4)],
+                band_polarities={0: "light"},
+                interior_timestamps=[22.7, 23.3],
+            ),
+        ]
+
+    blank_frame = np.full((rh, rw, 3), 24, dtype=np.uint8)
+    long_frame = blank_frame.copy()
+    cv2.putText(long_frame, "SPAN LINE", (150, 110), cv2.FONT_HERSHEY_SIMPLEX, 2.0, (245, 245, 245), 3)
+    # Near-blank uniform second cue yields zero-gradient ambiguous margin < 0.15
+    amb_frame = np.full((rh, rw, 3), 26, dtype=np.uint8)
+
+    delay_first = {"enabled": False}
+
+    def _fake_extract_window(**kwargs):
+        s = float(kwargs["start_sec"])
+        e = float(kwargs["end_sec"])
+        if delay_first["enabled"] and s < 5.0:
+            time.sleep(0.08)
+        out: list[tuple[float, np.ndarray]] = []
+        t = s
+        while t <= e + 1e-6:
+            if 0.35 <= t < 16.95:
+                out.append((round(t, 4), long_frame))
+            elif 22.45 <= t < 23.65:
+                out.append((round(t, 4), amb_frame))
+            else:
+                out.append((round(t, 4), blank_frame))
+            t += 0.2
+        return out
+
+    monkeypatch.setattr(pipeline_mod, "extract_window_frames", _fake_extract_window)
+
+    class _DummyEngine:
+        pass
+
+    pipe = SubtitleOcrPipeline(ocr_engine=_DummyEngine(), ffmpeg_path=Path("/usr/bin/true"))  # type: ignore[arg-type]
+    meta = VideoMeta(path=Path("bp.mp4"), width=rw, height=rh, fps=25.0, duration_sec=26.0)
+    settings = OcrSettings(sample_fps=5.0, enable_boundary_refine=True)
+
+    evs_unlim = _make_events()
+    lv_unlim, amb_unlim = pipe._run_v2_stage2(
+        video_path=Path("bp.mp4"),
+        meta=meta,
+        pixel_rects={RoiRole.MAIN: (0, 0, rw, rh)},
+        events_by_role={RoiRole.MAIN: evs_unlim},
+        settings=settings,
+        safe_start=0.0,
+        safe_end=26.0,
+        hdr_lut=None,
+        cancel_event=None,
+        on_progress=None,
+    )
+
+    # Extreme 1-byte backpressure + out-of-order chunks must still finish with identical output
+    delay_first["enabled"] = True
+    monkeypatch.setattr(pipeline_mod, "_resolve_stage2_max_pending_bytes", lambda: 1)
+    evs_bp = _make_events()
+    lv_bp, amb_bp = pipe._run_v2_stage2(
+        video_path=Path("bp.mp4"),
+        meta=meta,
+        pixel_rects={RoiRole.MAIN: (0, 0, rw, rh)},
+        events_by_role={RoiRole.MAIN: evs_bp},
+        settings=settings,
+        safe_start=0.0,
+        safe_end=26.0,
+        hdr_lut=None,
+        cancel_event=None,
+        on_progress=None,
+    )
+
+    assert len(lv_bp[RoiRole.MAIN]) == 2
+    for ev_u, ev_b in zip(evs_unlim, evs_bp, strict=True):
+        assert abs(ev_u.start_sec - ev_b.start_sec) < 1e-6
+        assert abs(ev_u.end_sec - ev_b.end_sec) < 1e-6
+
+    for ev_idx in (0, 1):
+        views_u = lv_unlim[RoiRole.MAIN][ev_idx][0].views
+        views_b = lv_bp[RoiRole.MAIN][ev_idx][0].views
+        assert len(views_u) == len(views_b) >= 1
+        for vu, vb in zip(views_u, views_b, strict=True):
+            assert vu.shape[0] == REC_IMG_HEIGHT
+            assert np.array_equal(vu, vb)
+
+    assert len(amb_unlim) == len(amb_bp) >= 1
+    for au, ab in zip(amb_unlim, amb_bp, strict=True):
+        assert len(au.crops_per_frame) == len(ab.crops_per_frame) >= 2
+        for fc_u, fc_b in zip(au.crops_per_frame, ab.crops_per_frame, strict=True):
+            for cu, cb in zip(fc_u, fc_b, strict=True):
+                assert cu.shape[0] == REC_IMG_HEIGHT
+                assert cu.base is None
+                assert np.array_equal(cu, cb)
+
+
+def test_stage3_streaming_bucket_byte_order_and_direct_text_ambiguous() -> None:
+    from collections.abc import Iterable, Iterator, Sequence
+    from dataclasses import dataclass
+
+    from subtitle_ocr.core.coreml_static import REC_IMG_HEIGHT, select_rec_width_bucket
+    from subtitle_ocr.core.pipeline import _AmbiguousBoundary
+    from subtitle_ocr.core.temporal_fusion import AlignedLineViews
+    from subtitle_ocr.core.visual_tracker import VisualSubtitleEvent
+    from subtitle_ocr.models import VideoMeta
+
+    chars = ["blank", "A", "B", "C", " "]
+    c2i = {c: i for i, c in enumerate(chars)}
+
+    @dataclass(slots=True)
+    class _FakeProb:
+        probs: np.ndarray
+        valid_steps: int
+        resized_w: int
+        bucket_w: int
+
+    def _mk_probs(ch: str) -> np.ndarray:
+        arr = np.zeros((8, len(chars)), dtype=np.float32)
+        arr[:, 0] = 0.99
+        arr[3, :] = 0.0
+        arr[3, c2i[ch]] = 0.99
+        arr[3, 0] = 0.01
+        return arr
+
+    def _tag_for_bw(bw: int) -> str:
+        return {192: "A", 320: "B", 480: "C"}[bw]
+
+    class _SpyStreamingEngine:
+        character_list = chars
+        cached_rec_buckets = [320]
+
+        def __init__(self) -> None:
+            self.stream_buckets: list[int] = []
+            self.text_batch_sizes: list[int] = []
+
+        def rec_batch_size_for_bucket(self, bucket_w: int) -> int:
+            del bucket_w
+            return 2
+
+        def iter_rec_probs_bucket(
+            self, bucket_w: int, crops_bgr: Iterable[np.ndarray]
+        ) -> Iterator[list[_FakeProb]]:
+            self.stream_buckets.append(int(bucket_w))
+            tag = _tag_for_bw(int(bucket_w))
+            batch: list[_FakeProb] = []
+            for crop in crops_bgr:
+                ch, cw = crop.shape[:2]
+                rw = max(1, int(np.ceil(REC_IMG_HEIGHT * (cw / float(ch)))))
+                batch.append(_FakeProb(probs=_mk_probs(tag), valid_steps=8, resized_w=rw, bucket_w=int(bucket_w)))
+                if len(batch) == 2:
+                    yield batch
+                    batch = []
+            if batch:
+                yield batch
+
+        def run_rec_texts_batch(
+            self, crops_bgr: Sequence[np.ndarray]
+        ) -> list[tuple[str, float]]:
+            self.text_batch_sizes.append(len(crops_bgr))
+            out: list[tuple[str, float]] = []
+            for crop in crops_bgr:
+                mean_val = float(np.mean(crop))
+                out.append(("A", 0.99) if mean_val > 100.0 else ("", 0.0))
+            return out
+
+        def run_rec_probs_batch(self, crops_bgr: list[np.ndarray]) -> list[_FakeProb]:
+            raise AssertionError("run_rec_probs_batch should not be called in streaming Stage 3")
+
+    rw, rh = 600, 80
+    # Bucket bytes: 320 (cached) runs 1st; uncached 480 (3 events * 4 views * 400w > 192: 1 event * 3 views * 120w) runs 2nd; 192 runs 3rd.
+    specs = [
+        (320, 240, 3),
+        (480, 400, 4),
+        (480, 400, 4),
+        (480, 400, 4),
+        (192, 120, 3),
+    ]
+    events: list[VisualSubtitleEvent] = []
+    line_views: dict[int, list[AlignedLineViews]] = {}
+    all_alvs: list[AlignedLineViews] = []
+    for ev_idx, (bw_exp, w, n_views) in enumerate(specs):
+        del bw_exp
+        t0 = ev_idx * 2.0 + 0.5
+        events.append(
+            VisualSubtitleEvent(
+                role=RoiRole.MAIN,
+                event_idx=ev_idx,
+                start_sec=t0,
+                end_sec=t0 + 0.8,
+                first_seen_t=t0 + 0.1,
+                last_seen_t=t0 + 0.7,
+                prev_diff_t=t0 - 0.1,
+                next_diff_t=t0 + 0.9,
+                abut_prev=False,
+                abut_next=False,
+                frame_indices=[ev_idx],
+                timestamps=[t0 + 0.4],
+                band_boxes_per_frame=[{}],
+                band_polarities={0: "light"},
+                interior_timestamps=[t0 + 0.4],
+            )
+        )
+        lb = ConsensusLineBox(band_idx=0, line_order=0, x1=10, y1=10, x2=10 + w, y2=58)
+        crop = np.full((48, w, 3), 128, dtype=np.uint8)
+        alv = AlignedLineViews(
+            line_box=lb,
+            views=[crop.copy() for _ in range(n_views)],
+            weights=[1.0 / n_views] * n_views,
+            has_cleaned_view=False,
+        )
+        all_alvs.append(alv)
+        line_views[ev_idx] = [alv]
+
+    # Attach an ambiguous appear boundary on event 4 (bucket 192 -> text "A") moving start earlier from 8.5 to 8.40
+    lb_amb = line_views[4][0].line_box
+    amb = _AmbiguousBoundary(
+        role=RoiRole.MAIN,
+        mode="appear",
+        left_idx=None,
+        right_idx=4,
+        timestamps=[8.36, 8.40, 8.44, 8.48],
+        line_boxes=[lb_amb],
+        crops_per_frame=[
+            [np.full((48, 120, 3), 20, dtype=np.uint8)],
+            [np.full((48, 120, 3), 220, dtype=np.uint8)],
+            [np.full((48, 120, 3), 220, dtype=np.uint8)],
+            [np.full((48, 120, 3), 220, dtype=np.uint8)],
+        ],
+        old_margin=0.05,
+    )
+
+    spy = _SpyStreamingEngine()
+    pipe = SubtitleOcrPipeline(ocr_engine=spy, ffmpeg_path=Path("/usr/bin/true"))  # type: ignore[arg-type]
+    meta = VideoMeta(path=Path("stream_test.mp4"), width=rw, height=rh, fps=25.0, duration_sec=20.0)
+    entries = pipe._run_v2_stage3(
+        meta=meta,
+        pixel_rects={RoiRole.MAIN: (0, 0, rw, rh)},
+        events_by_role={RoiRole.MAIN: events},
+        line_views_by_role={RoiRole.MAIN: line_views},
+        ambiguous_boundaries=[amb],
+        profiles_by_role={RoiRole.MAIN: None},
+        settings=OcrSettings(min_confidence=0.80, filter_background_text=False),
+        cancel_event=None,
+        on_progress=None,
+        video_path=None,
+    )
+
+    assert len(entries) == 5
+    assert [e.text for e in entries] == ["B", "C", "C", "C", "A"]
+    assert spy.stream_buckets == [320, 480, 192]
+    assert spy.text_batch_sizes == [4]
+    assert all(len(alv.views) == 0 for alv in all_alvs)
+    assert abs(entries[4].start_sec - 8.40) <= 0.04
+
+
 
 

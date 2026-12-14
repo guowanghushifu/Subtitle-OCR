@@ -7,6 +7,7 @@ import logging
 import math
 import sys
 import threading
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +41,7 @@ from .coreml_static import (
     PreparedDetItem,
     RecProbOutput,
     StaticCoreMLRunner,
+    _calc_rec_resized_w,
     create_db_postprocess,
     decode_ctc_with_spaces,
     is_metal_gpu_available,
@@ -188,6 +190,21 @@ class OcrEngine:
             return self._static_coreml.det_batch_size_for_bucket(bucket_h, bucket_w)
         return 1
 
+    def rec_batch_size_for_bucket(self, bucket_w: int) -> int:
+        """Return recognition batch size for ``bucket_w`` on active backend."""
+        if self._static_coreml is not None:
+            return self._static_coreml.rec_batch_size_for_bucket(bucket_w)
+        assert self._engine is not None
+        return max(1, int(self._engine._load_rec_model().rec_batch_num))
+
+    def release_cached_sessions(self, *, keep_rec: int = 0, keep_det: int = 0) -> int:
+        """Release idle cached CoreML Det/Rec sessions to reclaim memory."""
+        if self._static_coreml is not None:
+            return self._static_coreml.release_cached_sessions(
+                keep_rec=keep_rec, keep_det=keep_det
+            )
+        return 0
+
     def run_det_tensor(
         self,
         bucket_h: int,
@@ -314,8 +331,141 @@ class OcrEngine:
                 prob_map_u8=prob_map_u8,
             )
 
+    def _group_cpu_rec_crops(
+        self, crops_bgr: Sequence[np.ndarray]
+    ) -> tuple[dict[int, list[tuple[int, np.ndarray]]], list[int]]:
+        by_bucket: dict[int, list[tuple[int, np.ndarray]]] = {}
+        invalid_indices: list[int] = []
+        for idx, crop in enumerate(crops_bgr):
+            norm_crop = normalize_rec_crop_bgr(crop)
+            if norm_crop is None:
+                invalid_indices.append(idx)
+                continue
+            ch, cw = norm_crop.shape[:2]
+            bucket_w = select_rec_width_bucket(_calc_rec_resized_w(ch, cw))
+            by_bucket.setdefault(bucket_w, []).append((idx, norm_crop))
+        return by_bucket, invalid_indices
+
+    def _run_cpu_rec_minibatch(
+        self, rec_model: Any, bucket_w: int, norm_crops: Sequence[np.ndarray]
+    ) -> tuple[np.ndarray, list[int], list[int]]:
+        chws: list[np.ndarray] = []
+        actual_rws: list[int] = []
+        for norm_crop in norm_crops:
+            rec_chw, actual_rw = preprocess_rec_chw(norm_crop, bucket_w, REC_IMG_HEIGHT)
+            chws.append(rec_chw)
+            actual_rws.append(actual_rw)
+        batch_tensor = np.stack(chws, axis=0).astype(np.float32)
+        with self._cpu_lock:
+            full_probs = rec_model.session(batch_tensor)
+        probs_arr = np.asarray(full_probs, dtype=np.float32)
+        del full_probs
+        max_t = int(probs_arr.shape[1])
+        valid_steps = [
+            max(1, min(max_t, int(math.ceil(max_t * (arw / float(bucket_w))))))
+            for arw in actual_rws
+        ]
+        return probs_arr, valid_steps, actual_rws
+
+    @staticmethod
+    def _empty_rec_prob(vocab_size: int) -> RecProbOutput:
+        probs = np.zeros((1, max(1, vocab_size)), dtype=np.float32)
+        probs[0, 0] = 1.0
+        return RecProbOutput(
+            probs=probs,
+            valid_steps=1,
+            resized_w=1,
+            bucket_w=REC_WIDTH_BUCKETS[0],
+        )
+
+    def iter_rec_probs_bucket(
+        self, bucket_w: int, crops_bgr: Iterable[np.ndarray]
+    ) -> Iterator[list[RecProbOutput]]:
+        """Stream crops sharing ``bucket_w`` through bounded mini-batches."""
+        if self._static_coreml is not None:
+            yield from self._static_coreml.iter_rec_probs_bucket(bucket_w, crops_bgr)
+            return
+
+        assert self._engine is not None
+        rec_model = self._engine._load_rec_model()
+        vocab_size = len(rec_model.postprocess_op.character)
+        bw = int(bucket_w)
+        batch_num = max(1, int(rec_model.rec_batch_num))
+        crop_iter = iter(crops_bgr)
+
+        while True:
+            slot_indices: list[int] = []
+            valid_crops: list[np.ndarray] = []
+            batch_outs: list[RecProbOutput | None] = []
+            for _ in range(batch_num):
+                try:
+                    crop = next(crop_iter)
+                except StopIteration:
+                    break
+                slot_idx = len(batch_outs)
+                norm_crop = normalize_rec_crop_bgr(crop)
+                if norm_crop is None:
+                    batch_outs.append(self._empty_rec_prob(vocab_size))
+                    continue
+                slot_indices.append(slot_idx)
+                valid_crops.append(norm_crop)
+                batch_outs.append(None)
+
+            if not batch_outs:
+                break
+
+            if valid_crops:
+                probs_arr, valid_steps, actual_rws = self._run_cpu_rec_minibatch(
+                    rec_model, bw, valid_crops
+                )
+                for row_i, (slot_idx, vt, actual_rw) in enumerate(
+                    zip(slot_indices, valid_steps, actual_rws)
+                ):
+                    item_probs = np.array(probs_arr[row_i, :vt], dtype=np.float32, copy=True)
+                    batch_outs[slot_idx] = RecProbOutput(
+                        probs=item_probs,
+                        valid_steps=vt,
+                        resized_w=actual_rw,
+                        bucket_w=bw,
+                    )
+                del probs_arr
+
+            yield [
+                out if out is not None else self._empty_rec_prob(vocab_size)
+                for out in batch_outs
+            ]
+
+    def run_rec_texts_batch(
+        self, crops_bgr: Sequence[np.ndarray]
+    ) -> list[tuple[str, float]]:
+        """Run bucketed batched recognition returning decoded ``(text, conf)`` without retaining logits."""
+        if not crops_bgr:
+            return []
+        if self._static_coreml is not None:
+            return self._static_coreml.run_rec_texts_batch(crops_bgr)
+
+        assert self._engine is not None
+        rec_model = self._engine._load_rec_model()
+        chars = list(rec_model.postprocess_op.character)
+        batch_num = max(1, int(rec_model.rec_batch_num))
+        results: list[tuple[str, float]] = [("", 0.0)] * len(crops_bgr)
+        by_bucket, _ = self._group_cpu_rec_crops(crops_bgr)
+
+        for bucket_w, items in by_bucket.items():
+            for start in range(0, len(items), batch_num):
+                chunk = items[start : start + batch_num]
+                probs_arr, valid_steps, _ = self._run_cpu_rec_minibatch(
+                    rec_model, bucket_w, [norm_crop for _, norm_crop in chunk]
+                )
+                decoded = decode_ctc_with_spaces(probs_arr, valid_steps, chars)
+                for (orig_idx, _), (txt, conf) in zip(chunk, decoded):
+                    results[orig_idx] = (txt, float(conf))
+                del probs_arr
+
+        return results
+
     def run_rec_probs_batch(self, crops_bgr: list[np.ndarray]) -> list[RecProbOutput]:
-        """Run bucketed batched recognition and return per-crop CTC probability matrices."""
+        """Run bucketed batched recognition and return owned per-crop CTC probability matrices."""
         if not crops_bgr:
             return []
 
@@ -325,48 +475,23 @@ class OcrEngine:
         assert self._engine is not None
         rec_model = self._engine._load_rec_model()
         vocab_size = len(rec_model.postprocess_op.character)
-
-        def _empty_out() -> RecProbOutput:
-            probs = np.zeros((1, max(1, vocab_size)), dtype=np.float32)
-            probs[0, 0] = 1.0
-            return RecProbOutput(
-                probs=probs,
-                valid_steps=1,
-                resized_w=1,
-                bucket_w=REC_WIDTH_BUCKETS[0],
-            )
-
         outputs: list[RecProbOutput | None] = [None] * len(crops_bgr)
-        by_bucket: dict[int, list[tuple[int, np.ndarray, int]]] = {}
-        for idx, crop in enumerate(crops_bgr):
-            norm_crop = normalize_rec_crop_bgr(crop)
-            if norm_crop is None:
-                outputs[idx] = _empty_out()
-                continue
-            ch, cw = norm_crop.shape[:2]
-            resized_w = max(1, int(math.ceil(REC_IMG_HEIGHT * (cw / float(ch)))))
-            bucket_w = select_rec_width_bucket(resized_w)
-            rec_chw, actual_rw = preprocess_rec_chw(norm_crop, bucket_w, REC_IMG_HEIGHT)
-            by_bucket.setdefault(bucket_w, []).append((idx, rec_chw, actual_rw))
+        by_bucket, invalid_indices = self._group_cpu_rec_crops(crops_bgr)
+        for idx in invalid_indices:
+            outputs[idx] = self._empty_rec_prob(vocab_size)
 
         batch_num = max(1, int(rec_model.rec_batch_num))
         for bucket_w, items in by_bucket.items():
             for start in range(0, len(items), batch_num):
                 chunk = items[start : start + batch_num]
-                batch_tensor = np.stack([item[1] for item in chunk], axis=0).astype(
-                    np.float32
+                probs_arr, valid_steps, actual_rws = self._run_cpu_rec_minibatch(
+                    rec_model, bucket_w, [norm_crop for _, norm_crop in chunk]
                 )
-                with self._cpu_lock:
-                    full_probs = rec_model.session(batch_tensor)
-                probs_arr = np.asarray(full_probs, dtype=np.float32)
-                max_t = int(probs_arr.shape[1])
-                for local_i, (orig_idx, _, actual_rw) in enumerate(chunk):
-                    vt = max(
-                        1,
-                        min(max_t, int(math.ceil(max_t * (actual_rw / float(bucket_w))))),
-                    )
-                    item_probs = np.ascontiguousarray(
-                        probs_arr[local_i, :vt], dtype=np.float32
+                for local_i, ((orig_idx, _), vt, actual_rw) in enumerate(
+                    zip(chunk, valid_steps, actual_rws)
+                ):
+                    item_probs = np.array(
+                        probs_arr[local_i, :vt], dtype=np.float32, copy=True
                     )
                     outputs[orig_idx] = RecProbOutput(
                         probs=item_probs,
@@ -374,8 +499,12 @@ class OcrEngine:
                         resized_w=actual_rw,
                         bucket_w=bucket_w,
                     )
+                del probs_arr
 
-        return [out if out is not None else _empty_out() for out in outputs]
+        return [
+            out if out is not None else self._empty_rec_prob(vocab_size)
+            for out in outputs
+        ]
 
     def _resolve_model_files(self) -> tuple[Path, Path, Path | None]:
         manifest_path = self.model_dir / "manifest.json"

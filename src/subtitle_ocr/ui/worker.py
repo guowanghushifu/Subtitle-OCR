@@ -17,6 +17,14 @@ from ..core.srt import write_srt
 from ..models import BatchItem, NormalizedRect, OcrSettings, RoiRole, VideoMeta
 
 
+def _release_idle_sessions(engine: object | None) -> None:
+    if engine is None:
+        return
+    release_fn = getattr(engine, "release_cached_sessions", None)
+    if callable(release_fn):
+        release_fn(keep_rec=0, keep_det=0)
+
+
 class SingleOcrWorker(QtCore.QThread):
     """Runs three-stage V2 SubtitleOcrPipeline on a single video off the UI thread."""
 
@@ -48,6 +56,8 @@ class SingleOcrWorker(QtCore.QThread):
         self.cancel_event.set()
 
     def run(self) -> None:
+        engine: OcrEngine | None = None
+        sessions_released = False
         try:
             model_name = MODEL_VARIANT_SHORT_LABELS.get(
                 self.settings.model_variant, self.settings.model_variant
@@ -60,6 +70,8 @@ class SingleOcrWorker(QtCore.QThread):
             )
             self.engineReady.emit(engine.model_display_name, engine.active_backend)
             if self.cancel_event.is_set():
+                _release_idle_sessions(engine)
+                sessions_released = True
                 self.cancelled.emit()
                 return
 
@@ -73,14 +85,24 @@ class SingleOcrWorker(QtCore.QThread):
                 on_live_entry=lambda entry: self.entryDetected.emit(entry),
             )
             if self.cancel_event.is_set():
+                _release_idle_sessions(engine)
+                sessions_released = True
                 self.cancelled.emit()
                 return
-            self.finishedEntries.emit(entries, engine.active_backend)
+            active_backend = engine.active_backend
+            _release_idle_sessions(engine)
+            sessions_released = True
+            self.finishedEntries.emit(entries, active_backend)
         except Exception as exc:
+            _release_idle_sessions(engine)
+            sessions_released = True
             if self.cancel_event.is_set():
                 self.cancelled.emit()
             else:
                 self.failed.emit(str(exc))
+        finally:
+            if not sessions_released:
+                _release_idle_sessions(engine)
 
 
 class BatchOcrWorker(QtCore.QThread):
@@ -118,6 +140,7 @@ class BatchOcrWorker(QtCore.QThread):
 
     def run(self) -> None:
         active_backend = ""
+        engine: OcrEngine | None = None
         try:
             engine = self.engine_provider(
                 self.settings.use_gpu,
@@ -132,38 +155,44 @@ class BatchOcrWorker(QtCore.QThread):
             self.batchFinished.emit(active_backend)
             return
 
-        pipeline = SubtitleOcrPipeline(ocr_engine=engine, ffmpeg_path=self.ffmpeg_path)
-        for idx, item in self.items:
-            if self.cancel_event.is_set():
-                self.itemCancelled.emit(idx)
-                continue
-
-            self.itemStarted.emit(idx)
-            rois = (
-                self.shared_rois
-                if (self.use_shared_rois or item.custom_rois is None)
-                else item.custom_rois
-            )
-            try:
-                entries = pipeline.run(
-                    video_path=item.video_path,
-                    rois=rois,
-                    settings=self.settings,
-                    cancel_event=self.cancel_event,
-                    on_progress=lambda pct, msg, row=idx: self.itemProgress.emit(row, pct, msg),
-                )
+        sessions_released = False
+        try:
+            pipeline = SubtitleOcrPipeline(ocr_engine=engine, ffmpeg_path=self.ffmpeg_path)
+            for idx, item in self.items:
                 if self.cancel_event.is_set():
                     self.itemCancelled.emit(idx)
                     continue
-                write_srt(entries, item.output_srt_path)
-                self.itemFinished.emit(idx, entries)
-            except Exception as exc:
-                if self.cancel_event.is_set():
-                    self.itemCancelled.emit(idx)
-                else:
-                    self.itemFailed.emit(idx, str(exc))
 
-        self.batchFinished.emit(active_backend)
+                self.itemStarted.emit(idx)
+                rois = (
+                    self.shared_rois
+                    if (self.use_shared_rois or item.custom_rois is None)
+                    else item.custom_rois
+                )
+                try:
+                    entries = pipeline.run(
+                        video_path=item.video_path,
+                        rois=rois,
+                        settings=self.settings,
+                        cancel_event=self.cancel_event,
+                        on_progress=lambda pct, msg, row=idx: self.itemProgress.emit(row, pct, msg),
+                    )
+                    if self.cancel_event.is_set():
+                        self.itemCancelled.emit(idx)
+                        continue
+                    write_srt(entries, item.output_srt_path)
+                    self.itemFinished.emit(idx, entries)
+                except Exception as exc:
+                    if self.cancel_event.is_set():
+                        self.itemCancelled.emit(idx)
+                    else:
+                        self.itemFailed.emit(idx, str(exc))
+            _release_idle_sessions(engine)
+            sessions_released = True
+            self.batchFinished.emit(active_backend)
+        finally:
+            if not sessions_released:
+                _release_idle_sessions(engine)
 
 
 class FrameTestWorker(QtCore.QThread):
@@ -185,7 +214,7 @@ class FrameTestWorker(QtCore.QThread):
         parent: QtCore.QObject | None = None,
     ) -> None:
         super().__init__(parent)
-        self.frame_bgr = frame_bgr
+        self.frame_bgr: np.ndarray | None = frame_bgr
         self.rois = dict(rois)
         self.min_confidence = min_confidence
         self.use_gpu = use_gpu
@@ -195,19 +224,25 @@ class FrameTestWorker(QtCore.QThread):
 
     def run(self) -> None:
         try:
+            frame_bgr = self.frame_bgr
+            if frame_bgr is None:
+                self.failed.emit("无可用视频帧")
+                return
             assert self.engine_provider is not None
             engine = self.engine_provider(self.use_gpu, self.model_variant, self.cpu_threads)
             self.engineReady.emit(engine.model_display_name, engine.active_backend)
-            h, w = self.frame_bgr.shape[:2]
+            h, w = frame_bgr.shape[:2]
             results: dict[RoiRole, tuple[str, float]] = {}
             for role, norm_rect in self.rois.items():
                 px, py, pw, ph = norm_rect.to_pixel_rect(w, h)
-                crop = self.frame_bgr[py : py + ph, px : px + pw]
+                crop = frame_bgr[py : py + ph, px : px + pw]
                 text, conf = engine.recognize(crop, min_confidence=self.min_confidence)
                 results[role] = (text, conf)
             self.completed.emit(results, engine.active_backend)
         except Exception as exc:
             self.failed.emit(str(exc))
+        finally:
+            self.frame_bgr = None
 
 
 class AutoDetectRoiWorker(QtCore.QThread):

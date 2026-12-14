@@ -281,3 +281,42 @@ def test_v2_gpu_configured_engine_interface() -> None:
     assert len(det.boxes) >= 1
     assert det.prob_map_u8.shape == (32, 192)
     assert engine.run_rec_probs_batch([]) == []
+
+
+def test_cpu_engine_owned_probs_streaming_and_direct_text_parity() -> None:
+    engine = OcrEngine(use_gpu=False, model_variant="small", cpu_threads=2)
+    assert engine.rec_batch_size_for_bucket(192) >= 1
+    assert engine.release_cached_sessions(keep_rec=0, keep_det=0) == 0
+
+    crops = [
+        _render_jp_line("コーヒー", width=360, height=110),
+        np.zeros((0, 0, 3), dtype=np.uint8),
+        _render_jp_line("こんにちは", width=360, height=110),
+    ]
+    probs = engine.run_rec_probs_batch(crops)
+    assert len(probs) == 3
+    for po in probs:
+        assert po.probs.base is None
+        assert po.probs.flags["C_CONTIGUOUS"] is True
+
+    bw = probs[0].bucket_w
+    streamed: list[RecProbOutput] = []
+    for batch_outs in engine.iter_rec_probs_bucket(bw, crops):
+        for po in batch_outs:
+            assert po.probs.base is None
+        streamed.extend(batch_outs)
+    assert len(streamed) == 3
+    assert np.array_equal(streamed[0].probs, probs[0].probs)
+    assert streamed[1].probs.shape == (1, len(engine.character_list))
+    assert np.array_equal(streamed[2].probs, probs[2].probs)
+
+    chars = engine.character_list
+    expected_texts = [
+        decode_ctc_with_spaces(po.probs[np.newaxis, ...], [po.valid_steps], chars)[0]
+        for po in probs
+    ]
+    direct_texts = engine.run_rec_texts_batch(crops)
+    assert direct_texts[0] == expected_texts[0]
+    assert direct_texts[1] == ("", 0.0)
+    assert direct_texts[2] == expected_texts[2]
+    assert engine.run_rec_texts_batch([]) == []

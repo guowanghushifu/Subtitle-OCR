@@ -535,7 +535,8 @@ def synthesize_aligned_line_views(
         y2 = max(y1 + 1, min(fh, int(line_box.y2)))
         x1 = max(0, min(fw - 1, int(line_box.x1)))
         x2 = max(x1 + 1, min(fw, int(line_box.x2)))
-        crop = np.ascontiguousarray(frame[y1:y2, x1:x2], dtype=np.uint8)
+        # Must copy=True: full-width slice is C-contiguous and would pin the whole ROI frame.
+        crop = np.array(frame[y1:y2, x1:x2], dtype=np.uint8, copy=True)
         if target_hw is None:
             target_hw = (crop.shape[0], crop.shape[1])
         elif (crop.shape[0], crop.shape[1]) != target_hw:

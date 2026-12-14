@@ -2486,3 +2486,170 @@ def test_ocr_finished_status_bar_shows_elapsed_minutes_and_seconds(
     assert win._batch_ocr_started_at is None
 
     win.close()
+
+
+def test_worker_cleanup_and_post_ocr_session_release(
+    qapp: QtWidgets.QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import numpy as np
+
+    import subtitle_ocr.ui.worker as worker_mod
+    from subtitle_ocr.models import BatchItem, OcrSettings
+    from subtitle_ocr.ui.worker import (
+        AutoDetectRoiWorker,
+        BatchOcrWorker,
+        FrameTestWorker,
+        SingleOcrWorker,
+    )
+
+    class _RecordingEngine:
+        model_display_name = "PP-OCRv6 medium"
+        active_backend = "CoreML MLProgram (Apple GPU)"
+        requested_gpu = True
+        model_variant = "medium"
+        requested_cpu_threads = 0
+        fallback_reason = None
+
+        def __init__(self) -> None:
+            self.release_calls: list[tuple[int, int]] = []
+            self.recognize_calls = 0
+
+        def recognize(self, _crop: np.ndarray, min_confidence: float = 0.95) -> tuple[str, float]:
+            del min_confidence
+            self.recognize_calls += 1
+            return "测试", 0.98
+
+        def release_cached_sessions(self, *, keep_rec: int = 0, keep_det: int = 0) -> int:
+            self.release_calls.append((keep_rec, keep_det))
+            return 1
+
+    engine = _RecordingEngine()
+    release_snapshots: list[int] = []
+
+    class _FakePipeline:
+        def __init__(self, ocr_engine: object, ffmpeg_path: Path) -> None:
+            del ocr_engine, ffmpeg_path
+
+        def run(self, **kwargs: object) -> list[SubtitleEntry]:
+            del kwargs
+            release_snapshots.append(len(engine.release_calls))
+            return [SubtitleEntry(RoiRole.MAIN, 1.0, 2.0, "字幕", 0.99)]
+
+    monkeypatch.setattr(worker_mod, "SubtitleOcrPipeline", _FakePipeline)
+    monkeypatch.setattr(
+        worker_mod,
+        "detect_main_subtitle_roi",
+        lambda **_kwargs: AutoDetectRoiResult(detected=False, reason="none"),
+    )
+
+    ff = tmp_path / "ffmpeg"
+    ff.write_bytes(b"")
+    v1 = tmp_path / "v1.mp4"
+    v2 = tmp_path / "v2.mp4"
+    v1.write_bytes(b"")
+    v2.write_bytes(b"")
+    rois = {RoiRole.MAIN: NormalizedRect(0.1, 0.75, 0.8, 0.2)}
+    settings = OcrSettings()
+
+    # 1) SingleOcrWorker releases cached sessions once on completion
+    single_w = SingleOcrWorker(
+        video_path=v1,
+        rois=rois,
+        settings=settings,
+        ffmpeg_path=ff,
+        engine_provider=lambda *_a: engine,  # type: ignore[arg-type]
+    )
+    single_w.run()
+    assert release_snapshots == [0]
+    assert engine.release_calls == [(0, 0)]
+
+    # 2) SingleOcrWorker releases cached sessions once when pre-cancelled
+    engine.release_calls.clear()
+    single_cancel = SingleOcrWorker(
+        video_path=v1,
+        rois=rois,
+        settings=settings,
+        ffmpeg_path=ff,
+        engine_provider=lambda *_a: engine,  # type: ignore[arg-type]
+    )
+    single_cancel.cancel()
+    single_cancel.run()
+    assert engine.release_calls == [(0, 0)]
+
+    # 3) BatchOcrWorker keeps sessions warm between items and releases once after batch finishes
+    engine.release_calls.clear()
+    release_snapshots.clear()
+    batch_items = [
+        (0, BatchItem(video_path=v1, output_srt_path=tmp_path / "v1.srt")),
+        (1, BatchItem(video_path=v2, output_srt_path=tmp_path / "v2.srt")),
+    ]
+    batch_w = BatchOcrWorker(
+        items=batch_items,
+        shared_rois=rois,
+        use_shared_rois=True,
+        settings=settings,
+        ffmpeg_path=ff,
+        engine_provider=lambda *_a: engine,  # type: ignore[arg-type]
+    )
+    batch_w.run()
+    assert release_snapshots == [0, 0]
+    assert engine.release_calls == [(0, 0)]
+    assert (tmp_path / "v1.srt").exists() and (tmp_path / "v2.srt").exists()
+
+    # 4) FrameTestWorker clears frame_bgr reference and does NOT release sessions
+    engine.release_calls.clear()
+    test_frame = np.zeros((100, 200, 3), dtype=np.uint8)
+    test_w = FrameTestWorker(
+        frame_bgr=test_frame,
+        rois=rois,
+        min_confidence=0.95,
+        use_gpu=True,
+        engine_provider=lambda *_a: engine,  # type: ignore[arg-type]
+    )
+    test_w.run()
+    assert test_w.frame_bgr is None
+    assert engine.recognize_calls == 1
+    assert engine.release_calls == []
+
+    # 5) AutoDetectRoiWorker does NOT release sessions
+    detect_w = AutoDetectRoiWorker(
+        video_meta=VideoMeta(path=v1, width=1280, height=720, fps=25.0, duration_sec=10.0),
+        ffmpeg_path=ff,
+        use_gpu=True,
+        engine_provider=lambda *_a: engine,  # type: ignore[arg-type]
+    )
+    detect_w.run()
+    assert engine.release_calls == []
+
+    # 6) MainWindow clears worker references on finished and close() does not hit deleted C++ objects
+    monkeypatch.setattr("subtitle_ocr.config.get_app_config_dir", lambda: tmp_path / "cfg")
+    monkeypatch.setattr("subtitle_ocr.ui.main_window.find_ffmpeg", lambda _custom=None: ff)
+    monkeypatch.setattr(
+        "subtitle_ocr.ui.main_window.probe_video",
+        lambda path, _ff: VideoMeta(path=path, width=1280, height=720, fps=25.0, duration_sec=10.0),
+    )
+    win = MainWindow(check_ffmpeg_on_start=False)
+    win._ocr_engine = engine  # type: ignore[assignment]
+    monkeypatch.setattr(win, "_get_or_init_engine", lambda *_a: engine)
+    assert win.load_video_file(v1) is True
+    win.start_single_ocr()
+    assert win._single_worker is not None
+    deadline = time.monotonic() + 3.0
+    while (win._is_busy() or win._single_worker is not None) and time.monotonic() < deadline:
+        qapp.processEvents()
+        time.sleep(0.01)
+    qapp.processEvents()
+    assert win._single_worker is None
+    assert engine.release_calls == [(0, 0)]
+
+    # Changing quick model releases idle engine sessions
+    engine.release_calls.clear()
+    win._ocr_engine = engine  # type: ignore[assignment]
+    small_idx = win.combo_quick_model.findData("small")
+    assert small_idx >= 0
+    win.combo_quick_model.setCurrentIndex(small_idx)
+    assert win._ocr_engine is None
+    assert engine.release_calls == [(0, 0)]
+    win.close()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import gc
 import sys
 import threading
 import time
@@ -581,6 +582,24 @@ class MainWindow(QtWidgets.QMainWindow):
             )
             return self._ocr_engine
 
+    def _cleanup_worker_ref(self, attr_name: str, worker: QtCore.QThread) -> None:
+        if getattr(self, attr_name, None) is worker:
+            setattr(self, attr_name, None)
+        worker.deleteLater()
+
+    def _drop_ocr_engine(self) -> None:
+        if not self._is_any_ocr_task_running():
+            with self._engine_lock:
+                old_engine = self._ocr_engine
+                self._ocr_engine = None
+            if old_engine is not None:
+                release_fn = getattr(old_engine, "release_cached_sessions", None)
+                if callable(release_fn):
+                    release_fn(keep_rec=0, keep_det=0)
+                gc.collect()
+        else:
+            self._ocr_engine = None
+
     def _on_quick_model_changed(self) -> None:
         if self._syncing_quick_ocr:
             return
@@ -588,11 +607,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if variant == self.config.ocr_settings.model_variant:
             return
         self.config.ocr_settings.model_variant = variant
-        if not self._is_busy():
-            with self._engine_lock:
-                self._ocr_engine = None
-        else:
-            self._ocr_engine = None
+        self._drop_ocr_engine()
         self._refresh_backend_badge()
         self._save_config_quietly()
 
@@ -858,6 +873,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._test_worker.engineReady.connect(self._on_engine_ready)
         self._test_worker.completed.connect(self._on_test_frame_completed)
         self._test_worker.failed.connect(self._on_test_frame_failed)
+        test_worker = self._test_worker
+        test_worker.finished.connect(
+            lambda worker=test_worker: self._cleanup_worker_ref("_test_worker", worker)
+        )
         self._test_worker.start()
 
     def _on_test_frame_completed(self, results: dict, active_backend: str) -> None:
@@ -915,6 +934,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self._detect_roi_worker.completed.connect(self._on_auto_detect_completed)
         self._detect_roi_worker.failed.connect(self._on_auto_detect_failed)
         self._detect_roi_worker.cancelled.connect(self._on_auto_detect_cancelled)
+        detect_worker = self._detect_roi_worker
+        detect_worker.finished.connect(
+            lambda worker=detect_worker: self._cleanup_worker_ref(
+                "_detect_roi_worker", worker
+            )
+        )
         self._detect_roi_worker.start()
 
     def _on_auto_detect_progress(self, pct: float, msg: str) -> None:
@@ -1034,6 +1059,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self._single_worker.finishedEntries.connect(self._on_single_finished)
         self._single_worker.failed.connect(self._on_single_failed)
         self._single_worker.cancelled.connect(self._on_single_cancelled)
+        single_worker = self._single_worker
+        single_worker.finished.connect(
+            lambda worker=single_worker: self._cleanup_worker_ref(
+                "_single_worker", worker
+            )
+        )
         self._single_ocr_started_at = time.monotonic()
         self._single_worker.start()
 
@@ -1126,6 +1157,10 @@ class MainWindow(QtWidgets.QMainWindow):
             lambda idx: self.batch_panel.update_item_state(idx, BatchItemStatus.CANCELLED, 0.0)
         )
         self._batch_worker.batchFinished.connect(self._on_batch_finished)
+        batch_worker = self._batch_worker
+        batch_worker.finished.connect(
+            lambda worker=batch_worker: self._cleanup_worker_ref("_batch_worker", worker)
+        )
         self._batch_ocr_started_at = time.monotonic()
         self._batch_worker.start()
 
@@ -1357,11 +1392,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 or self.config.ocr_settings.model_variant != old_variant
                 or self.config.ocr_settings.cpu_threads != old_threads
             ):
-                if not self._is_busy():
-                    with self._engine_lock:
-                        self._ocr_engine = None
-                else:
-                    self._ocr_engine = None
+                self._drop_ocr_engine()
             self._refresh_backend_badge()
 
     def dragEnterEvent(self, event: QtGui.QDragEnterEvent) -> None:
