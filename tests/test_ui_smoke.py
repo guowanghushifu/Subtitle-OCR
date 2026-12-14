@@ -136,7 +136,14 @@ def test_batch_panel_and_settings_dialog(qapp: QtWidgets.QApplication, tmp_path:
     dlg.chk_gpu.setChecked(False)
     assert dlg.spin_threads.isEnabled() is True
     dlg.spin_threads.setValue(3)
-    dlg.spin_fps.setValue(4.5)
+    assert not hasattr(dlg, "spin_fps")
+    assert isinstance(dlg.combo_fps, QtWidgets.QComboBox)
+    fps_options = [dlg.combo_fps.itemData(i) for i in range(dlg.combo_fps.count())]
+    assert fps_options == [5.0, 10.0]
+    assert dlg.combo_fps.currentData() == 5.0
+    fps10_idx = dlg.combo_fps.findData(10.0)
+    assert fps10_idx >= 0
+    dlg.combo_fps.setCurrentIndex(fps10_idx)
     assert isinstance(dlg.spin_conf, QtWidgets.QSpinBox)
     assert (dlg.spin_conf.minimum(), dlg.spin_conf.maximum()) == (0, 100)
     assert dlg.spin_conf.suffix() == "%"
@@ -146,7 +153,7 @@ def test_batch_panel_and_settings_dialog(qapp: QtWidgets.QApplication, tmp_path:
     updated = dlg.result_config()
     assert updated.ocr_settings.model_variant == "small"
     assert updated.ocr_settings.cpu_threads == 3
-    assert updated.ocr_settings.sample_fps == 4.5
+    assert updated.ocr_settings.sample_fps == 10.0
     assert updated.ocr_settings.min_confidence == 0.85
     assert updated.ocr_settings.similarity_threshold == 0.90
     assert updated.ocr_settings.use_gpu is False
@@ -212,7 +219,7 @@ def test_main_window_offscreen_instantiation(
     cfg_path = tmp_path / "cfg" / "config.json"
     assert cfg_path.exists()
     reloaded = load_config(cfg_path)
-    assert reloaded.config_version == 5
+    assert reloaded.config_version == 6
     assert reloaded.ocr_settings.model_variant == "small"
     assert reloaded.ocr_settings.min_confidence == 0.82
     assert reloaded.ocr_settings.similarity_threshold == 0.90
@@ -230,7 +237,7 @@ def test_config_v1_to_v2_migration() -> None:
             }
         }
     )
-    assert migrated.config_version == 5
+    assert migrated.config_version == 6
     assert migrated.ocr_settings.sample_fps == 5.0
     assert migrated.ocr_settings.static_diff_threshold == 4.0
     assert migrated.ocr_settings.heartbeat_sec == 0.8
@@ -244,8 +251,8 @@ def test_config_v1_to_v2_migration() -> None:
             }
         }
     )
-    assert custom.config_version == 5
-    assert custom.ocr_settings.sample_fps == 2.0
+    assert custom.config_version == 6
+    assert custom.ocr_settings.sample_fps == 5.0
     assert custom.ocr_settings.heartbeat_sec == 2.5
 
 
@@ -259,7 +266,7 @@ def test_config_v2_to_v4_migration() -> None:
             },
         }
     )
-    assert migrated_v2.config_version == 5
+    assert migrated_v2.config_version == 6
     assert migrated_v2.ocr_settings.model_variant == "medium"
     assert migrated_v2.ocr_settings.min_confidence == 0.95
     assert migrated_v2.ocr_settings.similarity_threshold == 0.90
@@ -273,7 +280,7 @@ def test_config_v2_to_v4_migration() -> None:
             },
         }
     )
-    assert custom_v2.config_version == 5
+    assert custom_v2.config_version == 6
     assert custom_v2.ocr_settings.model_variant == "medium"
     assert custom_v2.ocr_settings.min_confidence == 0.85
 
@@ -286,7 +293,7 @@ def test_config_v2_to_v4_migration() -> None:
             },
         }
     )
-    assert migrated_v3.config_version == 5
+    assert migrated_v3.config_version == 6
     assert migrated_v3.ocr_settings.model_variant == "medium"
     assert migrated_v3.ocr_settings.min_confidence == 0.95
 
@@ -300,7 +307,7 @@ def test_config_v2_to_v4_migration() -> None:
             },
         }
     )
-    assert explicit_v4.config_version == 5
+    assert explicit_v4.config_version == 6
     assert explicit_v4.ocr_settings.model_variant == "small"
     assert explicit_v4.ocr_settings.min_confidence == 0.60
     assert explicit_v4.ocr_settings.similarity_threshold == 0.90
@@ -314,7 +321,7 @@ def test_config_v2_to_v4_migration() -> None:
             },
         }
     )
-    assert custom_v4.config_version == 5
+    assert custom_v4.config_version == 6
     assert custom_v4.ocr_settings.similarity_threshold == 0.86
 
     explicit_v5 = AppConfig.from_dict(
@@ -326,8 +333,18 @@ def test_config_v2_to_v4_migration() -> None:
             },
         }
     )
-    assert explicit_v5.config_version == 5
+    assert explicit_v5.config_version == 6
     assert explicit_v5.ocr_settings.similarity_threshold == 0.80
+
+    for raw_fps, expected_fps in ((4.5, 5.0), (8.0, 10.0), (10.0, 10.0), (12.0, 10.0)):
+        snap_cfg = AppConfig.from_dict(
+            {
+                "config_version": 5,
+                "ocr_settings": {"sample_fps": raw_fps},
+            }
+        )
+        assert snap_cfg.config_version == 6
+        assert snap_cfg.ocr_settings.sample_fps == expected_fps
 
 
 def test_duration_time_edit_and_range_resolution(
@@ -1432,7 +1449,7 @@ def test_config_update_fields_roundtrip_and_invalid_cache_cleanup(tmp_path: Path
     cfg_path = tmp_path / "config.json"
     save_config(cfg, cfg_path)
     reloaded = load_config(cfg_path)
-    assert reloaded.config_version == 5
+    assert reloaded.config_version == 6
     assert reloaded.auto_check_updates is False
     assert reloaded.ignored_update_version == "0.1.5"
     assert reloaded.last_update_check_ts == 1765612800.0

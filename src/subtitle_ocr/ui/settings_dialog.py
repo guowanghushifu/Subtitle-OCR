@@ -16,7 +16,10 @@ from ..constants import (
     DEFAULT_OCR_MODEL_VARIANT,
     GITHUB_RELEASES_URL,
     MODEL_VARIANT_LABELS,
+    STAGE1_SAMPLE_FPS_LABELS,
+    STAGE1_SAMPLE_FPS_OPTIONS,
 )
+from ..models import normalize_stage1_sample_fps
 from ..core.ffmpeg import find_ffmpeg
 from ..core.updater import (
     ReleaseInfo,
@@ -109,15 +112,14 @@ class SettingsDialog(QtWidgets.QDialog):
         self.chk_gpu.toggled.connect(lambda checked: self.spin_threads.setEnabled(not checked))
         form.addRow("CPU 回退线程数限制：", self.spin_threads)
 
-        self.spin_fps = QtWidgets.QDoubleSpinBox()
-        self.spin_fps.setRange(0.5, 15.0)
-        self.spin_fps.setSingleStep(0.5)
-        self.spin_fps.setDecimals(1)
-        self.spin_fps.setSuffix(" fps")
-        self.spin_fps.setToolTip(
-            "阶段1/3 视觉检测与背景采样率，默认 5.0 fps（每 200ms 采样 1 帧），兼顾短字幕防漏检与 Apple GPU 批量吞吐"
+        self.combo_fps = QtWidgets.QComboBox()
+        for fps_opt in STAGE1_SAMPLE_FPS_OPTIONS:
+            self.combo_fps.addItem(STAGE1_SAMPLE_FPS_LABELS[fps_opt], fps_opt)
+        self.combo_fps.setToolTip(
+            "阶段1/3 视觉检测与背景采样率，默认 5 fps（每 200ms 1 帧，时间轴精度由阶段2/3原帧率精修保障）；"
+            "10 fps 对极短台词更敏感但阶段1耗时约翻倍"
         )
-        form.addRow("阶段1检测采样帧率：", self.spin_fps)
+        form.addRow("阶段1检测采样帧率：", self.combo_fps)
 
         self.chk_refine = QtWidgets.QCheckBox(
             "启用时间轴精准校准（阶段2/3，按原帧率 1D 变点精修至帧级精度）"
@@ -211,7 +213,8 @@ class SettingsDialog(QtWidgets.QDialog):
         self.chk_gpu.setChecked(s.use_gpu)
         self.spin_threads.setValue(s.cpu_threads)
         self.spin_threads.setEnabled(not s.use_gpu)
-        self.spin_fps.setValue(s.sample_fps)
+        fps_idx = self.combo_fps.findData(normalize_stage1_sample_fps(s.sample_fps))
+        self.combo_fps.setCurrentIndex(fps_idx if fps_idx >= 0 else 0)
         self.chk_refine.setChecked(s.enable_boundary_refine)
         self.chk_filter_bg.setChecked(s.filter_background_text)
         self.spin_conf.setValue(max(0, min(100, int(round(s.min_confidence * 100)))))
@@ -334,7 +337,7 @@ class SettingsDialog(QtWidgets.QDialog):
         )
         cfg.ocr_settings.use_gpu = self.chk_gpu.isChecked()
         cfg.ocr_settings.cpu_threads = int(self.spin_threads.value())
-        cfg.ocr_settings.sample_fps = float(self.spin_fps.value())
+        cfg.ocr_settings.sample_fps = normalize_stage1_sample_fps(self.combo_fps.currentData())
         cfg.ocr_settings.enable_boundary_refine = self.chk_refine.isChecked()
         cfg.ocr_settings.filter_background_text = self.chk_filter_bg.isChecked()
         cfg.ocr_settings.min_confidence = round(int(self.spin_conf.value()) / 100.0, 2)

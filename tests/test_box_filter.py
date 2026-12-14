@@ -2036,3 +2036,42 @@ def test_dim1_same_row_comotion_drops_merged_credit_singleton_preserves_stationa
 
     filtered_single = filter_moving_scene_boxes(single_col_frames, timestamps)
     assert any(b.visual.edge_hash == _distinct_edge_hash(21) for b in filtered_single[2])
+
+
+def test_dim1_and_dim2_scale_cleanly_at_10fps() -> None:
+    # Reproduce slow-drifting badge ("50X 19" pattern) at 10 fps (dt=0.10s) where 9->10 has <0.005 jitter dip
+    cys = [0.391, 0.403, 0.444, 0.456, 0.472, 0.500, 0.532, 0.552, 0.585, 0.589, 0.617]
+    ts_10 = [0.05 + 0.10 * i for i in range(len(cys))]
+    frames_10: list[list[DetBox]] = []
+    for i, cy in enumerate(cys):
+        row = [
+            _make_det(0.44, 0.49, cy - 0.14, cy + 0.14, edge_hash=_distinct_edge_hash(30)),
+        ]
+        # Co-occurring stationary 5-frame (0.40s) real subtitle must be kept intact
+        if 3 <= i <= 7:
+            row.append(_make_det(0.35, 0.65, 0.68, 0.96, edge_hash=_distinct_edge_hash(31)))
+        frames_10.append(row)
+
+    out_10 = filter_moving_scene_boxes(frames_10, ts_10)
+    for i in range(len(cys)):
+        kept_hashes = {b.visual.edge_hash for b in out_10[i]}
+        assert _distinct_edge_hash(30) not in kept_hashes
+        if 3 <= i <= 7:
+            assert _distinct_edge_hash(31) in kept_hashes
+
+    # Dim 2 at 10 fps: 40 frames (4.0s) < min_frames_eff (80) NOT flagged even with relaxed duration
+    wm_short = [[_make_det(0.78, 0.95, 0.08, 0.28, edge_hash=_distinct_edge_hash(32))] for _ in range(40)]
+    assert (
+        detect_static_watermark_zones(
+            wm_short, [0.1 * i for i in range(40)], min_duration_sec=3.5
+        )
+        == []
+    )
+
+    # Dim 2 at 10 fps: 220 frames (22s) with a single 0.10s dropout at frame 100 STILL detected
+    wm_long = [
+        ([] if i == 100 else [_make_det(0.78, 0.95, 0.08, 0.28, edge_hash=_distinct_edge_hash(33))])
+        for i in range(220)
+    ]
+    zones_10 = detect_static_watermark_zones(wm_long, [0.1 * i for i in range(220)])
+    assert len(zones_10) == 1

@@ -96,6 +96,12 @@ OCR_MODEL_VARIANTS: tuple[str, ...] = ("small", "medium")
 DEFAULT_OCR_MODEL_VARIANT = "medium"
 DEFAULT_MIN_CONFIDENCE = 0.95
 DEFAULT_SIMILARITY_THRESHOLD = 0.90
+STAGE1_SAMPLE_FPS_OPTIONS: tuple[float, ...] = (5.0, 10.0)
+DEFAULT_STAGE1_SAMPLE_FPS: float = 5.0
+STAGE1_SAMPLE_FPS_LABELS: dict[float, str] = {
+    5.0: "5 fps（默认，推荐）",
+    10.0: "10 fps（高密度采样，耗时约 2 倍）",
+}
 
 MODEL_VARIANT_DIRS: dict[str, Path] = {
     "small": Path("models/ppocrv6_small"),

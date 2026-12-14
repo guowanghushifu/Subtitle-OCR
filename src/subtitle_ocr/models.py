@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -14,11 +15,23 @@ from .constants import (
     DEFAULT_MIN_CONFIDENCE,
     DEFAULT_OCR_MODEL_VARIANT,
     DEFAULT_SIMILARITY_THRESHOLD,
+    DEFAULT_STAGE1_SAMPLE_FPS,
     OCR_MODEL_VARIANTS,
     ROLE_BADGE_LABELS,
     ROLE_COLORS,
     ROLE_LABELS,
 )
+
+
+def normalize_stage1_sample_fps(value: Any) -> float:
+    """Snap persisted or UI Stage-1 sample rate to a supported preset (5.0 or 10.0 fps)."""
+    try:
+        val = float(value)
+    except (TypeError, ValueError):
+        return DEFAULT_STAGE1_SAMPLE_FPS
+    if not math.isfinite(val) or val <= 0.0:
+        return DEFAULT_STAGE1_SAMPLE_FPS
+    return 10.0 if val >= 7.5 else 5.0
 
 
 class RoiRole(str, Enum):
@@ -136,7 +149,7 @@ class VideoMeta:
 class OcrSettings:
     """Configurable OCR & pipeline settings."""
 
-    sample_fps: float = 5.0
+    sample_fps: float = DEFAULT_STAGE1_SAMPLE_FPS
     enable_boundary_refine: bool = True
     use_gpu: bool = True
     model_variant: str = DEFAULT_OCR_MODEL_VARIANT
@@ -168,7 +181,7 @@ class OcrSettings:
         min_conf = max(0.0, min(1.0, float(data.get("min_confidence", defaults.min_confidence))))
         cpu_threads = max(0, min(32, int(data.get("cpu_threads", defaults.cpu_threads))))
         return cls(
-            sample_fps=float(data.get("sample_fps", defaults.sample_fps)),
+            sample_fps=normalize_stage1_sample_fps(data.get("sample_fps", defaults.sample_fps)),
             enable_boundary_refine=bool(
                 data.get("enable_boundary_refine", defaults.enable_boundary_refine)
             ),

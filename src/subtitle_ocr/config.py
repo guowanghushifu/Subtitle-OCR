@@ -19,7 +19,14 @@ from .constants import (
     MODEL_VARIANT_DIRS,
     OCR_MODEL_VARIANTS,
 )
-from .models import NormalizedRect, OcrSettings, RoiRole, clone_rois, default_main_roi
+from .models import (
+    NormalizedRect,
+    OcrSettings,
+    RoiRole,
+    clone_rois,
+    default_main_roi,
+    normalize_stage1_sample_fps,
+)
 
 
 def get_app_config_dir() -> Path:
@@ -83,7 +90,7 @@ def normalize_video_roi_key(video_path: Path | str) -> str:
 class AppConfig:
     """Persisted user application configuration."""
 
-    config_version: int = 5
+    config_version: int = 6
     custom_ffmpeg_path: str = ""
     theme_mode: str = "dark"  # "system" | "dark" | "light"
     last_video_dir: str = ""
@@ -201,6 +208,8 @@ class AppConfig:
         if raw_ver < 5:
             if abs(ocr_settings.similarity_threshold - 0.80) < 1e-6:
                 ocr_settings.similarity_threshold = DEFAULT_SIMILARITY_THRESHOLD
+        if raw_ver < 6:
+            ocr_settings.sample_fps = normalize_stage1_sample_fps(ocr_settings.sample_fps)
 
         raw_auto = data.get("auto_check_updates")
         auto_check_updates = True if raw_auto is None else bool(raw_auto)
@@ -221,7 +230,7 @@ class AppConfig:
             update_check_etag = ""
 
         return cls(
-            config_version=5,
+            config_version=6,
             custom_ffmpeg_path=str(data.get("custom_ffmpeg_path", "") or ""),
             theme_mode=theme_mode,
             last_video_dir=str(data.get("last_video_dir", "") or ""),

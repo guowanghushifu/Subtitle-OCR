@@ -553,6 +553,11 @@ def _merge_switch_line_boxes(
     return ordered
 
 
+def _min_conflict_event_frames(sample_fps: float) -> int:
+    """Minimum sampled frames (~0.40s span) required before intra-event conflict splitting."""
+    return max(3, int(round(0.40 * max(0.2, float(sample_fps)))) + 1)
+
+
 class SubtitleOcrPipeline:
     """Extracts timed subtitles for MAIN and optional TOP_NOTE ROIs."""
 
@@ -2194,7 +2199,7 @@ class SubtitleOcrPipeline:
         """Split a merged VisualSubtitleEvent when Stage 3 detects genuine internal cue switches."""
         if cancel_event is not None and cancel_event.is_set():
             return None
-        if len(ev.timestamps) < 3:
+        if len(ev.timestamps) < _min_conflict_event_frames(settings.sample_fps):
             return None
 
         ev_start = max(0.0, float(ev.start_sec))
@@ -2256,7 +2261,10 @@ class SubtitleOcrPipeline:
             else:
                 runs.append([item])
 
-        # Bridge single-frame A, X(1 frame), A noise islands
+        # Bridge brief A, X(noise), A noise islands
+        max_island_frames = max(
+            1, int(round(max(0.2, float(settings.sample_fps)) / 5.0))
+        )
         changed = True
         while changed and len(runs) >= 3:
             changed = False
@@ -2266,7 +2274,7 @@ class SubtitleOcrPipeline:
                 if (
                     bridged
                     and ri + 1 < len(runs)
-                    and len(runs[ri]) == 1
+                    and len(runs[ri]) <= max_island_frames
                     and bridged[-1][0][3] == runs[ri + 1][0][3]
                 ):
                     bridged[-1].extend(runs[ri + 1])
@@ -2281,7 +2289,9 @@ class SubtitleOcrPipeline:
                     ri += 1
             runs = bridged
 
-        min_run_frames = 2 if settings.sample_fps > 2.5 else 1
+        min_run_frames = max(
+            1, int(0.30 * max(0.2, float(settings.sample_fps)) + 0.5)
+        )
 
         def _filter_and_coalesce(
             cand_runs: list[list[tuple[int, float, str, str, float]]],
@@ -2627,7 +2637,8 @@ class SubtitleOcrPipeline:
                 out_lines.append((role, ev_idx, alv.line_box, txt, conf, retry_info))
                 if (
                     video_path is not None
-                    and len(events_by_role[role][ev_idx].timestamps) >= 3
+                    and len(events_by_role[role][ev_idx].timestamps)
+                    >= _min_conflict_event_frames(settings.sample_fps)
                     and detect_raw_view_text_conflict(
                         slice_probs,
                         alv.raw_view_offset,

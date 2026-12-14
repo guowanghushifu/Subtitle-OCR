@@ -1440,12 +1440,19 @@ def _greedily_append_bands(
     build_band_fn: Callable[[list[_T]], VerticalBand],
     weight_by_height: bool = False,
     min_tallest_ratio: float | None = None,
+    rate_scale: int = 1,
 ) -> None:
     """Cluster candidate secondary/wrapped boxes by cy and append valid VerticalBands."""
-    if len(candidates) < 2:
+    scale = max(1, int(rate_scale))
+    min_base = 2 * scale
+    if len(candidates) < min_base:
         return
     primary_count = bands[0].count if bands else 0
-    min_cluster_count = max(2, int(0.03 * primary_count)) if primary_count >= 100 else 2
+    min_cluster_count = (
+        max(min_base, int(0.03 * primary_count))
+        if primary_count >= 100 * scale
+        else min_base
+    )
 
     cy_bins: dict[int, list[_T]] = {}
     for b in candidates:
@@ -1516,15 +1523,17 @@ def _fit_profile_core(
     pass_a_min_bh_ratio: float,
     pass_a_max_bh_fn: Callable[[float], float],
     pass_a_tallest_ratio: float | None,
+    rate_scale: int = 1,
 ) -> SubtitleProfile | None:
     """Shared profile fitting engine for both OCR BoxFeatures and pre-Rec DetBoxes."""
     indexed_boxes = [(f_idx, b) for f_idx, fb in enumerate(unique_frames) for b in fb]
     if len(indexed_boxes) < min_boxes:
         return None
 
+    scale = max(1, int(rate_scale))
     min_primary = (
         _MIN_TOP_NOTE_PRIMARY_BOXES if role == RoiRole.TOP_NOTE else _MIN_PRIMARY_BOXES
-    )
+    ) * scale
     min_distinct = (
         _MIN_TOP_NOTE_DISTINCT if role == RoiRole.TOP_NOTE else _MIN_PRIMARY_DISTINCT
     )
@@ -1676,6 +1685,7 @@ def _fit_profile_core(
         build_band_fn=build_band_fn,
         weight_by_height=weight_by_height,
         min_tallest_ratio=pass_a_tallest_ratio,
+        rate_scale=scale,
     )
 
     # Pass B: Symmetric wrapped multi-line bands when 1-line & 2-line cues alternate vertically
@@ -1724,6 +1734,7 @@ def _fit_profile_core(
             build_band_fn=build_band_fn,
             weight_by_height=False,
             min_tallest_ratio=None,
+            rate_scale=scale,
         )
 
     return SubtitleProfile(
@@ -1818,6 +1829,21 @@ def _box_spatial_match(
     )
 
 
+def _estimate_sample_rate_scale(timestamps: list[float] | None) -> int:
+    """Return integer frame-rate scale factor vs 5 fps baseline (1 at <=5 fps, 2 at 10 fps)."""
+    if not timestamps or len(timestamps) < 2:
+        return 1
+    pos_dts = [
+        float(timestamps[i + 1]) - float(timestamps[i])
+        for i in range(len(timestamps) - 1)
+        if float(timestamps[i + 1]) > float(timestamps[i])
+    ]
+    if not pos_dts:
+        return 1
+    step_est = float(np.median(pos_dts))
+    return max(1, int(round(0.20 / step_est))) if 0.0 < step_est < 0.15 else 1
+
+
 def filter_moving_scene_boxes(
     frame_boxes: list[list[DetBox]],
     timestamps: list[float],
@@ -1831,6 +1857,7 @@ def filter_moving_scene_boxes(
         float(timestamps[i]) if i < len(timestamps) else float(i) * 0.2
         for i in range(n_frames)
     ]
+    rate_scale = _estimate_sample_rate_scale(ts)
 
     # Each active track stores (last_frame_idx, [(frame_idx, box_idx, DetBox), ...])
     active_tracks: list[tuple[int, list[tuple[int, int, DetBox]]]] = []
@@ -1840,7 +1867,7 @@ def filter_moving_scene_boxes(
         still_active: list[tuple[int, list[tuple[int, int, DetBox]]]] = []
         for last_f, nodes in active_tracks:
             gap = f_idx - last_f
-            if gap <= 1 or (gap == 2 and abs(ts[f_idx] - ts[last_f]) <= 0.6):
+            if gap <= rate_scale or (gap <= 2 * rate_scale and abs(ts[f_idx] - ts[last_f]) <= 0.6):
                 still_active.append((last_f, nodes))
             else:
                 finished_tracks.append(nodes)
@@ -1900,25 +1927,40 @@ def filter_moving_scene_boxes(
     seen_vert_keys: set[tuple[int, int]] = set()
     stationary_keys: set[tuple[int, int]] = set()
 
-    for nodes in all_tracks:
-        if len(nodes) < 3:
-            continue
-        m = len(nodes) - 1
+    def _scan_track_run(
+        nodes: list[tuple[int, int, DetBox]],
+        indices: list[int],
+        stride_scale: float,
+    ) -> None:
+        if len(indices) < 3:
+            return
+        m = len(indices) - 1
         vxs: list[float] = []
         vys: list[float] = []
         steps: list[float] = []
         per_frame_steps: list[float] = []
         for k in range(m):
-            f_a, _, ba = nodes[k]
-            f_b, _, bb = nodes[k + 1]
+            orig_a = indices[k]
+            orig_b = indices[k + 1]
+            f_a, _, ba = nodes[orig_a]
+            f_b, _, bb = nodes[orig_b]
             vx = bb.cx - ba.cx
             vy = bb.cy - ba.cy
             st = math.hypot(vx, vy)
-            fgap = max(1, f_b - f_a)
+            if stride_scale == 1.0:
+                fgap = max(1, f_b - f_a)
+                per_frame_steps.append(st / float(fgap))
+            else:
+                dt = ts[f_b] - ts[f_a]
+                eff_units = (
+                    max(0.5, dt / 0.20)
+                    if dt > 1e-6
+                    else max(1.0, float(f_b - f_a) / stride_scale)
+                )
+                per_frame_steps.append(st / eff_units)
             vxs.append(vx)
             vys.append(vy)
             steps.append(st)
-            per_frame_steps.append(st / float(fgap))
 
         # Scan maximal contiguous monotonic drifting runs
         k = 0
@@ -1936,10 +1978,10 @@ def filter_moving_scene_boxes(
                     break
                 end_k += 1
 
-            # Run covers transitions [k .. end_k - 1], i.e., nodes [k .. end_k]
+            # Run covers transitions [k .. end_k - 1], i.e., sampled nodes [k .. end_k]
             if end_k - k >= 2:
-                b_start = nodes[k][2]
-                b_end = nodes[end_k][2]
+                b_start = nodes[indices[k]][2]
+                b_end = nodes[indices[end_k]][2]
                 dx_c = abs(b_end.cx - b_start.cx)
                 dy_c = abs(b_end.cy - b_start.cy)
                 disp = math.hypot(dx_c, dy_c)
@@ -1968,7 +2010,9 @@ def filter_moving_scene_boxes(
                     )
                     sign_vy = 1 if (b_end.cy - b_start.cy) > 0.0 else -1
                     is_vert_dom = dy_c >= max(0.025 - 1e-6, 2.0 * dx_c)
-                    for idx in range(drop_start, end_k + 1):
+                    orig_lo = indices[drop_start]
+                    orig_hi = indices[end_k]
+                    for idx in range(orig_lo, orig_hi + 1):
                         key = (nodes[idx][0], nodes[idx][1])
                         drop_keys.add(key)
                         if is_vert_dom and key not in seen_vert_keys:
@@ -1978,9 +2022,20 @@ def filter_moving_scene_boxes(
                             )
             k = end_k
 
-        for f_i, b_i, _ in nodes:
-            if (f_i, b_i) not in drop_keys:
-                stationary_keys.add((f_i, b_i))
+    min_stationary_nodes = 2 * rate_scale + 1
+    for nodes in all_tracks:
+        if len(nodes) < 3:
+            continue
+        _scan_track_run(nodes, list(range(len(nodes))), 1.0)
+        if rate_scale > 1:
+            for phase in range(rate_scale):
+                _scan_track_run(
+                    nodes, list(range(phase, len(nodes), rate_scale)), float(rate_scale)
+                )
+        if len(nodes) >= min_stationary_nodes:
+            for f_i, b_i, _ in nodes:
+                if (f_i, b_i) not in drop_keys:
+                    stationary_keys.add((f_i, b_i))
 
     # Same-row co-motion propagation: drop non-stationary 1-2 frame fragments sharing a row
     # with >= 2 same-direction vertically drifting boxes (e.g., merged credit-roll columns).
@@ -2035,6 +2090,8 @@ def detect_static_watermark_zones(
         float(timestamps[i]) if i < len(timestamps) else float(i) * 0.2
         for i in range(n_frames)
     ]
+    rate_scale = _estimate_sample_rate_scale(ts)
+    min_frames_eff = max(1, int(min_frames) * rate_scale)
     pos_dts = [ts[i + 1] - ts[i] for i in range(n_frames - 1) if ts[i + 1] > ts[i]]
     step_est = float(np.median(pos_dts)) if pos_dts else 0.0
     active_frames = sum(1 for fb in frame_boxes if fb)
@@ -2074,7 +2131,7 @@ def detect_static_watermark_zones(
                     region_grid[(gx, gy)] = [
                         ri
                         for ri in cell
-                        if len(regions[ri][4]) >= 2 or (f_idx - regions[ri][4][-1][0]) <= 300
+                        if len(regions[ri][4]) >= 2 or (f_idx - regions[ri][4][-1][0]) <= 300 * rate_scale
                     ]
 
     zones: list[tuple[float, float, float, float]] = []
@@ -2085,7 +2142,7 @@ def detect_static_watermark_zones(
         distinct_frames_in_region = len({f_idx for f_idx, _ in reg_items})
         min_sig_hits = (
             2
-            if distinct_frames_in_region < 150
+            if distinct_frames_in_region < 150 * rate_scale
             else max(2, int(0.02 * distinct_frames_in_region))
         )
 
@@ -2136,7 +2193,7 @@ def detect_static_watermark_zones(
         run_start = 0
         for idx in range(len(dom_frames)):
             f_cur = dom_frames[idx]
-            if idx == 0 or f_cur != dom_frames[idx - 1] + 1:
+            if idx == 0 or (f_cur - dom_frames[idx - 1]) > rate_scale:
                 run_start = idx
             run_len = idx - run_start + 1
             run_dur = (ts[f_cur] - ts[dom_frames[run_start]]) + step_est
@@ -2150,11 +2207,11 @@ def detect_static_watermark_zones(
             else:
                 covered_dur += step_est
 
-        long_unbroken = max_run_dur >= min_duration_sec and dom_count >= min_frames
+        long_unbroken = max_run_dur >= min_duration_sec and dom_count >= min_frames_eff
         high_coverage = (
             covered_dur >= min_duration_sec
             and dom_coverage >= min_coverage
-            and dom_count >= min_frames
+            and dom_count >= min_frames_eff
         )
         if not (long_unbroken or high_coverage):
             continue
@@ -2202,7 +2259,7 @@ def fit_visual_subtitle_profile(
     timestamps: list[float] | None = None,
 ) -> SubtitleProfile | None:
     """Dim 3: Fit a SubtitleProfile from pre-Rec DetBoxes using visual edge_hash diversity."""
-    _ = timestamps
+    rate_scale = _estimate_sample_rate_scale(timestamps)
     unique_frames = _dedup_unique_frames(frame_det_boxes)
 
     def _learn_visual_align(uframes: list[list[DetBox]], cy: float) -> tuple[str, float, float]:
@@ -2211,8 +2268,9 @@ def fit_visual_subtitle_profile(
             for fb in uframes
             if any(abs(b.cy - cy) <= 0.08 and b.angle_deg <= _box_angle_limit(b, 8.0) for b in fb)
         ]
-        if len(prim_frames) > 1500:
-            prim_frames = _sample_bucket_items(prim_frames, 1500)
+        max_align_frames = 1500 * rate_scale
+        if len(prim_frames) > max_align_frames:
+            prim_frames = _sample_bucket_items(prim_frames, max_align_frames)
 
         vis_sig_anchors: list[tuple[float, int]] = []
         anchor_cx_bins: dict[int, list[int]] = {}
@@ -2252,7 +2310,7 @@ def fit_visual_subtitle_profile(
     return _fit_profile_core(
         role,
         unique_frames,
-        min_boxes=_MIN_PROFILE_BOXES,
+        min_boxes=_MIN_PROFILE_BOXES * rate_scale,
         distinct_count_fn=lambda boxes, cap=17: _count_distinct_visual_clusters(
             boxes, cap=cap, max_hamming=_EDGE_HASH_DISTINCT_DIST
         ),
@@ -2263,6 +2321,7 @@ def fit_visual_subtitle_profile(
         pass_a_min_bh_ratio=0.35,
         pass_a_max_bh_fn=lambda bh: max(1.0, 1.40 * bh) if bh >= 0.65 else min(0.85, 1.85 * bh),
         pass_a_tallest_ratio=0.35,
+        rate_scale=rate_scale,
     )
 
 

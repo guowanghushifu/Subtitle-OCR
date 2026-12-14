@@ -11,6 +11,7 @@ from PIL import Image, ImageDraw, ImageFont
 from subtitle_ocr.core.box_filter import DetBox, BoxVisualStats, build_det_box, extract_box_visual_stats
 from subtitle_ocr.core.visual_tracker import (
     VisualFrameRecord,
+    _sample_interior_timestamps,
     build_stroke_template,
     compute_visual_continuity,
     compute_window_gradients,
@@ -600,3 +601,34 @@ def test_is_vertically_scrolling_event_catches_credits_preserves_stationary_and_
         _draw(im, "REAL DIALOGUE", 310, 80, (250, 250, 250))
         overlaid_frames.append((t, im))
     assert is_vertically_scrolling_event(overlaid_frames, anchor_t, box_norm) is False
+
+
+def test_10fps_dropout_bridging_and_interior_trim() -> None:
+    img_a, bb_a, pm_a = _render_roi_with_text([("同一句测试字幕", 54, (255, 255, 255), None)])
+    gx_a, gy_a = extract_compact_gradients(img_a)
+    empty_pm = np.zeros((32, 192), dtype=np.uint8)
+
+    def _rec(idx: int, empty: bool = False) -> VisualFrameRecord:
+        ts = 0.05 + 0.10 * idx
+        if empty:
+            return VisualFrameRecord(idx, ts, empty_pm, None, None, {})
+        return VisualFrameRecord(idx, ts, pm_a, gx_a, gy_a, bb_a)
+
+    # 2-frame empty dropout (gap of 3 indices = 0.30s center-to-center, 0.20s blank) bridges at 10 fps
+    recs_drop2 = [_rec(0), _rec(1), _rec(2, True), _rec(3, True), _rec(4), _rec(5)]
+    evs_bridged = segment_visual_events(RoiRole.MAIN, recs_drop2, sample_fps=10.0)
+    assert len(evs_bridged) == 1
+    assert evs_bridged[0].frame_indices == [0, 1, 4, 5]
+
+    # 4-frame empty dropout (0.50s > max_gap=0.40s) stays unbridged at 10 fps
+    recs_drop4 = [_rec(0), _rec(1), _rec(2, True), _rec(3, True), _rec(4, True), _rec(5, True), _rec(6), _rec(7)]
+    evs_split = segment_visual_events(RoiRole.MAIN, recs_drop4, sample_fps=10.0)
+    assert len(evs_split) == 2
+
+    # _sample_interior_timestamps at 10 fps trims 2 frames (0.20s) on len>=6 cues and stays valid for 3-4 frames
+    ts6 = [round(0.1 * i, 1) for i in range(6)]
+    assert _sample_interior_timestamps(ts6, sample_fps=10.0) == [0.2, 0.3]
+    ts4 = [round(0.1 * i, 1) for i in range(4)]
+    assert _sample_interior_timestamps(ts4, sample_fps=10.0) == [0.1, 0.2]
+    ts3 = [round(0.1 * i, 1) for i in range(3)]
+    assert _sample_interior_timestamps(ts3, sample_fps=10.0) == [0.1]

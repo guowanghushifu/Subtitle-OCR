@@ -441,13 +441,18 @@ def compute_visual_continuity(
     )
 
 
-def _sample_interior_timestamps(timestamps: list[float], max_samples: int = 11) -> list[float]:
+def _sample_interior_timestamps(
+    timestamps: list[float],
+    max_samples: int = 11,
+    sample_fps: float = 5.0,
+) -> list[float]:
     n = len(timestamps)
     if n == 0:
         return []
     if n <= 2:
         return list(timestamps)
-    inner = timestamps[1:-1]
+    trim = max(1, int(round(max(0.2, float(sample_fps)) / 5.0)))
+    inner = timestamps[trim:-trim] if n > 2 * trim else timestamps[1:-1]
     if len(inner) <= max_samples:
         return list(inner)
     indices = np.round(np.linspace(0, len(inner) - 1, max_samples)).astype(int)
@@ -546,7 +551,8 @@ def segment_visual_events(
     if not raw_events:
         return []
 
-    # Bridge single-frame empty OCR/Det dropouts when across-gap visual continuity passes
+    # Bridge brief empty OCR/Det dropouts (<= 0.4s / ~0.2s gap) when continuity passes
+    max_bridge_idx_gap = max(2, int(math.ceil(0.20 * fps_val)) + 1)
     merged_raw: list[_RawVisualEvent] = [raw_events[0]]
     for nxt in raw_events[1:]:
         prev_ev = merged_raw[-1]
@@ -554,7 +560,7 @@ def segment_visual_events(
         first_nxt_rec = nxt.records[0]
         can_bridge = (
             not (prev_ev.abut_next and nxt.abut_prev)
-            and (first_nxt_rec.frame_idx - last_prev_rec.frame_idx) <= 2
+            and (first_nxt_rec.frame_idx - last_prev_rec.frame_idx) <= max_bridge_idx_gap
             and (first_nxt_rec.timestamp_sec - last_prev_rec.timestamp_sec) <= max_gap + 1e-6
             and compute_visual_continuity(last_prev_rec, first_nxt_rec).same_cue
         )
@@ -593,7 +599,9 @@ def segment_visual_events(
                 timestamps=timestamps,
                 band_boxes_per_frame=[r.band_boxes for r in recs],
                 band_polarities=dict(pol_map),
-                interior_timestamps=_sample_interior_timestamps(timestamps, max_samples=11),
+                interior_timestamps=_sample_interior_timestamps(
+                    timestamps, max_samples=11, sample_fps=fps_val
+                ),
             )
         )
 
