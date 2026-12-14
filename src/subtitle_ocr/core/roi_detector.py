@@ -42,6 +42,10 @@ SEARCH_MAX_WIDTH = 960
 DEFAULT_PASS1_SAMPLES = 32
 SHORT_VIDEO_STREAM_THRESHOLD_SEC = 45.0
 PASS2_TRIGGER_MIN_HITS = 8
+MIN_AUTO_ROI_WIDTH = 0.85
+VERTICAL_PAD_RATIO = 0.08
+VERTICAL_PAD_MIN = 0.004
+VERTICAL_PAD_MAX = 0.010
 
 
 @dataclass(slots=True)
@@ -639,35 +643,46 @@ def estimate_main_roi_from_detections(
     y1 = min(float(np.percentile([b.y1 for b in bs], 10)) for _, _, bs in bands)
     y2 = max(float(np.percentile([b.y2 for b in bs], 90)) for _, _, bs in bands)
     ref_h = float(np.median([bh for _, bh, _ in bands]))
-    pad_y = max(0.008, min(0.020, 0.16 * ref_h))
+    pad_y = max(VERTICAL_PAD_MIN, min(VERTICAL_PAD_MAX, VERTICAL_PAD_RATIO * ref_h))
     ry1 = max(0.0, y1 - pad_y)
     ry2 = min(1.0, y2 + pad_y)
 
     all_kept = [b for _, _, bs in bands for b in bs]
     if align_mode == "center":
+        min_half = 0.5 * MIN_AUTO_ROI_WIDTH
         center = 0.50 if abs(align_anchor - 0.50) <= 0.02 else align_anchor
         obs_half = max(max(center - b.x1, b.x2 - center) for b in all_kept)
-        half_w = max(0.40, obs_half + 0.08)
+        half_w = max(min_half, obs_half + 0.08)
         max_sym = min(center - 0.02, 0.98 - center)
         if half_w > max_sym:
             half_w = max(min(0.49, obs_half + 0.03), max_sym)
         rx1 = max(0.01, center - half_w)
         rx2 = min(0.99, center + half_w)
+        if (rx2 - rx1) < MIN_AUTO_ROI_WIDTH:
+            rx2 = min(0.99, rx1 + MIN_AUTO_ROI_WIDTH)
+            rx1 = max(0.01, rx2 - MIN_AUTO_ROI_WIDTH)
     elif align_mode == "left":
         rx1 = max(0.01, float(np.percentile([b.x1 for b in all_kept], 10)) - 0.03)
-        rx2 = min(0.98, max(max(b.x2 for b in all_kept) + 0.15, rx1 + 0.78))
+        rx2 = min(0.99, max(max(b.x2 for b in all_kept) + 0.15, rx1 + MIN_AUTO_ROI_WIDTH))
+        if (rx2 - rx1) < MIN_AUTO_ROI_WIDTH:
+            rx1 = max(0.01, rx2 - MIN_AUTO_ROI_WIDTH)
     elif align_mode == "right":
         rx2 = min(0.99, float(np.percentile([b.x2 for b in all_kept], 90)) + 0.03)
-        rx1 = max(0.02, min(min(b.x1 for b in all_kept) - 0.15, rx2 - 0.78))
+        rx1 = max(0.01, min(min(b.x1 for b in all_kept) - 0.15, rx2 - MIN_AUTO_ROI_WIDTH))
+        if (rx2 - rx1) < MIN_AUTO_ROI_WIDTH:
+            rx2 = min(0.99, rx1 + MIN_AUTO_ROI_WIDTH)
     else:
         obs_x1 = min(b.x1 for b in all_kept) - 0.06
         obs_x2 = max(b.x2 for b in all_kept) + 0.06
         mid = 0.5 * (obs_x1 + obs_x2)
         if abs(mid - 0.50) <= 0.05:
             mid = 0.50
-        hw = max(0.40, 0.5 * (obs_x2 - obs_x1))
-        rx1 = max(0.02, mid - hw)
-        rx2 = min(0.98, mid + hw)
+        hw = max(0.5 * MIN_AUTO_ROI_WIDTH, 0.5 * (obs_x2 - obs_x1))
+        rx1 = max(0.01, mid - hw)
+        rx2 = min(0.99, mid + hw)
+        if (rx2 - rx1) < MIN_AUTO_ROI_WIDTH:
+            rx2 = min(0.99, rx1 + MIN_AUTO_ROI_WIDTH)
+            rx1 = max(0.01, rx2 - MIN_AUTO_ROI_WIDTH)
 
     rect = NormalizedRect(rx1, ry1, rx2 - rx1, ry2 - ry1).clamped()
     return AutoDetectRoiResult(

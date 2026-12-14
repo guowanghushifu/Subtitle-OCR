@@ -124,10 +124,11 @@ def test_estimate_single_line_centered_and_safe_width() -> None:
     assert res.rect is not None
     assert res.align_mode == "center"
     assert res.band_count == 1
-    assert res.rect.w >= 0.80
+    assert res.rect.w >= 0.85 - 1e-6
     assert abs((res.rect.x + 0.5 * res.rect.w) - 0.50) <= 0.01
-    assert res.rect.y <= 0.84 and (res.rect.y + res.rect.h) >= 0.91
-    assert res.rect.h <= 0.12
+    assert 0.84 - 0.010 - 1e-6 <= res.rect.y <= 0.84
+    assert 0.91 <= (res.rect.y + res.rect.h) <= 0.91 + 0.010 + 1e-6
+    assert res.rect.h <= 0.09
 
 
 def test_estimate_extra_wide_centered_expands_safely() -> None:
@@ -184,8 +185,8 @@ def test_estimate_bilingual_two_line_rejects_left_opening_credits() -> None:
     assert res.rect is not None
     assert res.band_count == 2
     assert res.align_mode == "center"
-    assert res.rect.y > 0.84
-    assert res.rect.y <= 0.865
+    assert res.rect.y >= 0.86
+    assert res.rect.y < 0.87
     assert (res.rect.y + res.rect.h) >= 0.985
 
 
@@ -216,7 +217,7 @@ def test_estimate_centered_dialogue_beats_left_opening_theme_lyrics() -> None:
     assert res.align_mode == "center"
     cy = res.rect.y + 0.5 * res.rect.h
     assert 0.855 <= cy <= 0.895
-    assert res.rect.w >= 0.80
+    assert res.rect.w >= 0.85 - 1e-6
 
 
 def test_estimate_left_and_right_aligned_subtitles() -> None:
@@ -230,7 +231,7 @@ def test_estimate_left_and_right_aligned_subtitles() -> None:
     assert res_left.rect is not None
     assert res_left.align_mode == "left"
     assert res_left.rect.x <= 0.06
-    assert res_left.rect.w >= 0.75
+    assert res_left.rect.w >= 0.85 - 1e-6
 
     right_frames = [
         [_make_det_box(0.82 - 0.04 * (i % 5), 0.84, 0.92, 0.90, tag=f"right-{i}")]
@@ -241,7 +242,31 @@ def test_estimate_left_and_right_aligned_subtitles() -> None:
     assert res_right.rect is not None
     assert res_right.align_mode == "right"
     assert (res_right.rect.x + res_right.rect.w) >= 0.94
-    assert res_right.rect.w >= 0.75
+    assert res_right.rect.w >= 0.85 - 1e-6
+
+
+def test_estimate_free_and_offcenter_subtitles_meet_85pct_min_width() -> None:
+    timestamps = [5.0 + i * 8.0 for i in range(10)]
+    # Varying left/right positions across frames force "free" alignment fallback
+    free_frames = [
+        [_make_det_box(0.15 + 0.05 * i, 0.84, 0.35 + 0.05 * i, 0.90, tag=f"free-{i}")]
+        for i in range(10)
+    ]
+    res_free = estimate_main_roi_from_detections(free_frames, timestamps, 100.0)
+    assert res_free.detected is True
+    assert res_free.rect is not None
+    assert res_free.align_mode == "free"
+    assert res_free.rect.w >= 0.85 - 1e-6
+
+    # Shifted centered subtitle near right side still meets >= 85% total frame width
+    offcenter_frames = [
+        [_make_det_box(0.65 - 0.02 * (i % 3), 0.84, 0.85 + 0.02 * (i % 3), 0.90, tag=f"oc-{i}")]
+        for i in range(10)
+    ]
+    res_oc = estimate_main_roi_from_detections(offcenter_frames, timestamps, 100.0)
+    assert res_oc.detected is True
+    assert res_oc.rect is not None
+    assert res_oc.rect.w >= 0.85 - 1e-6
 
 
 def test_estimate_alternating_one_and_two_line_wrapped_subtitles() -> None:
@@ -395,7 +420,7 @@ def test_detect_main_subtitle_roi_e2e_sample_video_and_blank_video(tmp_path: Pat
     assert res.rect is not None
     assert res.band_count == 2
     assert res.align_mode == "center"
-    assert res.rect.w >= 0.80
+    assert res.rect.w >= 0.85 - 1e-6
     assert res.rect.y <= 0.79
     assert (res.rect.y + res.rect.h) >= 0.925
 
