@@ -348,6 +348,26 @@ def _effective_v_p95(visual: BoxVisualStats) -> float:
     return max(visual.p95, peak_fg)
 
 
+def _effective_sharpness(visual: BoxVisualStats) -> float:
+    """Return dimensionless normalized stroke sharpness (grad95 / contrast)."""
+    if visual.contrast <= 1.0:
+        return 0.0
+    return float(visual.grad95 / visual.contrast)
+
+
+def _color_direction_cos(a: np.ndarray, b: np.ndarray) -> float:
+    """Return RGB chromaticity cosine similarity in [0, 1], or 0 for near-zero vectors."""
+    if a.size < 3 or b.size < 3:
+        return 0.0
+    va = a.astype(np.float32)
+    vb = b.astype(np.float32)
+    na = float(np.linalg.norm(va))
+    nb = float(np.linalg.norm(vb))
+    if na <= 1e-3 or nb <= 1e-3:
+        return 0.0
+    return float(np.dot(va, vb) / (na * nb))
+
+
 @dataclass(slots=True)
 class DetBox:
     """Normalized geometry, orientation, and visual descriptors for one pre-recognition box."""
@@ -397,6 +417,7 @@ class VerticalBand:
     med_v_p95: float | None = None
     med_con: float | None = None
     med_grad95: float | None = None
+    med_sharpness: float | None = None
     med_fg_bgr: np.ndarray | None = None
 
 
@@ -424,6 +445,7 @@ def _build_vertical_band_from_samples(
     med_v_p95 = float(np.median([_effective_v_p95(b.visual) for b in stats_boxes]))
     med_con = float(np.median([b.visual.contrast for b in stats_boxes]))
     med_grad95 = float(np.median([b.visual.grad95 for b in stats_boxes]))
+    med_sharpness = float(np.median([_effective_sharpness(b.visual) for b in stats_boxes]))
     polarity = _detect_polarity(med_p05, med_p50, med_p95)
     if polarity == "dark":
         med_fg_bgr = np.median(
@@ -444,6 +466,7 @@ def _build_vertical_band_from_samples(
         med_v_p95=med_v_p95,
         med_con=med_con,
         med_grad95=med_grad95,
+        med_sharpness=med_sharpness,
         med_fg_bgr=med_fg_bgr,
     )
 
@@ -765,10 +788,11 @@ class SubtitleProfile:
     med_grad95: float
     med_fg_bgr: np.ndarray = field(default_factory=lambda: np.zeros(3, dtype=np.float32))
     med_v_p95: float = 0.0
+    med_sharpness: float = 0.0
 
     def _band_visual_params(
         self, band: VerticalBand
-    ) -> tuple[str, float, float, float, float, float, np.ndarray]:
+    ) -> tuple[str, float, float, float, float, float, float, np.ndarray]:
         polarity = band.polarity if band.polarity is not None else self.polarity
         med_p95 = band.med_p95 if band.med_p95 is not None else self.med_p95
         med_p05 = band.med_p05 if band.med_p05 is not None else self.med_p05
@@ -782,7 +806,22 @@ class SubtitleProfile:
         else:
             peak_fg = float(np.max(med_fg_bgr)) if med_fg_bgr.size > 0 else 0.0
             med_v_p95 = max(med_p95, peak_fg)
-        return polarity, med_p95, med_p05, med_v_p95, med_con, med_grad95, med_fg_bgr
+        if band.med_sharpness is not None and band.med_sharpness > 0.0:
+            med_sharpness = band.med_sharpness
+        elif self.med_sharpness > 0.0 and band.med_grad95 is None and band.med_con is None:
+            med_sharpness = self.med_sharpness
+        else:
+            med_sharpness = (med_grad95 / max(1.0, med_con)) if med_con > 1.0 else 0.0
+        return (
+            polarity,
+            med_p95,
+            med_p05,
+            med_v_p95,
+            med_con,
+            med_grad95,
+            med_sharpness,
+            med_fg_bgr,
+        )
 
     def _matches_band_geometry(self, feat: BoxFeature | DetBox, band: VerticalBand) -> bool:
         """Return True if ``feat`` matches the vertical position and height of ``band``."""
@@ -798,35 +837,39 @@ class SubtitleProfile:
         grad_relax: float = 1.0,
     ) -> bool:
         """Return True if ``feat`` matches the contrast, sharpness, polarity, and color of ``band``."""
-        polarity, med_p95, med_p05, med_v_p95, med_con, med_grad95, med_fg_bgr = (
-            self._band_visual_params(band)
-        )
+        (
+            polarity,
+            med_p95,
+            med_p05,
+            med_v_p95,
+            med_con,
+            med_grad95,
+            med_sharpness,
+            med_fg_bgr,
+        ) = self._band_visual_params(band)
         v = feat.visual
         if v.contrast < max(32.0, 0.42 * med_con):
             return False
-        if v.grad95 < 0.34 * grad_relax * med_grad95:
+        box_sharpness = _effective_sharpness(v)
+        box_v_p95 = _effective_v_p95(v)
+        if (
+            box_sharpness < 0.40 * grad_relax * med_sharpness
+            and v.grad95 < 0.34 * grad_relax * med_grad95
+        ):
             return False
 
         box_fg = v.light_fg_bgr if polarity == "light" else v.dark_fg_bgr
-        box_fg_chroma = (
-            float(np.max(box_fg) - np.min(box_fg)) if box_fg.size > 0 else 255.0
-        )
-        med_fg_chroma = (
-            float(np.max(med_fg_bgr) - np.min(med_fg_bgr))
-            if med_fg_bgr.size > 0
-            else 255.0
-        )
-        crisp_hdr_achromatic = (
+        fg_cos = _color_direction_cos(box_fg, med_fg_bgr)
+        crisp_scaled_match = (
             polarity == "light"
-            and box_fg_chroma <= 24.0
-            and med_fg_chroma <= 75.0
-            and v.p95 >= 145.0
-            and v.contrast >= max(130.0, 0.58 * med_con)
-            and v.grad95 >= 0.50 * grad_relax * med_grad95
+            and fg_cos >= 0.990
+            and box_v_p95 >= max(120.0, 0.58 * med_v_p95)
+            and v.contrast >= max(85.0, 0.58 * med_con)
+            and box_sharpness >= 0.58 * grad_relax * med_sharpness
         )
 
         if polarity == "light":
-            if v.p95 < med_p95 - max(35.0, 0.28 * med_p95) and not crisp_hdr_achromatic:
+            if v.p95 < med_p95 - max(35.0, 0.28 * med_p95) and not crisp_scaled_match:
                 return False
         else:
             if v.p05 > med_p05 + max(35.0, 0.28 * (255.0 - med_p05)):
@@ -845,7 +888,7 @@ class SubtitleProfile:
         if not color_match:
             if polarity == "light":
                 luma_dev = abs(v.p95 - med_p95)
-                v_dev = abs(_effective_v_p95(v) - med_v_p95)
+                v_dev = abs(box_v_p95 - med_v_p95)
                 max_luma_dev = max(32.0, 0.22 * med_p95)
                 max_v_dev = max(36.0, 0.24 * med_v_p95)
                 luma_ok = (luma_dev <= max_luma_dev) or (
@@ -860,7 +903,7 @@ class SubtitleProfile:
                 and v.contrast >= 0.72 * med_con
                 and luma_ok
             )
-            if not (crisp_highlight or crisp_hdr_achromatic):
+            if not (crisp_highlight or crisp_scaled_match):
                 return False
 
         return True
@@ -1253,12 +1296,21 @@ def _passes_band_visual_gate(
     med_con: float,
     med_grad95: float,
     *,
+    med_sharpness: float | None = None,
     strict_wrap: bool = False,
 ) -> bool:
     """Check whether a candidate secondary/wrapped box satisfies primary visual quality."""
     min_con = max(35.0, 0.55 * med_con) if strict_wrap else max(32.0, 0.38 * med_con)
     min_grad = 0.55 * med_grad95 if strict_wrap else 0.38 * med_grad95
-    if b.visual.contrast < min_con or b.visual.grad95 < min_grad:
+    eff_med_sharpness = (
+        med_sharpness
+        if (med_sharpness is not None and med_sharpness > 0.0)
+        else (med_grad95 / max(1.0, med_con) if med_con > 1.0 else 0.0)
+    )
+    min_sharp = (0.60 if strict_wrap else 0.48) * eff_med_sharpness
+    if b.visual.contrast < min_con:
+        return False
+    if b.visual.grad95 < min_grad and _effective_sharpness(b.visual) < min_sharp:
         return False
 
     if polarity == "light":
@@ -1617,6 +1669,7 @@ def _fit_profile_core(
     assert primary_band.med_v_p95 is not None
     assert primary_band.med_con is not None
     assert primary_band.med_grad95 is not None
+    assert primary_band.med_sharpness is not None
     assert primary_band.med_fg_bgr is not None
     polarity = primary_band.polarity
     med_p95 = primary_band.med_p95
@@ -1624,6 +1677,7 @@ def _fit_profile_core(
     med_v_p95 = primary_band.med_v_p95
     med_con = primary_band.med_con
     med_grad95 = primary_band.med_grad95
+    med_sharpness = primary_band.med_sharpness
     med_fg_bgr = primary_band.med_fg_bgr
 
     align_mode, align_anchor, align_tol = learn_align_fn(unique_frames, best_cy)
@@ -1648,7 +1702,14 @@ def _fit_profile_core(
             if b.angle_deg > _box_angle_limit(b, 6.0):  # type: ignore[attr-defined, arg-type]
                 continue
             if not _passes_band_visual_gate(
-                b, polarity, med_p95, med_p05, med_v_p95, med_con, med_grad95  # type: ignore[arg-type]
+                b,
+                polarity,
+                med_p95,
+                med_p05,
+                med_v_p95,
+                med_con,
+                med_grad95,
+                med_sharpness=med_sharpness,  # type: ignore[arg-type]
             ):
                 continue
             if not (pass_a_min_bh_ratio * med_bh <= b.bh <= bh_hi):  # type: ignore[attr-defined]
@@ -1713,6 +1774,7 @@ def _fit_profile_core(
                     med_v_p95,
                     med_con,
                     med_grad95,
+                    med_sharpness=med_sharpness,
                     strict_wrap=True,
                 ):
                     continue
@@ -1750,6 +1812,7 @@ def _fit_profile_core(
         med_grad95=med_grad95,
         med_fg_bgr=med_fg_bgr,
         med_v_p95=med_v_p95,
+        med_sharpness=med_sharpness,
     )
 
 

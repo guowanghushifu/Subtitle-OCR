@@ -1780,9 +1780,59 @@ def test_hdr_full_episode_saturated_profile_keeps_dark_scene_subtitles() -> None
             fg_bgr=(174.0, 175.0, 175.0),
             match_ratio=0.0,
         ),
+        _make_feat(
+            "人少现在",
+            0.44,
+            0.56,
+            0.37,
+            0.75,
+            p95=167.0,
+            p05=0.0,
+            grad95=405.0,
+            fg_bgr=(155.0, 159.0, 159.0),
+            match_ratio=0.0,
+        ),
+        _make_feat(
+            "领完了",
+            0.45,
+            0.55,
+            0.37,
+            0.75,
+            p95=172.0,
+            p05=0.0,
+            grad95=412.0,
+            fg_bgr=(162.0, 180.0, 179.0),
+            match_ratio=0.0,
+        ),
+        _make_feat(
+            "身上才开始冒火",
+            0.36,
+            0.64,
+            0.37,
+            0.75,
+            p95=214.0,
+            p05=0.0,
+            grad95=528.0,
+            fg_bgr=(223.0, 212.0, 198.0),
+            match_ratio=0.0,
+        ),
     ]
     for cue in dark_cues:
         assert prof.matches_box(cue) is True
+
+    blurry_white_on_black = _make_feat(
+        "BLURRY PROP",
+        0.36,
+        0.64,
+        0.37,
+        0.75,
+        p95=167.0,
+        p05=0.0,
+        grad95=240.0,
+        fg_bgr=(167.0, 167.0, 167.0),
+        match_ratio=0.0,
+    )
+    assert prof.matches_box(blurry_white_on_black) is False
 
     hazy_bg = _make_feat(
         "HAZY",
@@ -2075,3 +2125,272 @@ def test_dim1_and_dim2_scale_cleanly_at_10fps() -> None:
     ]
     zones_10 = detect_static_watermark_zones(wm_long, [0.1 * i for i in range(220)])
     assert len(zones_10) == 1
+
+
+def test_dimensionless_self_normalized_sharpness_and_color_direction_generalizes() -> None:
+    # 1) Lifted-black 16-235 / no-outline / drop-shadow white cues (p05 > 15) in HDR dark scenes
+    lifted_prof = SubtitleProfile(
+        role=RoiRole.MAIN,
+        bands=[VerticalBand(cy=0.30, bh=0.40, count=60)],
+        align_mode="center",
+        align_anchor=0.50,
+        align_tol=0.09,
+        polarity="light",
+        med_p95=235.0,
+        med_p05=18.0,
+        med_con=217.0,
+        med_grad95=720.0,
+        med_fg_bgr=np.array([234.0, 235.0, 235.0], dtype=np.float32),
+        med_v_p95=235.0,
+    )
+    lifted_dark_cue = _make_feat(
+        "抬黑无描边暗场",
+        0.36,
+        0.64,
+        0.10,
+        0.50,
+        p95=168.0,
+        p05=24.0,
+        grad95=360.0,
+        fg_bgr=(166.0, 167.0, 168.0),
+        sample_bgr=(24.0, 24.0, 24.0),
+        match_ratio=0.0,
+    )
+    assert lifted_prof.matches_box(lifted_dark_cue) is True
+
+    # 2) Bilingual HDR dark scene: white CN top band + yellow/orange EN bottom band
+    bilingual_hdr_prof = SubtitleProfile(
+        role=RoiRole.MAIN,
+        bands=[
+            VerticalBand(
+                cy=0.30,
+                bh=0.40,
+                count=80,
+                polarity="light",
+                med_p95=235.0,
+                med_p05=18.0,
+                med_v_p95=235.0,
+                med_con=217.0,
+                med_grad95=720.0,
+                med_fg_bgr=np.array([234.0, 235.0, 235.0], dtype=np.float32),
+            ),
+            VerticalBand(
+                cy=0.76,
+                bh=0.36,
+                count=80,
+                polarity="light",
+                med_p95=175.0,
+                med_p05=5.0,
+                med_v_p95=235.0,
+                med_con=170.0,
+                med_grad95=520.0,
+                med_fg_bgr=np.array([10.0, 165.0, 235.0], dtype=np.float32),
+            ),
+        ],
+        align_mode="center",
+        align_anchor=0.50,
+        align_tol=0.09,
+        polarity="light",
+        med_p95=235.0,
+        med_p05=18.0,
+        med_con=217.0,
+        med_grad95=720.0,
+        med_fg_bgr=np.array([234.0, 235.0, 235.0], dtype=np.float32),
+        med_v_p95=235.0,
+    )
+    band0_dimmed_white = _make_feat(
+        "暗场白色中文",
+        0.36,
+        0.64,
+        0.10,
+        0.50,
+        p95=167.0,
+        p05=18.0,
+        grad95=410.0,
+        fg_bgr=(166.0, 167.0, 168.0),
+        sample_bgr=(20.0, 20.0, 20.0),
+        match_ratio=0.0,
+    )
+    band1_dimmed_yellow = _make_feat(
+        "Dimmed yellow line",
+        0.30,
+        0.70,
+        0.58,
+        0.94,
+        p95=110.0,
+        p05=4.0,
+        grad95=285.0,
+        fg_bgr=(6.5, 107.2, 152.8),
+        sample_bgr=(10.0, 10.0, 10.0),
+        match_ratio=0.0,
+    )
+    assert bilingual_hdr_prof.matches_box(band0_dimmed_white) is True
+    assert bilingual_hdr_prof.matches_box(band1_dimmed_yellow) is True
+
+    # Deep orange track also survives HDR scaling
+    orange_prof = SubtitleProfile(
+        role=RoiRole.MAIN,
+        bands=[VerticalBand(cy=0.76, bh=0.36, count=80)],
+        align_mode="center",
+        align_anchor=0.50,
+        align_tol=0.09,
+        polarity="light",
+        med_p95=150.0,
+        med_p05=3.0,
+        med_con=147.0,
+        med_grad95=450.0,
+        med_fg_bgr=np.array([0.0, 128.0, 255.0], dtype=np.float32),
+        med_v_p95=255.0,
+    )
+    dimmed_deep_orange = _make_feat(
+        "Dimmed orange line",
+        0.30,
+        0.70,
+        0.58,
+        0.94,
+        p95=98.0,
+        p05=2.0,
+        grad95=250.0,
+        fg_bgr=(0.0, 83.0, 166.0),
+        sample_bgr=(8.0, 8.0, 8.0),
+        match_ratio=0.0,
+    )
+    assert orange_prof.matches_box(dimmed_deep_orange) is True
+
+    # Distractors in Band 1 (yellow/orange track)
+    white_noise_in_yellow = _make_feat(
+        "WHITE NOISE",
+        0.30,
+        0.70,
+        0.58,
+        0.94,
+        p95=125.0,
+        p05=0.0,
+        grad95=380.0,
+        fg_bgr=(125.0, 125.0, 125.0),
+        sample_bgr=(20.0, 20.0, 20.0),
+        match_ratio=0.0,
+    )
+    blue_sign_in_yellow = _make_feat(
+        "BLUE SIGN",
+        0.30,
+        0.70,
+        0.58,
+        0.94,
+        p95=115.0,
+        p05=35.0,
+        grad95=220.0,
+        fg_bgr=(210.0, 110.0, 40.0),
+        sample_bgr=(210.0, 110.0, 40.0),
+        match_ratio=0.0,
+    )
+    blurry_dimmed_yellow = _make_feat(
+        "Blurry yellow",
+        0.30,
+        0.70,
+        0.58,
+        0.94,
+        p95=110.0,
+        p05=4.0,
+        grad95=140.0,
+        fg_bgr=(6.5, 107.2, 152.8),
+        sample_bgr=(10.0, 10.0, 10.0),
+        match_ratio=0.0,
+    )
+    assert bilingual_hdr_prof.matches_box(white_noise_in_yellow) is False
+    assert bilingual_hdr_prof.matches_box(blue_sign_in_yellow) is False
+    assert bilingual_hdr_prof.matches_box(blurry_dimmed_yellow) is False
+
+    # Distractors in Band 0 (white track)
+    colored_sign_in_white = _make_feat(
+        "EXIT",
+        0.36,
+        0.64,
+        0.10,
+        0.50,
+        p95=167.0,
+        p05=0.0,
+        grad95=591.4,
+        fg_bgr=(90.0, 140.0, 210.0),
+        sample_bgr=(90.0, 140.0, 210.0),
+        match_ratio=0.0,
+    )
+    low_contrast_haze_in_white = _make_feat(
+        "HAZY",
+        0.36,
+        0.64,
+        0.10,
+        0.50,
+        p95=170.0,
+        p05=55.0,
+        grad95=360.0,
+        fg_bgr=(169.0, 170.0, 170.0),
+        sample_bgr=(55.0, 55.0, 55.0),
+        match_ratio=0.0,
+    )
+    blurry_white_in_white = _make_feat(
+        "BLURRY",
+        0.36,
+        0.64,
+        0.10,
+        0.50,
+        p95=167.0,
+        p05=0.0,
+        grad95=240.0,
+        fg_bgr=(167.0, 167.0, 167.0),
+        sample_bgr=(20.0, 20.0, 20.0),
+        match_ratio=0.0,
+    )
+    assert bilingual_hdr_prof.matches_box(colored_sign_in_white) is False
+    assert bilingual_hdr_prof.matches_box(low_contrast_haze_in_white) is False
+    assert bilingual_hdr_prof.matches_box(blurry_white_in_white) is False
+
+    # 3) Co-occurring lower-luma crisp orange/yellow Line 2 discovery when primary HDR white is clipped to 255
+    cooccur_frames: list[list[BoxFeature]] = []
+    for i in range(10):
+        cooccur_frames.append(
+            [
+                _make_feat(
+                    f"第{i}句亮白中文字幕",
+                    0.28,
+                    0.72,
+                    0.12,
+                    0.46,
+                    p95=255.0,
+                    p05=0.0,
+                    grad95=855.0,
+                    fg_bgr=(255.0, 255.0, 255.0),
+                ),
+                _make_feat(
+                    f"Orange English line {i}",
+                    0.24,
+                    0.76,
+                    0.56,
+                    0.86,
+                    p95=150.0,
+                    p05=10.0,
+                    grad95=310.0,
+                    fg_bgr=(10.0, 155.0, 235.0),
+                ),
+            ]
+        )
+    # Inject a blurry low-contrast orange distractor at an extra band height -> must NOT form a 3rd band
+    for i in range(6):
+        cooccur_frames[i].append(
+            _make_feat(
+                f"BLUR SIGN {i}",
+                0.35,
+                0.65,
+                0.01,
+                0.10,
+                p95=150.0,
+                p05=10.0,
+                grad95=150.0,
+                fg_bgr=(10.0, 155.0, 235.0),
+            )
+        )
+    fitted = fit_subtitle_profile(RoiRole.MAIN, cooccur_frames)
+    assert fitted is not None
+    assert len(fitted.bands) == 2
+    assert abs(fitted.bands[0].cy - 0.29) <= 0.03
+    assert abs(fitted.bands[1].cy - 0.71) <= 0.03
