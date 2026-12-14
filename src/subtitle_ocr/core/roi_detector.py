@@ -39,9 +39,9 @@ from .text_merger import normalize_for_compare
 SEARCH_Y_START = 0.53
 SEARCH_Y_END = 1.00
 SEARCH_MAX_WIDTH = 960
-DEFAULT_PASS1_SAMPLES = 32
+DEFAULT_PASS1_SAMPLES = 64
 SHORT_VIDEO_STREAM_THRESHOLD_SEC = 45.0
-PASS2_TRIGGER_MIN_HITS = 8
+PASS2_TRIGGER_MIN_HITS = 12
 MIN_AUTO_ROI_WIDTH = 0.85
 
 
@@ -940,7 +940,7 @@ def _sample_stream_frames(
     out_w, out_h = output_size
     _, _, cw, ch = crop_rect
     need_resize = (out_w, out_h) != (cw, ch)
-    max_frames = 36
+    max_frames = DEFAULT_PASS1_SAMPLES + 4
 
     frames: list[tuple[float, np.ndarray]] = []
     est_total = max(

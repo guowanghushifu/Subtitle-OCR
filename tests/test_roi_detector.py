@@ -13,6 +13,8 @@ from subtitle_ocr.core.box_filter import BoxVisualStats, DetBox
 from subtitle_ocr.core.ffmpeg import find_ffmpeg
 from subtitle_ocr.core.ocr_engine import OcrEngine
 from subtitle_ocr.core.roi_detector import (
+    DEFAULT_PASS1_SAMPLES,
+    PASS2_TRIGGER_MIN_HITS,
     detect_main_subtitle_roi,
     estimate_main_roi_from_detections,
     plan_sample_timestamps,
@@ -78,6 +80,9 @@ def _make_det_box(
 
 
 def test_plan_sample_timestamps_across_durations() -> None:
+    assert DEFAULT_PASS1_SAMPLES == 64
+    assert PASS2_TRIGGER_MIN_HITS == 12
+
     p1_0, p2_0, iv_0 = plan_sample_timestamps(0.0)
     assert p1_0 == [] and p2_0 == [] and iv_0 == 2.0
 
@@ -93,21 +98,26 @@ def test_plan_sample_timestamps_across_durations() -> None:
     assert all(0.5 <= t <= 9.5 + 1e-6 for t in p1_short)
     assert len(p2_short) >= 10
 
+    p1_25, p2_25, iv_25 = plan_sample_timestamps(25.0)
+    assert iv_25 == 0.5
+    assert 45 <= len(p1_25) <= 52
+    assert len(p2_25) >= 40
+
     p1_med, p2_med, iv_med = plan_sample_timestamps(300.0)
-    assert iv_med == 9.0
-    assert 28 <= len(p1_med) <= 36
+    assert iv_med == 4.5
+    assert 60 <= len(p1_med) <= 68
     assert p1_med[0] == 6.0 and p1_med[-1] <= 294.0
-    assert len(p2_med) >= 28
+    assert len(p2_med) >= 60
 
     p1_45m, p2_45m, iv_45m = plan_sample_timestamps(2700.0)
-    assert 75.0 <= iv_45m <= 85.0
-    assert 28 <= len(p1_45m) <= 36
-    assert len(p2_45m) >= 28
+    assert 38.0 <= iv_45m <= 42.0
+    assert 60 <= len(p1_45m) <= 68
+    assert len(p2_45m) >= 60
 
     p1_2h, p2_2h, iv_2h = plan_sample_timestamps(7200.0)
-    assert 200.0 <= iv_2h <= 225.0
-    assert 28 <= len(p1_2h) <= 36
-    assert len(p2_2h) >= 28
+    assert 100.0 <= iv_2h <= 112.0
+    assert 60 <= len(p1_2h) <= 68
+    assert len(p2_2h) >= 60
 
 
 def test_estimate_single_line_centered_and_safe_width() -> None:
