@@ -740,18 +740,17 @@ def test_ctc_alignment_preserves_repeated_runs_and_blocks_cross_token_swap() -> 
     assert int(al_u[1][2].argmax()) == 0
 
 
-def test_pad_and_clamp_box_scales_horizontally_on_4k() -> None:
-    # 1080p scale (bh = 44) keeps 4px x-pad and 2px y-pad
+def test_pad_and_clamp_box_minimal_padding_and_clamping() -> None:
+    # Minimal 4px x-pad / 2px y-pad holds consistently across 1080p and 4K heights
     x1_sd, y1_sd, x2_sd, y2_sd = _pad_and_clamp_box(100.0, 20.0, 400.0, 64.0, 1000, 120)
     assert (x1_sd, y1_sd, x2_sd, y2_sd) == (96, 18, 404, 66)
 
-    # 4K scale (bh = 100) scales x-pad proportionally to 8px; 0.025 * 100 = 2.5 -> round(2.5) = 2
     x1_4k, y1_4k, x2_4k, y2_4k = _pad_and_clamp_box(1500.0, 160.0, 2200.0, 260.0, 3840, 280)
-    assert (x1_4k, y1_4k, x2_4k, y2_4k) == (1492, 158, 2208, 262)
+    assert (x1_4k, y1_4k, x2_4k, y2_4k) == (1496, 158, 2204, 262)
 
-    # Larger 4K line height (bh = 120) scales both x-pad (10px) and y-pad (3px)
-    x1_lg, y1_lg, x2_lg, y2_lg = _pad_and_clamp_box(1500.0, 150.0, 2200.0, 270.0, 3840, 300)
-    assert (x1_lg, y1_lg, x2_lg, y2_lg) == (1490, 147, 2210, 273)
+    # Clamps cleanly to ROI bounds
+    x1_cl, y1_cl, x2_cl, y2_cl = _pad_and_clamp_box(1.2, 0.5, 999.1, 119.2, 1000, 120)
+    assert (x1_cl, y1_cl, x2_cl, y2_cl) == (0, 0, 1000, 120)
 
 
 def test_refine_line_boxes_with_frames_recovers_clipped_edges_and_guards_neighbors() -> None:
@@ -910,3 +909,128 @@ def test_detect_narrow_punct_squeeze_and_phase_shift_acceptance() -> None:
     assert not should_accept_phase_shifted_result(
         "Ill", 0.92, "I.ll", 0.96, dot_mat, chars, {"'"}
     )
+
+
+def test_refine_line_boxes_blocks_clutter_runaway_and_uses_overlap_seam() -> None:
+    # 1) Continuous high-gradient foreground-colored clutter on both sides must NOT trigger expansion
+    clutter_img = np.full((140, 1100, 3), 26, dtype=np.uint8)
+    for x in range(40, 1060, 14):
+        cv2.line(clutter_img, (x, 4), (x + 12, 134), (0, 0, 0), 7)
+        cv2.line(clutter_img, (x, 4), (x + 12, 134), (235, 235, 235), 3)
+    # Clear small stage in middle for outlined "GO" so core metrics match bright outlined text
+    cv2.rectangle(clutter_img, (466, 16), (634, 120), (26, 26, 26), -1)
+    cv2.putText(clutter_img, "GO", (485, 98), cv2.FONT_HERSHEY_SIMPLEX, 2.2, (0, 0, 0), 10)
+    cv2.putText(clutter_img, "GO", (485, 98), cv2.FONT_HERSHEY_SIMPLEX, 2.2, (240, 240, 240), 5)
+
+    tight_box = ConsensusLineBox(
+        band_idx=0, line_order=0, x1=468, y1=20, x2=632, y2=116, polarity="light"
+    )
+    res_clutter = refine_line_boxes_with_frames([clutter_img], [tight_box], max_frames=3)
+    assert len(res_clutter) == 1
+    assert res_clutter[0].x1 == 468
+    assert res_clutter[0].x2 == 632
+
+    # 2) Bounded clipped wider glyph ("M") recovers cleanly when exterior is quiet
+    clipped_img = np.full((120, 700, 3), 22, dtype=np.uint8)
+    cv2.putText(clipped_img, "M can", (210, 88), cv2.FONT_HERSHEY_SIMPLEX, 2.0, (0, 0, 0), 9)
+    cv2.putText(clipped_img, "M can", (210, 88), cv2.FONT_HERSHEY_SIMPLEX, 2.0, (240, 240, 240), 4)
+    clipped_wide = ConsensusLineBox(
+        band_idx=0, line_order=0, x1=295, y1=18, x2=480, y2=98, polarity="light"
+    )
+    res_clipped = refine_line_boxes_with_frames([clipped_img], [clipped_wide], max_frames=3)
+    assert res_clipped[0].x1 <= 215
+    assert res_clipped[0].x1 >= 185
+
+    # 3) Stacked seam refinement evaluates row gradient energy over horizontal overlap only
+    overlap_img = np.full((240, 900, 3), 18, dtype=np.uint8)
+    cv2.putText(overlap_img, "HI", (405, 94), cv2.FONT_HERSHEY_SIMPLEX, 1.8, (245, 245, 245), 4)
+    cv2.putText(overlap_img, "WORLD", (335, 168), cv2.FONT_HERSHEY_SIMPLEX, 1.8, (245, 245, 245), 4)
+    # Paint dense stripes in non-overlapping wings of the lower wide box across the gap (y=96..136)
+    # and a deceptive flat band at y=138..154 inside the wings; overlap [360..540] stays clean.
+    for wx1, wx2 in ((120, 325), (575, 780)):
+        for yy in range(96, 136, 4):
+            cv2.line(overlap_img, (wx1, yy), (wx2, yy), (235, 235, 235), 2)
+
+    upper_narrow = ConsensusLineBox(
+        band_idx=0, line_order=0, x1=360, y1=42, x2=540, y2=134, polarity="light"
+    )
+    lower_wide = ConsensusLineBox(
+        band_idx=1, line_order=1, x1=120, y1=130, x2=780, y2=185, polarity="light"
+    )
+    res_overlap = refine_line_boxes_with_frames([overlap_img], [upper_narrow, lower_wide], max_frames=3)
+    assert 100 <= res_overlap[0].y2 <= 124
+    assert 96 <= res_overlap[1].y1 <= 122
+
+    # 4) Extended 2-glyph bounded recovery (~1.36*h) works when vertically clean & dense,
+    #    while border-bleeding diagonal clutter of similar width is rejected.
+    two_char_img = np.full((120, 800, 3), 22, dtype=np.uint8)
+    cv2.putText(two_char_img, "GoWMW", (220, 76), cv2.FONT_HERSHEY_SIMPLEX, 1.6, (0, 0, 0), 8)
+    cv2.putText(two_char_img, "GoWMW", (220, 76), cv2.FONT_HERSHEY_SIMPLEX, 1.6, (240, 240, 240), 4)
+    # Tight core covers "Go", leaving trailing "WMW" (~109px on h=80 -> ~1.36*h > 1.15*h=92) in clean quiet margin
+    clipped_two = ConsensusLineBox(
+        band_idx=0, line_order=0, x1=212, y1=18, x2=286, y2=98, polarity="light"
+    )
+    res_two = refine_line_boxes_with_frames([two_char_img], [clipped_two], max_frames=3)
+    assert res_two[0].x2 >= 395
+
+    bleed_img = np.full((120, 800, 3), 22, dtype=np.uint8)
+    cv2.putText(bleed_img, "Go", (220, 76), cv2.FONT_HERSHEY_SIMPLEX, 1.6, (0, 0, 0), 8)
+    cv2.putText(bleed_img, "Go", (220, 76), cv2.FONT_HERSHEY_SIMPLEX, 1.6, (240, 240, 240), 4)
+    # Paint diagonal bars across x=294..398 (~112px > 1.15*h=92) bleeding through top/bottom 10% bands
+    for x in range(294, 398, 12):
+        cv2.line(bleed_img, (x, 2), (x + 10, 118), (0, 0, 0), 6)
+        cv2.line(bleed_img, (x, 2), (x + 10, 118), (235, 235, 235), 3)
+    bleed_box = ConsensusLineBox(
+        band_idx=0, line_order=0, x1=212, y1=18, x2=286, y2=98, polarity="light"
+    )
+    res_bleed = refine_line_boxes_with_frames([bleed_img], [bleed_box], max_frames=3)
+    assert res_bleed[0].x2 == 286
+
+
+def test_fuse_aligned_ctc_probs_majority_consensus_confidence_calibration() -> None:
+    chars = ["blank", "走", "V"]
+    c2i = {c: i for i, c in enumerate(chars)}
+    V = len(chars)
+
+    def _view(seq: list[tuple[str, dict[str, float]]]) -> _FakeRecProbOutput:
+        return _FakeRecProbOutput(_build_ctc_probs(c2i, V, seq, 10), 6, 80, 128)
+
+    # 3/5 views (60% >= 50%) decode exact "走" with top-2 agreeing confs 0.97 and 0.94,
+    # while lower-confidence / noisy views dilute fused probability mean < 0.85.
+    seq_hi1 = [("走", {"走": 0.97}), ("blank", {"blank": 0.99})]
+    seq_hi2 = [("走", {"走": 0.94}), ("blank", {"blank": 0.99})]
+    seq_mid = [("走", {"走": 0.60, "V": 0.15}), ("blank", {"blank": 0.99})]
+    seq_v = [("V", {"V": 0.70, "走": 0.25}), ("走", {"走": 0.65}), ("blank", {"blank": 0.99})]
+    # Equal weights dilute fused prob on single "走" while keeping exact consensus text "走"
+    outputs_maj = [_view(seq_mid), _view(seq_mid), _view(seq_hi1), _view(seq_v), _view(seq_hi2)]
+    txt_maj, conf_maj = fuse_aligned_ctc_probs(
+        outputs_maj, [0.20, 0.20, 0.20, 0.20, 0.20], chars, has_cleaned_view=True
+    )
+    assert txt_maj == "走"
+    assert abs(conf_maj - 0.94) < 1e-4
+
+    # When < 50% of views agree (only 2/5 exact "走", while 3/5 have "V走" with heavier dilution?
+    # Keep fused_txt == "走" via weights, but only 2/5 views individually decode "走"):
+    seq_low_alt = [("走", {"走": 0.55, "V": 0.45}), ("blank", {"blank": 0.99})]
+    seq_minor_v = [("V", {"V": 0.52, "走": 0.48}), ("走", {"走": 0.65}), ("blank", {"blank": 0.99})]
+    outputs_sub50 = [
+        _view(seq_hi1),
+        _view(seq_hi2),
+        _view(seq_minor_v),
+        _view(seq_minor_v),
+        _view(seq_low_alt),
+    ]
+    # Test explicitly with 2/5 exact "走" (2*2=4 < 5) by making 3 views decode "V走" or diluted
+    # Wait: _view(seq_low_alt) decodes "走"! So make the 3 other views decode "V走" with small weights:
+    outputs_min = [
+        _view(seq_hi1),
+        _view(seq_hi2),
+        _view(seq_minor_v),
+        _view(seq_minor_v),
+        _view(seq_minor_v),
+    ]
+    txt_min, conf_min = fuse_aligned_ctc_probs(
+        outputs_min, [0.40, 0.36, 0.08, 0.08, 0.08], chars, has_cleaned_view=True
+    )
+    assert txt_min == "走"
+    assert conf_min < 0.90  # No majority boost because only 2/5 views (< 50%) agree

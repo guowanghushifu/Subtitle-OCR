@@ -353,7 +353,9 @@ def compute_visual_continuity(
             if slices is not None:
                 stroke_cos = _stroke_cos_on_slices(*slices)
                 if has_asymmetric:
-                    band_ok = stroke_cos >= 0.80 and span_iou >= 0.78
+                    band_ok = (stroke_cos >= 0.80 and span_iou >= 0.78) or (
+                        stroke_cos >= 0.68 and det_iou >= 0.85 and span_iou >= 0.85
+                    )
                 else:
                     band_ok = (stroke_cos >= 0.72) or (
                         stroke_cos >= 0.60 and det_iou >= 0.72
@@ -408,11 +410,17 @@ def compute_visual_continuity(
         if has_anchored_band:
             for b in shared_bands:
                 info = per_band[b]
-                if (
-                    not info["same_cue"]
-                    and float(info["det_iou"]) >= 0.82
-                    and float(info["span_iou"]) >= 0.88
-                    and float(info["stroke_grad_cos"]) >= 0.05
+                if not info["same_cue"] and (
+                    (
+                        float(info["det_iou"]) >= 0.82
+                        and float(info["span_iou"]) >= 0.88
+                        and float(info["stroke_grad_cos"]) >= 0.05
+                    )
+                    or (
+                        float(info["stroke_grad_cos"]) >= 0.48
+                        and float(info["det_iou"]) >= 0.68
+                        and float(info["span_iou"]) >= 0.75
+                    )
                 ):
                     info["same_cue"] = True
             all_shared_ok = all(bool(per_band[b]["same_cue"]) for b in shared_bands)

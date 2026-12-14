@@ -279,6 +279,75 @@ def _merge_time_ranges(
     return merged, total_span
 
 
+def _build_stage2_interior_targets(
+    ev: VisualSubtitleEvent,
+    step_sec: float,
+    target_min: int = 5,
+    max_samples: int = 11,
+) -> list[float]:
+    """Densify Stage 2 interior fetch timestamps along contiguous Stage-1 spans for short/medium cues."""
+    base = list(ev.interior_timestamps)
+    if len(base) >= target_min or len(ev.timestamps) < 3:
+        return base
+
+    ts = sorted(float(t) for t in ev.timestamps)
+    span = ts[-1] - ts[0]
+    if span < 0.20:
+        return base
+
+    margin = min(0.06, 0.15 * span)
+    safe_lo = ts[0] + margin
+    safe_hi = ts[-1] - margin
+    if safe_hi <= safe_lo + 0.06:
+        return base
+
+    contig_tol = max(0.08, 1.25 * float(step_sec)) + 1e-6
+    raw_runs: list[tuple[float, float]] = []
+    run_s = ts[0]
+    run_e = ts[0]
+    for t in ts[1:]:
+        if (t - run_e) <= contig_tol:
+            run_e = t
+        else:
+            raw_runs.append((run_s, run_e))
+            run_s = t
+            run_e = t
+    raw_runs.append((run_s, run_e))
+
+    segments: list[tuple[float, float]] = []
+    for a, b in raw_runs:
+        ca = max(safe_lo, a)
+        cb = min(safe_hi, b)
+        if cb > ca + 1e-4:
+            segments.append((ca, cb))
+
+    if not segments:
+        return base
+
+    total_len = sum(b - a for a, b in segments)
+    if total_len < 0.12:
+        return base
+
+    desired = min(max_samples, target_min, int(total_len / 0.08) + 1)
+    if desired <= len(base):
+        return base
+
+    out: list[float] = []
+    for pos in np.linspace(0.0, total_len, desired):
+        rem = float(pos)
+        chosen = segments[-1][1]
+        for a, b in segments:
+            seg_len = b - a
+            if rem <= seg_len + 1e-9:
+                chosen = min(b, max(a, a + rem))
+                break
+            rem -= seg_len
+        t_val = round(chosen, 4)
+        if not out or abs(t_val - out[-1]) > 1e-4:
+            out.append(t_val)
+    return out if len(out) > len(base) else base
+
+
 @dataclass(slots=True)
 class _AmbiguousBoundary:
     role: RoiRole
@@ -1147,7 +1216,7 @@ class SubtitleOcrPipeline:
         boundary_tasks: list[_V2BoundaryTask] = []
 
         for idx, ev in enumerate(events):
-            for t in ev.interior_timestamps:
+            for t in _build_stage2_interior_targets(ev, step_sec):
                 ws = max(safe_start, min(t - 0.05, max_end - 0.11))
                 we = min(max_end, max(t + 0.06, ws + 0.11))
                 ks = max(safe_start, float(t) - int_keep_half)

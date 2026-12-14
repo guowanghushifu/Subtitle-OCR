@@ -2120,5 +2120,51 @@ def test_stage3_streaming_phase_shift_narrow_punct_rescue() -> None:
     assert len(alv0.views) == 0 and len(alv1.views) == 0
 
 
+def test_build_stage2_interior_targets_densifies_short_events_and_skips_dropout_gaps() -> None:
+    from subtitle_ocr.core.pipeline import _build_stage2_interior_targets
+    from subtitle_ocr.core.visual_tracker import VisualSubtitleEvent
+
+    def _mk_ev(ts: list[float], interior: list[float]) -> VisualSubtitleEvent:
+        return VisualSubtitleEvent(
+            role=RoiRole.MAIN,
+            event_idx=0,
+            start_sec=ts[0] - 0.1,
+            end_sec=ts[-1] + 0.1,
+            first_seen_t=ts[0],
+            last_seen_t=ts[-1],
+            prev_diff_t=ts[0] - 0.2,
+            next_diff_t=ts[-1] + 0.2,
+            abut_prev=False,
+            abut_next=False,
+            frame_indices=list(range(len(ts))),
+            timestamps=ts,
+            band_boxes_per_frame=[{} for _ in ts],
+            band_polarities={0: "light"},
+            interior_timestamps=interior,
+        )
+
+    # 1) 4-frame contiguous cue (~0.8s @ 5fps) densifies from 2 interior frames to 5
+    ev4 = _mk_ev([800.4, 800.6, 800.8, 801.0], [800.6, 800.8])
+    t4 = _build_stage2_interior_targets(ev4, step_sec=0.2)
+    assert len(t4) == 5
+    assert t4[0] >= 800.46 and t4[-1] <= 800.94
+
+    # 2) 3-frame contiguous cue (~0.6s @ 5fps) densifies from 1 interior frame to 4
+    ev3 = _mk_ev([10.0, 10.2, 10.4], [10.2])
+    t3 = _build_stage2_interior_targets(ev3, step_sec=0.2)
+    assert len(t3) == 4
+    assert t3[0] >= 10.06 and t3[-1] <= 10.34
+
+    # 3) Bridged dropout cue ([0.0, 0.2] + gap + [0.6, 0.8]) never samples inside bridged gap
+    ev_gap = _mk_ev([0.0, 0.2, 0.6, 0.8], [0.2, 0.6])
+    t_gap = _build_stage2_interior_targets(ev_gap, step_sec=0.2)
+    assert len(t_gap) >= 3
+    assert all(not (0.2001 < t < 0.5999) for t in t_gap)
+
+    # 4) Ultra-brief 2-frame cue stays untouched at 2 targets
+    ev2 = _mk_ev([319.1, 319.3], [319.1, 319.3])
+    assert _build_stage2_interior_targets(ev2, step_sec=0.2) == [319.1, 319.3]
+
+
 
 

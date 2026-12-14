@@ -442,3 +442,103 @@ def test_precomputed_window_gradients_exact_parity_with_score_window() -> None:
         score_gradients_against_template(grads, None),
         score_window_against_template(win, None),
     )
+
+
+def test_visual_continuity_asymmetric_and_clutter_jitter_guards() -> None:
+    width, height = 1024, 160
+    # 1) Asymmetric band dropout + textured background gently dipping shared cos into [0.68, 0.80)
+    lines_both = [
+        ("第一行保持稳定显示", 22, (255, 255, 255), None),
+        ("Second line.", 92, (255, 210, 60), None),
+    ]
+    img0, bb0, pm0 = _render_roi_with_text(lines_both, font_size=30)
+    gx0, gy0 = extract_compact_gradients(img0)
+    rec0 = VisualFrameRecord(0, 0.0, pm0, gx0, gy0, bb0)
+
+    # Render frame 1 with Band 1 smoothly washed out and light vertical texture behind Band 0
+    bg_tex = np.full((height, width, 3), 24, dtype=np.uint8)
+    for x in range(280, 740, 12):
+        bg_tex[16:74, x : x + 4] = (155, 160, 165)
+    lines_drop_b1 = [
+        ("第一行保持稳定显示", 22, (255, 255, 255), None),
+        ("", 92, (255, 210, 60), (235, 235, 235)),
+    ]
+    img1, _, _ = _render_roi_with_text(lines_drop_b1, bg_fn=bg_tex, font_size=30)
+    gx1, gy1 = extract_compact_gradients(img1)
+    pm1 = pm0.copy()
+    pm1[18:, :] = 0
+    rec1 = VisualFrameRecord(1, 0.2, pm1, gx1, gy1, {0: bb0[0]})
+
+    cont_asym = compute_visual_continuity(rec0, rec1)
+    assert float(cont_asym.per_band[0]["det_iou"]) >= 0.85
+    assert float(cont_asym.per_band[0]["span_iou"]) >= 0.85
+    assert 0.68 <= float(cont_asym.per_band[0]["stroke_grad_cos"]) < 0.80
+    assert cont_asym.same_cue is True
+
+    # Real text change while Band 1 is missing must STILL split
+    img_sw, bb_sw, pm_sw = _render_roi_with_text(
+        [("换一句完全不同短语", 22, (255, 255, 255), None)], font_size=30
+    )
+    gx_sw, gy_sw = extract_compact_gradients(img_sw)
+    rec_sw = VisualFrameRecord(2, 0.4, pm_sw, gx_sw, gy_sw, bb_sw)
+    assert compute_visual_continuity(rec0, rec_sw).same_cue is False
+
+    # 2) Bilingual anchored band (Band 1) rescues companion band (Band 0) with box jitter + >=0.48 cos
+    lines_short = [
+        ("走", 22, (255, 255, 255), None),
+        ("Let's go.", 92, (255, 255, 255), None),
+    ]
+    img_a, bb_a, pm_a = _render_roi_with_text(lines_short, font_size=34)
+    gx_a, gy_a = extract_compact_gradients(img_a)
+    rec_a = VisualFrameRecord(3, 0.6, pm_a, gx_a, gy_a, bb_a)
+
+    # Expand Band 0 left slightly (~22% -> span_iou ~0.78-0.82, det_iou ~0.74-0.80) + mild clutter
+    orig_b0 = bb_a[0][0]
+    w0 = orig_b0.x2 * width - orig_b0.x1 * width
+    jit_x1 = max(0.0, orig_b0.x1 * width - 0.22 * w0)
+    jit_quad = np.array(
+        [
+            [jit_x1, orig_b0.y1 * height],
+            [orig_b0.x2 * width, orig_b0.y1 * height],
+            [orig_b0.x2 * width, orig_b0.y2 * height],
+            [jit_x1, orig_b0.y2 * height],
+        ],
+        dtype=np.float32,
+    )
+    jit_vis = extract_box_visual_stats(
+        img_a, jit_quad[0, 0], jit_quad[0, 1], jit_quad[2, 0], jit_quad[2, 1]
+    )
+    jit_db = build_det_box(jit_quad, roi_width=width, roi_height=height, visual=jit_vis)
+    assert jit_db is not None
+    pm_b = pm_a.copy()
+    cv2.rectangle(
+        pm_b,
+        (int(jit_db.x1 * 192), int(jit_db.y1 * 32)),
+        (int(jit_db.x2 * 192), int(jit_db.y2 * 32)),
+        235,
+        thickness=-1,
+    )
+    bg_jitter = np.full((height, width, 3), 24, dtype=np.uint8)
+    for x in range(int(jit_x1), int(orig_b0.x1 * width) - 2, 6):
+        cv2.line(bg_jitter, (x, 18), (x, 66), (130, 135, 140), 2)
+    img_b, _, _ = _render_roi_with_text(lines_short, bg_fn=bg_jitter, font_size=34)
+    gx_b, gy_b = extract_compact_gradients(img_b)
+    rec_b = VisualFrameRecord(4, 0.8, pm_b, gx_b, gy_b, {0: [jit_db], 1: bb_a[1]})
+
+    cont_jit = compute_visual_continuity(rec_a, rec_b)
+    assert cont_jit.per_band[1]["stroke_grad_cos"] >= 0.75
+    assert 0.68 <= float(cont_jit.per_band[0]["det_iou"]) < 0.82
+    assert 0.75 <= float(cont_jit.per_band[0]["span_iou"]) < 0.88
+    assert float(cont_jit.per_band[0]["stroke_grad_cos"]) >= 0.48
+    assert cont_jit.same_cue is True
+
+    # Different short companion text ("停") with same jittered box must NOT be rescued when cos < 0.48
+    img_c, _, _ = _render_roi_with_text(
+        [("停", 22, (255, 255, 255), None), ("Let's go.", 92, (255, 255, 255), None)],
+        font_size=34,
+    )
+    gx_c, gy_c = extract_compact_gradients(img_c)
+    rec_c = VisualFrameRecord(5, 1.0, pm_b, gx_c, gy_c, {0: [jit_db], 1: bb_a[1]})
+    cont_diff_jit = compute_visual_continuity(rec_a, rec_c)
+    assert float(cont_diff_jit.per_band[0]["stroke_grad_cos"]) < 0.48
+    assert cont_diff_jit.same_cue is False

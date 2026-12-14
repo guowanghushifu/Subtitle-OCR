@@ -299,13 +299,10 @@ def _pad_and_clamp_box(
     roi_width: int,
     roi_height: int,
 ) -> tuple[int, int, int, int]:
-    box_h = max(1.0, float(med_y2) - float(med_y1))
-    pad_x = max(_PAD_X, int(round(0.08 * box_h)))
-    pad_y = max(_PAD_Y, int(round(0.025 * box_h)))
-    x1 = max(0, min(roi_width, int(math.floor(med_x1)) - pad_x))
-    y1 = max(0, min(roi_height, int(math.floor(med_y1)) - pad_y))
-    x2 = max(0, min(roi_width, int(math.ceil(med_x2)) + pad_x))
-    y2 = max(0, min(roi_height, int(math.ceil(med_y2)) + pad_y))
+    x1 = max(0, min(roi_width, int(math.floor(med_x1)) - _PAD_X))
+    y1 = max(0, min(roi_height, int(math.floor(med_y1)) - _PAD_Y))
+    x2 = max(0, min(roi_width, int(math.ceil(med_x2)) + _PAD_X))
+    y2 = max(0, min(roi_height, int(math.ceil(med_y2)) + _PAD_Y))
 
     min_w = min(_MIN_BOX_PX, roi_width)
     min_h = min(_MIN_BOX_PX, roi_height)
@@ -622,6 +619,75 @@ def _compute_row_horizontal_limits(
     return min(bx1, row_min_x), max(bx2, row_max_x)
 
 
+def _scan_bounded_wing(
+    wing_active: np.ndarray,
+    wing_border_ratio: np.ndarray,
+    max_expand_w: int,
+    ext_expand_w: int,
+    max_gap: int,
+    strip_h: int,
+    clipped_by_boundary: bool,
+) -> int | None:
+    """Scan outward for a bounded missing-glyph island followed by a quiet exterior sentinel."""
+    if wing_active.size == 0:
+        return None
+
+    found: int | None = None
+    gap = 0
+    terminated = False
+    for i in range(int(wing_active.shape[0])):
+        if bool(wing_active[i]):
+            found = i
+            gap = 0
+        else:
+            gap += 1
+            if gap > max_gap:
+                terminated = True
+                break
+
+    if found is None:
+        return None
+    span_len = found + 1
+    if span_len > ext_expand_w:
+        return None
+
+    outer = wing_active[found + 1 :]
+    if span_len > max_expand_w:
+        span_density = float(wing_active[:span_len].mean())
+        border_bleed = (
+            float(wing_border_ratio[:span_len].mean())
+            if wing_border_ratio.size >= span_len
+            else 1.0
+        )
+        if span_density < 0.65 or border_bleed > 0.05:
+            return None
+        if not clipped_by_boundary:
+            if not terminated or outer.size == 0 or float(outer.mean()) > 0.04:
+                return None
+        else:
+            min_ext_sentinel = max(6, int(round(0.25 * strip_h)))
+            if int(outer.size) < min_ext_sentinel or float(outer.mean()) > 0.04:
+                return None
+        return found
+
+    if not clipped_by_boundary:
+        if not terminated or outer.size == 0 or float(outer.mean()) > 0.12:
+            return None
+        return found
+
+    min_sentinel = max(6, int(round(0.25 * strip_h)))
+    if int(outer.size) >= min_sentinel:
+        if float(outer.mean()) > 0.12:
+            return None
+    elif (
+        int(wing_active.shape[0]) >= max(8, int(round(0.60 * strip_h)))
+        and float(wing_active.mean()) >= 0.55
+    ):
+        return None
+
+    return found
+
+
 def _expand_box_horizontal_edges(
     sampled_frames: list[np.ndarray],
     lb: ConsensusLineBox,
@@ -634,9 +700,11 @@ def _expand_box_horizontal_edges(
 ) -> tuple[int, int]:
     """Probe outward on full-res frames to recover DBNet-clipped edge glyphs."""
     lb_h = max(1, by2 - by1)
-    search_w = max(4, int(round(1.15 * lb_h)))
-    sx1 = max(row_min_x, bx1 - search_w)
-    sx2 = min(row_max_x, bx2 + search_w)
+    max_expand_w = max(4, int(round(1.15 * lb_h)))
+    ext_expand_w = max(max_expand_w, int(round(1.85 * lb_h)))
+    probe_w = max(ext_expand_w + 8, int(round(2.70 * lb_h)))
+    sx1 = max(row_min_x, bx1 - probe_w)
+    sx2 = min(row_max_x, bx2 + probe_w)
     if (sx2 - sx1) <= (bx2 - bx1):
         return bx1, bx2
 
@@ -698,6 +766,9 @@ def _expand_box_horizontal_edges(
     y_lo = int(0.10 * strip_h)
     y_hi = max(y_lo + 1, int(0.90 * strip_h))
     col_ratio = glyph_mask[y_lo:y_hi, :].mean(axis=0)
+    col_border_ratio = 0.5 * (
+        glyph_mask[: max(1, y_lo), :].mean(axis=0) + glyph_mask[y_hi:, :].mean(axis=0)
+    )
     full_col_fg = fg_like.mean(axis=0)
     is_pillar_col = (
         (full_col_fg >= 0.92)
@@ -707,35 +778,35 @@ def _expand_box_horizontal_edges(
     col_active = (col_ratio >= 0.06) & (~is_pillar_col)
 
     max_gap = max(3, int(round(0.45 * strip_h)))
-    found_left: int | None = None
-    gap = 0
-    for x in range(core_x1 - 1, -1, -1):
-        if col_active[x]:
-            found_left = x
-            gap = 0
-        else:
-            gap += 1
-            if gap > max_gap:
-                break
-
-    found_right: int | None = None
-    gap = 0
-    for x in range(core_x2, strip_w):
-        if col_active[x]:
-            found_right = x
-            gap = 0
-        else:
-            gap += 1
-            if gap > max_gap:
-                break
+    left_off = _scan_bounded_wing(
+        col_active[:core_x1][::-1],
+        col_border_ratio[:core_x1][::-1],
+        max_expand_w=max_expand_w,
+        ext_expand_w=ext_expand_w,
+        max_gap=max_gap,
+        strip_h=strip_h,
+        clipped_by_boundary=(sx1 == row_min_x and core_x1 < probe_w),
+    )
+    right_off = _scan_bounded_wing(
+        col_active[core_x2:],
+        col_border_ratio[core_x2:],
+        max_expand_w=max_expand_w,
+        ext_expand_w=ext_expand_w,
+        max_gap=max_gap,
+        strip_h=strip_h,
+        clipped_by_boundary=(sx2 == row_max_x and (strip_w - core_x2) < probe_w),
+    )
 
     margin_x = max(_PAD_X, int(round(0.14 * strip_h)))
     new_x1 = bx1
     new_x2 = bx2
-    if found_left is not None:
+    if left_off is not None:
+        found_left = core_x1 - 1 - left_off
         new_x1 = min(bx1, max(row_min_x, sx1 + found_left - margin_x))
-    if found_right is not None:
+    if right_off is not None:
+        found_right = core_x2 + right_off
         new_x2 = max(bx2, min(row_max_x, sx1 + found_right + 1 + margin_x))
+
     return new_x1, new_x2
 
 
@@ -780,20 +851,20 @@ def _refine_stacked_vertical_seams(
             continue
 
         seam_y = int(round(0.5 * (upper.y2 + lower.y1)))
-        seam_half = int(round(0.42 * avg_h))
-        wy1 = max(0, upper.y1 + int(round(0.55 * upper_h)), seam_y - seam_half)
-        wy2 = min(fh - 1, lower.y2 - int(round(0.55 * lower_h)), seam_y + seam_half)
+        seam_half = int(round(0.36 * avg_h))
+        wy1 = max(0, upper.y1 + int(round(0.65 * upper_h)), seam_y - seam_half)
+        wy2 = min(fh - 1, lower.y2 - int(round(0.65 * lower_h)), seam_y + seam_half)
         if (wy2 - wy1) < 3:
             continue
 
-        ux1 = max(0, min(upper.x1, lower.x1))
-        ux2 = min(fw, max(upper.x2, lower.x2))
-        if (ux2 - ux1) < 2:
+        ox1 = max(0, max(upper.x1, lower.x1))
+        ox2 = min(fw, min(upper.x2, lower.x2))
+        if (ox2 - ox1) < 2:
             continue
 
         pad_wy1 = max(0, wy1 - 2)
         pad_wy2 = min(fh, wy2 + 3)
-        patch_crops = _extract_aligned_crops(sampled_frames, ux1, pad_wy1, ux2, pad_wy2)
+        patch_crops = _extract_aligned_crops(sampled_frames, ox1, pad_wy1, ox2, pad_wy2)
         if not patch_crops:
             continue
         med_patch, _ = _compute_temporal_median_and_spread(patch_crops)
@@ -824,7 +895,9 @@ def _refine_stacked_vertical_seams(
         hi_k = best_k
         while hi_k + 1 < len(row_energy) and (hi_k + 1) in cand_set:
             hi_k += 1
-        if lo_k > 0 and hi_k + 1 < len(row_energy):
+        if (lo_k > 0 and hi_k + 1 < len(row_energy)) or (
+            hi_k > lo_k and min_e <= 0.10 * max_e
+        ):
             best_y = wy1 + (lo_k + hi_k) // 2
         else:
             best_y = wy1 + best_k
@@ -1266,6 +1339,19 @@ def fuse_aligned_ctc_probs_with_diagnostics(
             and non_clean_conf >= _CLEAN_FALLBACK_MIN_CONF
         ):
             return non_clean_txt, float(non_clean_conf), non_clean_fused
+
+    if fused_txt and len(prob_outputs) >= 3:
+        agree_confs: list[float] = []
+        for p2d, vt in zip(probs_2d, valid_steps):
+            t_len = max(1, min(vt, p2d.shape[0]))
+            v_txt, v_conf = decode_ctc_with_spaces(
+                p2d[:t_len][np.newaxis, ...], [t_len], character
+            )[0]
+            if v_txt == fused_txt:
+                agree_confs.append(float(v_conf))
+        if len(agree_confs) >= 2 and len(agree_confs) * 2 >= len(prob_outputs):
+            agree_confs.sort(reverse=True)
+            fused_conf = max(float(fused_conf), agree_confs[1])
 
     return fused_txt, float(fused_conf), fused_2d
 
