@@ -71,6 +71,7 @@ class VisualSubtitleEvent:
     band_boxes_per_frame: list[dict[int, list[DetBox]]]
     band_polarities: dict[int, str]
     interior_timestamps: list[float]
+    readings: list[tuple[str, float]] = field(default_factory=list)
 
 
 def _to_gray_float32(image_bgr: np.ndarray) -> np.ndarray:

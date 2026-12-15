@@ -138,6 +138,11 @@ class OcrEngine:
         return self._static_coreml is not None
 
     @property
+    def supports_v3_pipeline(self) -> bool:
+        """Support per-observation batch recognition and aligned probability fusion."""
+        return True
+
+    @property
     def supports_v2_pipeline(self) -> bool:
         """Return True for V2 decoupled detection + probability-fusion pipeline support."""
         return True

@@ -1,4 +1,4 @@
-"""End-to-end 3-stage V2 pipeline tests on generated videos (CN/EN/JP, dual-ROI, filtering)."""
+"""End-to-end 3-stage V3 pipeline tests on generated videos (CN/EN/JP, dual-ROI, filtering)."""
 
 from __future__ import annotations
 
@@ -759,7 +759,7 @@ def test_merge_switch_line_boxes_keeps_separate_single_line_boxes() -> None:
     assert disjoint[0].y2 == 48 and disjoint[1].y1 == 70
 
 
-def test_v2_pipeline_cpu_fallback_e2e(tmp_path: Path) -> None:
+def test_v3_pipeline_cpu_fallback_e2e(tmp_path: Path) -> None:
     import subprocess
 
     ff = find_ffmpeg()
@@ -830,13 +830,14 @@ def test_v2_pipeline_cpu_fallback_e2e(tmp_path: Path) -> None:
     assert abs(entries[0].end_sec - 1.60) <= 0.10
 
 
-def test_stage3_intra_event_conflict_split_and_transient_guard(monkeypatch) -> None:
+def test_state_inference_splits_sustained_change_and_ignores_transient() -> None:
     from dataclasses import dataclass
 
-    import subtitle_ocr.core.pipeline as pipeline_mod
+    from subtitle_ocr.core.coreml_static import decode_ctc_with_spaces
+    from subtitle_ocr.core.observations import Reading, Sample
+    from subtitle_ocr.core.timeline import infer_events
     from subtitle_ocr.core.box_filter import BoxVisualStats, build_det_box
     from subtitle_ocr.core.temporal_fusion import synthesize_aligned_line_views
-    from subtitle_ocr.core.visual_tracker import VisualSubtitleEvent
     from subtitle_ocr.models import VideoMeta
 
     chars = ["blank", "我", "七", "十", "一", "五", " "]
@@ -897,30 +898,6 @@ def test_stage3_intra_event_conflict_split_and_transient_guard(monkeypatch) -> N
     assert det_box is not None
 
     coarse_ts = [round(0.1 + 0.2 * i, 3) for i in range(10)]  # 0.1 .. 1.9
-    ev_split = VisualSubtitleEvent(
-        role=RoiRole.MAIN,
-        event_idx=0,
-        start_sec=0.0,
-        end_sec=2.0,
-        first_seen_t=0.1,
-        last_seen_t=1.9,
-        prev_diff_t=None,
-        next_diff_t=None,
-        abut_prev=False,
-        abut_next=False,
-        frame_indices=list(range(10)),
-        timestamps=coarse_ts,
-        band_boxes_per_frame=[{0: [det_box]} for _ in coarse_ts],
-        band_polarities={0: "light"},
-        interior_timestamps=coarse_ts[1:-1],
-    )
-    lb = ConsensusLineBox(band_idx=0, line_order=0, x1=16, y1=8, x2=224, y2=62)
-    inner_frames = [
-        min(native_split, key=lambda p: abs(p[0] - t))[1]
-        for t in ev_split.interior_timestamps
-    ]
-    alv_split = synthesize_aligned_line_views(inner_frames, lb, max_frames=11)
-
     # Also construct a second event with ONLY a 1-frame glitch at t=0.9 (index 4) -> must NOT split!
     native_glitch: list[tuple[float, np.ndarray]] = []
     for fi in range(55):
@@ -928,27 +905,28 @@ def test_stage3_intra_event_conflict_split_and_transient_guard(monkeypatch) -> N
         b_val = 220 if abs(ts - 0.90) <= 0.025 else 40
         native_glitch.append((ts, np.full((rh, rw, 3), (b_val, 80, 80), dtype=np.uint8)))
 
-    def _fake_extract_window(**kwargs):
-        vpath = Path(kwargs["video_path"])
-        return native_split if vpath.name == "split.mkv" else native_glitch
-
-    monkeypatch.setattr(pipeline_mod, "extract_window_frames", _fake_extract_window)
-
-    pipe = SubtitleOcrPipeline(ocr_engine=_FakeConflictEngine(), ffmpeg_path=Path("/usr/bin/true"))  # type: ignore[arg-type]
+    engine = _FakeConflictEngine()
+    pipe = SubtitleOcrPipeline(ocr_engine=engine, ffmpeg_path=Path("/usr/bin/true"))  # type: ignore[arg-type]
     meta = VideoMeta(path=Path("split.mkv"), width=rw, height=rh, fps=25.0, duration_sec=2.2)
+    lb = ConsensusLineBox(band_idx=0, line_order=0, x1=16, y1=8, x2=224, y2=62)
 
-    out_split = pipe._run_v2_stage3(
-        meta=meta,
-        pixel_rects={RoiRole.MAIN: (0, 0, rw, rh)},
-        events_by_role={RoiRole.MAIN: [ev_split]},
-        line_views_by_role={RoiRole.MAIN: {0: [alv_split]}},
-        ambiguous_boundaries=[],
-        profiles_by_role={RoiRole.MAIN: None},
-        settings=OcrSettings(sample_fps=5.0, min_confidence=0.95, min_duration_sec=0.20, filter_background_text=False),
-        cancel_event=None,
-        on_progress=None,
-        video_path=Path("split.mkv"),
-    )
+    def recognize(frames):
+        images = [min(frames, key=lambda p: abs(p[0] - t))[1] for t in coarse_ts]
+        samples = []
+        for i, prob in enumerate(engine.run_rec_probs_batch(images)):
+            txt, conf = decode_ctc_with_spaces(prob.probs[None], [prob.valid_steps], chars)[0]
+            samples.append(Sample(i, coarse_ts[i], [Reading(det_box, txt, conf)]))
+        events = infer_events(RoiRole.MAIN, samples, [s.readings for s in samples], 5, 0., 2.)
+        views = {
+            e.event_idx: [synthesize_aligned_line_views([images[j] for j in e.frame_indices], lb)]
+            for e in events
+        }
+        return pipe._read_events(
+            meta, {RoiRole.MAIN: events}, {RoiRole.MAIN: views}, [],
+            OcrSettings(min_confidence=.95, filter_background_text=False), None, None,
+        )
+
+    out_split = recognize(native_split)
     assert len(out_split) == 2
     assert out_split[0].text == "我七十一" and out_split[1].text == "我七十五"
     assert abs(out_split[0].start_sec - 0.0) <= 0.05
@@ -956,38 +934,10 @@ def test_stage3_intra_event_conflict_split_and_transient_guard(monkeypatch) -> N
     assert abs(out_split[1].start_sec - 1.00) <= 0.05
     assert abs(out_split[1].end_sec - 2.00) <= 0.05
 
-    # Now test transient 1-frame glitch: force-calling _resolve_intra_event_conflict must return None
-    ev_glitch = VisualSubtitleEvent(
-        role=RoiRole.MAIN,
-        event_idx=0,
-        start_sec=0.0,
-        end_sec=2.0,
-        first_seen_t=0.1,
-        last_seen_t=1.9,
-        prev_diff_t=None,
-        next_diff_t=None,
-        abut_prev=False,
-        abut_next=False,
-        frame_indices=list(range(10)),
-        timestamps=coarse_ts,
-        band_boxes_per_frame=[{0: [det_box]} for _ in coarse_ts],
-        band_polarities={0: "light"},
-        interior_timestamps=coarse_ts[1:-1],
-    )
-    assert (
-        pipe._resolve_intra_event_conflict(
-            video_path=Path("glitch.mkv"),
-            meta=meta,
-            ev=ev_glitch,
-            crop_rect=(0, 0, rw, rh),
-            base_lboxes=[lb],
-            settings=OcrSettings(sample_fps=5.0, min_duration_sec=0.20),
-            hdr_lut=None,
-            cancel_event=None,
-            character=chars,
-        )
-        is None
-    )
+    out_glitch = recognize(native_glitch)
+    assert len(out_glitch) == 1
+    assert out_glitch[0].text == "我七十一"
+    assert (out_glitch[0].start_sec, out_glitch[0].end_sec) == (0., 2.)
 
 
 def test_pipeline_seamless_single_char_bilingual_and_long_numeric_switch_e2e(
@@ -1092,7 +1042,7 @@ def test_format_stage1_progress_msg_variants() -> None:
             span_sec=6354.0,
             has_known_span=True,
         )
-        == "阶段1/3：GPU 检测与背景过滤 (已扫描 00:00:00 / 01:45:54)"
+        == "阶段1/3：检测与逐行初读 (已扫描 00:00:00 / 01:45:54)"
     )
     assert (
         _format_stage1_progress_msg(
@@ -1102,7 +1052,7 @@ def test_format_stage1_progress_msg_variants() -> None:
             span_sec=6354.0,
             has_known_span=True,
         )
-        == "阶段1/3：GPU 检测与背景过滤 (已扫描 00:01:00 / 01:45:54)"
+        == "阶段1/3：检测与逐行初读 (已扫描 00:01:00 / 01:45:54)"
     )
     assert (
         _format_stage1_progress_msg(
@@ -1112,7 +1062,7 @@ def test_format_stage1_progress_msg_variants() -> None:
             span_sec=6354.0,
             has_known_span=True,
         )
-        == "阶段1/3：GPU 检测与背景过滤 (已扫描 01:45:54 / 01:45:54)"
+        == "阶段1/3：检测与逐行初读 (已扫描 01:45:54 / 01:45:54)"
     )
     assert (
         _format_stage1_progress_msg(
@@ -1122,11 +1072,11 @@ def test_format_stage1_progress_msg_variants() -> None:
             span_sec=1.0,
             has_known_span=False,
         )
-        == "阶段1/3：GPU 检测与背景过滤 (已扫描 00:00:10)"
+        == "阶段1/3：检测与逐行初读 (已扫描 00:00:10)"
     )
 
 
-def test_v2_stage1_progress_monotonic_under_out_of_order_shards(monkeypatch) -> None:
+def test_v3_stage1_progress_monotonic_under_out_of_order_shards(monkeypatch) -> None:
     import threading
 
     import subtitle_ocr.core.pipeline as pipeline_mod
@@ -1177,7 +1127,7 @@ def test_v2_stage1_progress_monotonic_under_out_of_order_shards(monkeypatch) -> 
         if pct > 0.0:
             saw_nonzero_progress.set()
 
-    raw_records = pipe._run_v2_stage1(
+    raw_records = pipe._detect_samples(
         video_path=Path("long_movie.mkv"),
         meta=meta,
         pixel_rects={RoiRole.MAIN: (0, 800, 1920, 200)},
@@ -1201,7 +1151,7 @@ def test_v2_stage1_progress_monotonic_under_out_of_order_shards(monkeypatch) -> 
     scanned_secs: list[int] = []
     for _pct, msg in progress_updates:
         assert "01:19:" not in msg
-        assert msg.startswith("阶段1/3：GPU 检测与背景过滤 (已扫描 ")
+        assert msg.startswith("阶段1/3：检测与逐行初读 (已扫描 ")
         assert msg.endswith("/ 01:45:54)")
         tc = msg.split("(已扫描 ", 1)[1].split(" /", 1)[0]
         hh, mm, ss = (int(part) for part in tc.split(":"))
@@ -1211,7 +1161,7 @@ def test_v2_stage1_progress_monotonic_under_out_of_order_shards(monkeypatch) -> 
     assert scanned_secs == sorted(scanned_secs)
 
 
-def test_build_probe_boxes_for_event_merges_cross_band_overlapping_rows() -> None:
+def test_consensus_merges_cross_band_overlapping_rows() -> None:
     from subtitle_ocr.core.box_filter import BoxVisualStats, build_det_box
     from subtitle_ocr.core.visual_tracker import VisualSubtitleEvent
 
@@ -1259,7 +1209,8 @@ def test_build_probe_boxes_for_event_merges_cross_band_overlapping_rows() -> Non
         interior_timestamps=[0.3, 0.5],
     )
 
-    probe_boxes = SubtitleOcrPipeline._build_probe_boxes_for_event(ev, rw, rh, [])
+    from subtitle_ocr.core.temporal_fusion import compute_consensus_line_boxes
+    probe_boxes = compute_consensus_line_boxes(ev.band_boxes_per_frame, rw, rh, ev.band_polarities)
     assert len(probe_boxes) == 2
     assert probe_boxes[0].band_idx == 0 and probe_boxes[0].y2 <= 74
     assert probe_boxes[1].band_idx == 1 and probe_boxes[1].y1 >= 63
@@ -1353,17 +1304,14 @@ def test_stage3_bucket_first_contiguous_grouping_and_cached_order() -> None:
     spy = _SpyBucketEngine()
     pipe = SubtitleOcrPipeline(ocr_engine=spy, ffmpeg_path=Path("/usr/bin/true"))  # type: ignore[arg-type]
     meta = VideoMeta(path=Path("bucket_test.mp4"), width=rw, height=rh, fps=25.0, duration_sec=135.0)
-    entries = pipe._run_v2_stage3(
+    entries = pipe._read_events(
         meta=meta,
-        pixel_rects={RoiRole.MAIN: (0, 0, rw, rh)},
         events_by_role={RoiRole.MAIN: events},
         line_views_by_role={RoiRole.MAIN: line_views},
         ambiguous_boundaries=[],
-        profiles_by_role={RoiRole.MAIN: None},
         settings=OcrSettings(min_confidence=0.80, filter_background_text=False),
         cancel_event=None,
         on_progress=None,
-        video_path=None,
     )
 
     assert len(entries) == 130
@@ -1480,7 +1428,7 @@ def test_stage2_out_of_order_chunk_completion_parity(monkeypatch) -> None:
     settings = OcrSettings(sample_fps=5.0, enable_boundary_refine=True)
 
     evs_inorder = _make_events()
-    lv_inorder, amb_inorder = pipe._run_v2_stage2(
+    lv_inorder, amb_inorder = pipe._measure_events(
         video_path=Path("ooo.mp4"),
         meta=meta,
         pixel_rects={RoiRole.MAIN: (0, 0, rw, rh)},
@@ -1495,7 +1443,7 @@ def test_stage2_out_of_order_chunk_completion_parity(monkeypatch) -> None:
 
     delay_first_chunk["enabled"] = True
     evs_ooo = _make_events()
-    lv_ooo, amb_ooo = pipe._run_v2_stage2(
+    lv_ooo, amb_ooo = pipe._measure_events(
         video_path=Path("ooo.mp4"),
         meta=meta,
         pixel_rects={RoiRole.MAIN: (0, 0, rw, rh)},
@@ -1626,7 +1574,7 @@ def test_stage2_short_25fps_cue_tie_break_invariant_to_ulp_jitter(monkeypatch) -
             band_polarities={0: "light"},
             interior_timestamps=[319.10, 319.30],
         )
-        line_views, _ = pipe._run_v2_stage2(
+        line_views, _ = pipe._measure_events(
             video_path=Path("tie25.mp4"),
             meta=meta,
             pixel_rects={RoiRole.MAIN: (0, 0, rw, rh)},
@@ -1751,7 +1699,7 @@ def test_stage2_backpressure_deadlock_free_and_pre_downscales_crops(monkeypatch)
     settings = OcrSettings(sample_fps=5.0, enable_boundary_refine=True)
 
     evs_unlim = _make_events()
-    lv_unlim, amb_unlim = pipe._run_v2_stage2(
+    lv_unlim, amb_unlim = pipe._measure_events(
         video_path=Path("bp.mp4"),
         meta=meta,
         pixel_rects={RoiRole.MAIN: (0, 0, rw, rh)},
@@ -1768,7 +1716,7 @@ def test_stage2_backpressure_deadlock_free_and_pre_downscales_crops(monkeypatch)
     delay_first["enabled"] = True
     monkeypatch.setattr(pipeline_mod, "_resolve_stage2_max_pending_bytes", lambda: 1)
     evs_bp = _make_events()
-    lv_bp, amb_bp = pipe._run_v2_stage2(
+    lv_bp, amb_bp = pipe._measure_events(
         video_path=Path("bp.mp4"),
         meta=meta,
         pixel_rects={RoiRole.MAIN: (0, 0, rw, rh)},
@@ -1808,7 +1756,7 @@ def test_stage3_streaming_bucket_byte_order_and_direct_text_ambiguous() -> None:
     from collections.abc import Iterable, Iterator, Sequence
     from dataclasses import dataclass
 
-    from subtitle_ocr.core.coreml_static import REC_IMG_HEIGHT, select_rec_width_bucket
+    from subtitle_ocr.core.coreml_static import REC_IMG_HEIGHT
     from subtitle_ocr.core.pipeline import _AmbiguousBoundary
     from subtitle_ocr.core.temporal_fusion import AlignedLineViews
     from subtitle_ocr.core.visual_tracker import VisualSubtitleEvent
@@ -1942,17 +1890,14 @@ def test_stage3_streaming_bucket_byte_order_and_direct_text_ambiguous() -> None:
     spy = _SpyStreamingEngine()
     pipe = SubtitleOcrPipeline(ocr_engine=spy, ffmpeg_path=Path("/usr/bin/true"))  # type: ignore[arg-type]
     meta = VideoMeta(path=Path("stream_test.mp4"), width=rw, height=rh, fps=25.0, duration_sec=20.0)
-    entries = pipe._run_v2_stage3(
+    entries = pipe._read_events(
         meta=meta,
-        pixel_rects={RoiRole.MAIN: (0, 0, rw, rh)},
         events_by_role={RoiRole.MAIN: events},
         line_views_by_role={RoiRole.MAIN: line_views},
         ambiguous_boundaries=[amb],
-        profiles_by_role={RoiRole.MAIN: None},
         settings=OcrSettings(min_confidence=0.80, filter_background_text=False),
         cancel_event=None,
         on_progress=None,
-        video_path=None,
     )
 
     assert len(entries) == 5
@@ -1973,7 +1918,6 @@ def test_stage3_streaming_phase_shift_narrow_punct_rescue() -> None:
     from subtitle_ocr.models import VideoMeta
 
     chars = ["blank", "I", "l", "'", "A", " "]
-    c2i = {c: i for i, c in enumerate(chars)}
 
     @dataclass(slots=True)
     class _FakeProb:
@@ -2098,17 +2042,14 @@ def test_stage3_streaming_phase_shift_narrow_punct_rescue() -> None:
     spy = _SpyPhaseEngine()
     pipe = SubtitleOcrPipeline(ocr_engine=spy, ffmpeg_path=Path("/usr/bin/true"))  # type: ignore[arg-type]
     meta = VideoMeta(path=Path("phase_test.mp4"), width=rw, height=rh, fps=25.0, duration_sec=10.0)
-    entries = pipe._run_v2_stage3(
+    entries = pipe._read_events(
         meta=meta,
-        pixel_rects={RoiRole.MAIN: (0, 0, rw, rh)},
         events_by_role={RoiRole.MAIN: [ev0, ev1]},
         line_views_by_role={RoiRole.MAIN: {0: [alv0], 1: [alv1]}},
         ambiguous_boundaries=[],
-        profiles_by_role={RoiRole.MAIN: None},
         settings=OcrSettings(min_confidence=0.80, filter_background_text=False),
         cancel_event=None,
         on_progress=None,
-        video_path=None,
     )
 
     assert [e.text for e in entries] == ["I'll", "A"]
@@ -2298,7 +2239,7 @@ def test_stage2_drops_vertically_scrolling_event_and_respects_filter_flag(monkey
 
     # 1) filter_background_text=True, enable_boundary_refine=True
     evs_ref = _make_events()
-    lv_ref, amb_ref = pipe._run_v2_stage2(
+    lv_ref, amb_ref = pipe._measure_events(
         video_path=Path("scroll.mp4"),
         meta=meta,
         pixel_rects={RoiRole.MAIN: (0, 0, rw, rh)},
@@ -2316,7 +2257,7 @@ def test_stage2_drops_vertically_scrolling_event_and_respects_filter_flag(monkey
     assert evs_ref[0].end_sec <= 2.05
 
     # 2) filter_background_text=True, enable_boundary_refine=False
-    lv_noref, _ = pipe._run_v2_stage2(
+    lv_noref, _ = pipe._measure_events(
         video_path=Path("scroll.mp4"),
         meta=meta,
         pixel_rects={RoiRole.MAIN: (0, 0, rw, rh)},
@@ -2332,7 +2273,7 @@ def test_stage2_drops_vertically_scrolling_event_and_respects_filter_flag(monkey
     assert lv_noref[RoiRole.MAIN][1] == []
 
     # 3) filter_background_text=False preserves both
-    lv_off, _ = pipe._run_v2_stage2(
+    lv_off, _ = pipe._measure_events(
         video_path=Path("scroll.mp4"),
         meta=meta,
         pixel_rects={RoiRole.MAIN: (0, 0, rw, rh)},

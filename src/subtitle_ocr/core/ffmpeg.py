@@ -423,6 +423,21 @@ def _hwaccel_args(use_hwaccel: bool) -> list[str]:
     return []
 
 
+def _sample_time(start: float, index: int, fps: float) -> float:
+    # The odd 10 Hz ticks coincide with the centers of the 5 Hz cells.
+    phase = 0.0 if fps == 10.0 else 0.5
+    return start + (index + phase) / fps
+
+
+def _sample_filter(fps: float) -> str:
+    if fps not in (5.0, 10.0):
+        return f"fps={fps:.6g}"
+    # round=up picks the last frame at or before a tick. Decimate before
+    # color conversion, pipe transport and GPU inference, not after Det.
+    grid = "fps=10:round=up:start_time=0"
+    return grid if fps == 10.0 else grid + ",select='mod(n,2)',setpts=N/(5*TB)"
+
+
 def _stream_roi_frames_once(
     video_path: Path,
     roi_pixel_rects: dict[RoiRole, tuple[int, int, int, int]],
@@ -444,15 +459,20 @@ def _stream_roi_frames_once(
 
     cmd.extend(["-i", str(video_path)])
 
-    if end_sec is not None and end_sec > safe_start:
-        cmd.extend(["-t", f"{end_sec - safe_start:.6f}"])
-
     fps_val = max(0.2, float(sample_fps))
+    limit = end_sec if end_sec is not None and end_sec > safe_start else None
+    if limit is not None:
+        span = limit - safe_start
+        # FFmpeg rounds output -t to the nearest filter tick. Decode through
+        # the final partial cell and enforce the half-open range below.
+        if fps_val in (5.0, 10.0):
+            span = math.ceil(span * 10 - 1e-8) / 10
+        cmd.extend(["-t", f"{span:.6f}"])
 
     if len(roles) == 1:
         role = roles[0]
         x, y, w, h = roi_pixel_rects[role]
-        vf = f"fps={fps_val:.6g},crop={w}:{h}:{x}:{y}:exact=1"
+        vf = f"{_sample_filter(fps_val)},crop={w}:{h}:{x}:{y}:exact=1"
         cmd.extend(["-vf", vf])
         out_w, out_h = w, h
     elif len(roles) == 2:
@@ -462,7 +482,7 @@ def _stream_roi_frames_once(
         out_w = max(w0, w1)
         out_h = h0 + h1
         fc = (
-            f"[0:v]fps={fps_val:.6g},split=2[v0][v1];"
+            f"[0:v]{_sample_filter(fps_val)},split=2[v0][v1];"
             f"[v0]crop={w0}:{h0}:{x0}:{y0}:exact=1,format=bgr24,pad={out_w}:{h0}:0:0[c0];"
             f"[v1]crop={w1}:{h1}:{x1}:{y1}:exact=1,format=bgr24,pad={out_w}:{h1}:0:0[c1];"
             f"[c0][c1]vstack=inputs=2"
@@ -471,7 +491,7 @@ def _stream_roi_frames_once(
     else:
         raise ValueError(f"Unsupported number of ROIs: {len(roles)}")
 
-    cmd.extend(["-an", "-sn", "-dn", "-pix_fmt", "bgr24", "-f", "rawvideo", "-"])
+    cmd.extend(["-an", "-sn", "-dn", "-fps_mode", "passthrough", "-pix_fmt", "bgr24", "-f", "rawvideo", "-"])
 
     frame_bytes = out_w * out_h * 3
     proc = subprocess.Popen(
@@ -492,8 +512,10 @@ def _stream_roi_frames_once(
             if raw is None:
                 break
 
-            timestamp = safe_start + ((frame_idx + 0.5) / fps_val)
+            timestamp = _sample_time(safe_start, frame_idx, fps_val)
             frame_idx += 1
+            if limit is not None and timestamp >= limit - 1e-8:
+                continue
 
             stacked = np.frombuffer(raw, dtype=np.uint8).reshape((out_h, out_w, 3))
             if len(roles) == 1:
@@ -720,7 +742,11 @@ def stream_roi_frames_sharded(
         max(2, int(span_sec // max(1.0, float(min_shard_span_sec)))),
         total_steps,
     )
-    bounds = [round(i * total_steps / n_shards) for i in range(n_shards + 1)]
+    # Start both rates' shards on the same 200 ms cells, including partial tails.
+    stride = 2 if fps_val == 10.0 else 1
+    cells = max(1, round(span_sec * 5)) if stride == 2 else total_steps
+    n_shards = min(n_shards, cells)
+    bounds = [stride * round(i * cells / n_shards) for i in range(n_shards + 1)]
 
     local_cancel = threading.Event()
     shard_cancel = _CombinedCancelEvent(local_cancel, cancel_event)
@@ -768,7 +794,7 @@ def stream_roi_frames_sharded(
                 global_idx = k_start + j
                 if k_next is not None and global_idx >= k_next:
                     break
-                ts = safe_start + ((global_idx + 0.5) / fps_val)
+                ts = _sample_time(safe_start, global_idx, fps_val)
                 if not _put_queue_item(target_q, (global_idx, ts, role_frames), shard_cancel):
                     break
         except BaseException as exc:

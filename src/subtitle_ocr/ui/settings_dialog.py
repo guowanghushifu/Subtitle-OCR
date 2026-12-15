@@ -116,25 +116,25 @@ class SettingsDialog(QtWidgets.QDialog):
         for fps_opt in STAGE1_SAMPLE_FPS_OPTIONS:
             self.combo_fps.addItem(STAGE1_SAMPLE_FPS_LABELS[fps_opt], fps_opt)
         self.combo_fps.setToolTip(
-            "阶段1/3 视觉检测与背景采样率，默认 5 fps（每 200ms 1 帧，时间轴精度由阶段2/3原帧率精修保障）；"
-            "10 fps 对极短台词更敏感但阶段1耗时约翻倍"
+            "默认 5 fps，每 200 毫秒检测一次。"
+            "10 fps 保留原采样点，每隔 100 毫秒检测一次，提高短台词命中率。"
         )
         form.addRow("阶段1检测采样帧率：", self.combo_fps)
 
         self.chk_refine = QtWidgets.QCheckBox(
-            "启用时间轴精准校准（阶段2/3，按原帧率 1D 变点精修至帧级精度）"
+            "启用时间轴校准（阶段2/3，局部精修起止时间）"
         )
         self.chk_refine.setToolTip(
-            "使用 1D 全局最优变点在原帧率过渡窗口精修起止时间轴；低区分度歧义边界自动交给阶段3 GPU 复核"
+            "对换句前后的画面加密采样，最高 25 fps。难以区分的边界会用文字复核。"
         )
         form.addRow(self.chk_refine)
 
         self.chk_filter_bg = QtWidgets.QCheckBox(
-            "启用四维时空背景过滤（自动剔除移动招牌、常驻水印与非台词杂字）"
+            "启用背景文字过滤（移动文字、常驻水印和片头片尾名单）"
         )
         self.chk_filter_bg.setToolTip(
-            "自动过滤运动漂移文字与常驻静态水印，按字幕带学习位置、字高、对齐与前景色彩特征"
-            "（支持中/英/日单语、双语双色及 HDR 画面），并在识别后终审剔除孤立角标"
+            "根据文字轨迹、对齐方式、字高和对比度判断是否属于台词。"
+            "如需保留画面中的其他文字，可关闭此项。"
         )
         form.addRow(self.chk_filter_bg)
 
@@ -143,7 +143,7 @@ class SettingsDialog(QtWidgets.QDialog):
         self.spin_conf.setSingleStep(1)
         self.spin_conf.setSuffix("%")
         self.spin_conf.setToolTip(
-            "阶段3/3 多视图融合识别置信度低于该阈值的结果将被丢弃（启用背景过滤且匹配字幕带画像时，自动适度放宽短台词门槛）"
+            "根据多帧识别结果确定台词，最终置信度低于该阈值的条目会被过滤。"
         )
         form.addRow("置信度阈值（低于丢弃）：", self.spin_conf)
 

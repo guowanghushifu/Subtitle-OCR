@@ -156,7 +156,7 @@ class OcrSettings:
     cpu_threads: int = 0
     min_confidence: float = DEFAULT_MIN_CONFIDENCE
     similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD
-    min_duration_sec: float = 0.20
+    min_duration_sec: float = 0.10
     static_diff_threshold: float = 4.0
     heartbeat_sec: float = 0.8
     filter_background_text: bool = True
