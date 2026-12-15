@@ -156,7 +156,7 @@ def test_short_cue_only_visible_on_added_ticks(tmp_path):
 
 
 def reading(text, center, y, width=0.1):
-    from subtitle_ocr.core.box_filter import build_det_box, extract_box_visual_stats
+    from subtitle_ocr.core.measurements import build_det_box, extract_box_visual_stats
     from subtitle_ocr.core.observations import Reading
 
     image = np.zeros((100, 1000, 3), np.uint8)
@@ -248,3 +248,182 @@ def test_first_read_preserves_identity_across_buckets_and_cancellation():
     assert not any(r.text for r, _ in crops)
     recognize(crops, Engine(), lambda: False)
     assert [r.text for r, _ in crops] == [str(i % 251) for i in range(len(crops))]
+
+
+def test_spacing_containment_and_two_baselines():
+    from subtitle_ocr.core.line_layout import join_same_line_segments, render_lines
+
+    assert (
+        join_same_line_segments([(0, 14, 24, "I"), (14, 17, 10, "'"), (17, 32, 24, "ll")]) == "I'll"
+    )
+    assert (
+        join_same_line_segments([(0, 98, 24, "people"), (90, 98, 24, "e"), (108, 189, 24, "work")])
+        == "people work"
+    )
+    assert join_same_line_segments([(0, 40, 24, "had"), (46, 86, 24, "had")]) == "had had"
+    items = [
+        (0, 4, 14, 28, ("I", 1.0)),
+        (14, 4, 17, 14, ("'", 1.0)),
+        (17, 4, 32, 28, ("ll", 1.0)),
+        (0, 18, 40, 55, ("好的", 1.0)),
+    ]
+    assert render_lines(items) == ("I'll\n好的", 1.0)
+
+
+@pytest.mark.parametrize("fps", [5, 10])
+def test_weak_repeated_textures_and_clear_single_tick(fps):
+    from subtitle_ocr.core.timeline import observe
+
+    def path(scores, strength):
+        samples = [Sample(0, 0, [])]
+        for i, score in enumerate(scores, 1):
+            r = reading("行", 0.5, 0.6)
+            r.edges = np.arange(30)
+            r.box.visual.outline_score = strength
+            r.confidence = score
+            samples.append(Sample(i, i / fps, [r]))
+        samples.append(Sample(len(samples), len(samples) / fps, []))
+        rows = dialogue_rows(samples, RoiRole.MAIN, fps, True, 100)
+        return infer_path([observe(row) for row in rows], fps)
+
+    assert not any(path([0.96, 0.28], 0.15))
+    assert path([0.96], 0.8)[1]
+    assert all(path([0.96] * fps, 0.15)[1:-1])
+
+
+def test_fragment_alignment_is_a_property_of_the_whole_line():
+    from subtitle_ocr.core.candidates import Layout, _aligned_fragments
+
+    center = Layout("cx", 0.5, 0.1, 200)
+    left, right = reading("first", 0.4, 0.5, 0.195), reading("last", 0.6, 0.5, 0.195)
+    distant = reading("logo", 0.86, 0.5)
+    assert _aligned_fragments([left, right, distant], center, False) == {left, right}
+    assert not _aligned_fragments(
+        [reading("name", 0.35, 0.5), reading("title", 0.65, 0.5)], center, False
+    )
+    edge = Layout("x1", 0.03, 0.1, 200)
+    side = [reading("one", 0.08, 0.5), reading("two", 0.18, 0.5)]
+    assert not _aligned_fragments(side, edge, True)
+
+
+def test_expansion_requires_screen_and_text_agreement():
+    from subtitle_ocr.core.candidates import Layout, _recover_expansions
+
+    clean = reading("好了", 0.5, 0.5)
+    clean.edges = np.arange(30)
+    noisy = reading("大好了", 0.44, 0.5, 0.22)
+    noisy.edges = np.arange(40)
+    rows = [Sample(0, 0, [noisy]), Sample(1, 0.2, [clean])]
+    layout = Layout("cx", 0.5, 0.1, 200)
+
+    def recover():
+        return _recover_expansions(rows, layout, {clean}, set())
+
+    assert recover()[noisy].inferred and recover()[noisy].text == clean.text
+    noisy.text = "下雨了"
+    assert not recover()
+    noisy.text = "大好了"
+    noisy.edges = np.arange(100, 140)
+    assert not recover()
+
+
+def test_lightweight_measurements_keep_dialogue_features():
+    from subtitle_ocr.core.measurements import extract_box_visual_stats
+
+    im = np.random.default_rng(17).integers(0, 256, (80, 360, 3), dtype=np.uint8)
+    full = extract_box_visual_stats(im, 0, 0, 360, 80)
+    light = extract_box_visual_stats(im, 0, 0, 360, 80, lightweight=True)
+    assert full.pixel_samples.size and not light.pixel_samples.size
+    for name in ("p05", "p50", "p95", "contrast", "grad95", "outline_score"):
+        assert getattr(full, name) == getattr(light, name)
+
+
+@pytest.mark.parametrize("batched", [True, False])
+@pytest.mark.parametrize("failure", ["callback", "decoder", "cancel"])
+def test_scan_returns_only_after_all_workers_stop(tmp_path, monkeypatch, batched, failure):
+    import threading
+    from types import SimpleNamespace
+
+    from subtitle_ocr.core import scan
+    from subtitle_ocr.models import VideoMeta
+
+    cancel = threading.Event()
+    done = threading.Event()
+    dummy = np.zeros((32, 64, 3), dtype=np.uint8)
+
+    class Engine:
+        supports_async_gpu_pipeline = batched
+
+        def prepare_det_item(self, frame):
+            assert batched
+            return None
+
+        def detect_frame_raw(self, frame, *, lightweight):
+            assert not batched and lightweight
+            return SimpleNamespace(boxes=[], visuals=[])
+
+    def stream(**kwargs):
+        try:
+            for index in range(10000):
+                if kwargs["cancel_event"].is_set():
+                    break
+                if failure == "decoder" and index == 20:
+                    raise ValueError("decode error")
+                yield index, index / 5, {RoiRole.MAIN: dummy}
+        finally:
+            done.set()
+
+    def progress(*_):
+        if failure == "callback":
+            raise ValueError("progress error")
+        if failure == "cancel":
+            cancel.set()
+
+    monkeypatch.setattr(scan, "stream_roi_frames_sharded", stream)
+    meta = VideoMeta(tmp_path / "video.mp4", 64, 32, 25.0, 2000.0)
+
+    def run():
+        return scan.detect_samples(
+            Engine(),
+            tmp_path / "ffmpeg",
+            meta.path,
+            meta,
+            {RoiRole.MAIN: (0, 0, 64, 32)},
+            OcrSettings(),
+            0.0,
+            2000.0,
+            2000.0,
+            None,
+            cancel,
+            progress,
+        )
+
+    if failure == "cancel":
+        assert run() is None
+    else:
+        with pytest.raises(ValueError, match="decode error|progress error"):
+            run()
+    assert done.is_set()
+    assert not any(t.name.startswith("Stage1") for t in threading.enumerate())
+
+
+def test_rejected_texture_never_moves_the_dialogue_anchor():
+    # Fixed left-aligned title and a neighbouring faint detection. The faint
+    # box must not extend the title into the centre of the screen.
+    samples = []
+    for i in range(8):
+        r = reading(str(i // 2), 0.105, 0.5, 0.15)
+        r.box.visual.contrast = 210
+        samples.append(Sample(i, i * 0.2, [r]))
+    noise = reading("noise", 0.26, 0.5, 0.15)
+    noise.box.visual.contrast = 30
+    samples[-1].readings.append(noise)
+    assert not any(dialogue_rows(samples, RoiRole.MAIN, 5, True, 500))
+
+
+def test_three_adjacent_words_are_not_three_credit_columns():
+    words = [
+        reading(t, x, 0.5, 0.156) for t, x in zip(("How", "many", "people"), (0.34, 0.5, 0.66))
+    ]
+    samples = [Sample(0, 10, words)]
+    assert dialogue_rows(samples, RoiRole.MAIN, 5, True, 500) == [words]

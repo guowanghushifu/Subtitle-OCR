@@ -1009,19 +1009,8 @@ def test_fuse_aligned_ctc_probs_majority_consensus_confidence_calibration() -> N
     assert txt_maj == "走"
     assert abs(conf_maj - 0.94) < 1e-4
 
-    # When < 50% of views agree (only 2/5 exact "走", while 3/5 have "V走" with heavier dilution?
-    # Keep fused_txt == "走" via weights, but only 2/5 views individually decode "走"):
-    seq_low_alt = [("走", {"走": 0.55, "V": 0.45}), ("blank", {"blank": 0.99})]
+    # Two exact views have higher weights than the three dissenting ones.
     seq_minor_v = [("V", {"V": 0.52, "走": 0.48}), ("走", {"走": 0.65}), ("blank", {"blank": 0.99})]
-    outputs_sub50 = [
-        _view(seq_hi1),
-        _view(seq_hi2),
-        _view(seq_minor_v),
-        _view(seq_minor_v),
-        _view(seq_low_alt),
-    ]
-    # Test explicitly with 2/5 exact "走" (2*2=4 < 5) by making 3 views decode "V走" or diluted
-    # Wait: _view(seq_low_alt) decodes "走"! So make the 3 other views decode "V走" with small weights:
     outputs_min = [
         _view(seq_hi1),
         _view(seq_hi2),

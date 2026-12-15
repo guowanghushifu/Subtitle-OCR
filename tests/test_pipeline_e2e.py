@@ -8,16 +8,15 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from subtitle_ocr.core.ffmpeg import find_ffmpeg
-from subtitle_ocr.core.ocr_engine import OcrEngine
-from subtitle_ocr.core.pipeline import (
-    SubtitleOcrPipeline,
-    _compute_tile_diff,
-    _format_stage1_progress_msg,
+from subtitle_ocr.core import event_windows, readout, scan
+from subtitle_ocr.core.event_windows import (
     _merge_switch_line_boxes,
-    _prepare_gray,
     _select_nearest_frame_index,
 )
+from subtitle_ocr.core.ffmpeg import find_ffmpeg
+from subtitle_ocr.core.ocr_engine import OcrEngine
+from subtitle_ocr.core.pipeline import SubtitleOcrPipeline
+from subtitle_ocr.core.scan import _format_stage1_progress_msg
 from subtitle_ocr.core.srt import entries_to_srt, write_srt
 from subtitle_ocr.core.temporal_fusion import ConsensusLineBox
 from subtitle_ocr.core.text_merger import text_similarity
@@ -27,10 +26,15 @@ SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from generate_sample_video import GROUND_TRUTH_MAIN, GROUND_TRUTH_TOP, generate_sample_video  # noqa: E402
+from generate_sample_video import (  # noqa: E402
+    GROUND_TRUTH_MAIN,
+    GROUND_TRUTH_TOP,
+    find_cjk_font,
+    generate_sample_video,
+)
 
 
-def test_full_two_stage_pipeline_bilingual_and_top_note(tmp_path: Path) -> None:
+def test_full_v3_pipeline_bilingual_and_top_note(tmp_path: Path) -> None:
     ff = find_ffmpeg()
     assert ff is not None
 
@@ -86,74 +90,58 @@ def test_full_two_stage_pipeline_bilingual_and_top_note(tmp_path: Path) -> None:
     assert "顶部注释" in srt_text
 
 
-def test_pipeline_discards_results_below_confidence_threshold(tmp_path: Path) -> None:
-    import subprocess
+def test_pipeline_discards_results_below_confidence_threshold(tmp_path: Path, monkeypatch) -> None:
+    """Exercise real Det, initial recognition, fusion and the production confidence gate."""
+    import subtitle_ocr.core.readout as module
 
     ff = find_ffmpeg()
     assert ff is not None
+    path = tmp_path / "low_conf.mp4"
+    generate_sample_video(path, ffmpeg_bin=str(ff))
+    pipe = SubtitleOcrPipeline(OcrEngine(use_gpu=False, model_variant="small"), ff)
+    results = []
+    real = module.transcript
 
-    mp4_path = tmp_path / "low_conf.mp4"
-    subprocess.run(
-        [
-            str(ff),
-            "-y",
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=s=320x180:r=10:d=2",
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            str(mp4_path),
-        ],
-        check=True,
-    )
+    def low_confidence(*args):
+        text, _ = real(*args)
+        results.append(text)
+        return text, 0.55
 
-    class _LowConfEngine:
-        def recognize(self, image_bgr, min_confidence: float = 0.60):  # noqa: ANN001, ANN202
-            del image_bgr
-            score = 0.55
-            if score < min_confidence:
-                return "", 0.0
-            return "低置信度文本", score
-
-    pipeline = SubtitleOcrPipeline(ocr_engine=_LowConfEngine(), ffmpeg_path=ff)  # type: ignore[arg-type]
+    monkeypatch.setattr(module, "transcript", low_confidence)
     live_seen = []
-    entries = pipeline.run(
-        video_path=mp4_path,
-        rois={RoiRole.MAIN: NormalizedRect(0.1, 0.7, 0.8, 0.2)},
-        settings=OcrSettings(sample_fps=3.0, min_confidence=0.70, enable_boundary_refine=False),
-        on_live_entry=lambda entry: live_seen.append(entry),
+    entries = pipe.run(
+        path,
+        {RoiRole.MAIN: NormalizedRect(0.1, 0.77, 0.8, 0.2)},
+        OcrSettings(end_sec=2.5, min_confidence=0.70, enable_boundary_refine=False),
+        on_live_entry=live_seen.append,
     )
+    assert any(results)
     assert entries == []
     assert live_seen == []
 
 
-def test_tile_diff_detects_short_two_char_subtitle_in_wide_roi() -> None:
-    font_path = "/System/Library/Fonts/STHeiti Medium.ttc"
-    font = (
-        ImageFont.truetype(font_path, 38)
-        if Path(font_path).exists()
-        else ImageFont.load_default()
+def test_short_two_char_subtitle_in_wide_roi() -> None:
+    """A short inscription must still generate measurable edges across a wide ROI."""
+    from subtitle_ocr.core.measurements import extract_box_visual_stats
+    from subtitle_ocr.core.observations import measure
+
+    font = find_cjk_font(38)
+    short = Image.new("RGB", (1024, 160), color=(22, 26, 34))
+    ImageDraw.Draw(short).text(
+        (470, 56), "好的", font=font, fill="white", stroke_width=2, stroke_fill="black"
     )
-    blank = Image.new("RGB", (1024, 160), color=(22, 26, 34))
-    short = blank.copy()
-    draw = ImageDraw.Draw(short)
-    draw.text(
-        (470, 56),
-        "好的",
-        font=font,
-        fill=(255, 255, 255),
-        stroke_width=2,
-        stroke_fill=(0, 0, 0),
-    )
-    g0 = _prepare_gray(np.asarray(blank)[:, :, ::-1].copy())
-    g1 = _prepare_gray(np.asarray(short)[:, :, ::-1].copy())
-    tile_diff = _compute_tile_diff(g0, g1)
-    assert tile_diff > OcrSettings().static_diff_threshold * 2.0
+    image = np.asarray(short)[:, :, ::-1].copy()
+    box = np.array([[460, 50], [560, 50], [560, 115], [460, 115]])
+    visual = extract_box_visual_stats(image, 460, 50, 560, 115)
+    crops = []
+
+    def collect(crop):
+        crops.append(crop)
+        return True
+
+    sample = measure(0, 0, image, [box], [visual], collect)
+    assert len(crops) == 1
+    assert len(sample.readings[0].edges) > 12
 
 
 def test_stage2_coalesced_batched_boundary_refinement_accuracy(tmp_path: Path) -> None:
@@ -334,23 +322,14 @@ def test_pipeline_filters_high_confidence_background_sign_text(tmp_path: Path) -
 
     # Float precision check on exact boundary duration (100.8 - 100.2 == 0.5999999999999943 < 0.6)
     assert (100.8 - 100.2) < 0.6
-    live_out = []
-    live_text = {RoiRole.MAIN: "你敢"}
-    live_start = {RoiRole.MAIN: 100.2}
-    live_conf = {RoiRole.MAIN: [1.0]}
-    pipeline._update_live_stream(
-        role=RoiRole.MAIN,
-        ts=100.9,  # half_step at 5fps = 0.1 -> end_t = 100.8
-        text="",
-        conf=0.0,
-        settings=OcrSettings(sample_fps=5.0, min_duration_sec=0.6),
-        live_active_text=live_text,
-        live_active_start=live_start,
-        live_active_conf=live_conf,
-        on_live_entry=live_out.append,
+    from types import SimpleNamespace
+
+    from subtitle_ocr.core.timeline import render
+    result = render(
+        {RoiRole.MAIN:[SimpleNamespace(start_sec=100.2, end_sec=100.8)]},
+        {(RoiRole.MAIN,0): ("你敢",1.,[])}, OcrSettings(min_duration_sec=.6), 101.,
     )
-    assert len(live_out) == 1
-    assert live_out[0].text == "你敢"
+    assert [e.text for e in result] == ["你敢"]
 
 
 def test_pipeline_bilingual_white_cn_yellow_en_filters_background_signs(tmp_path: Path) -> None:
@@ -476,82 +455,84 @@ def test_pipeline_bilingual_white_cn_yellow_en_filters_background_signs(tmp_path
 
 def test_pipeline_bilingual_tail_dropout_merged_and_stage2_preserves_full_end(
     tmp_path: Path,
+    monkeypatch,
 ) -> None:
+    """Remove a row at the observation boundary only, leaving source pixels intact."""
     import subprocess
 
     ff = find_ffmpeg()
     assert ff is not None
-
     mp4_path = tmp_path / "bilingual_tail_dropout.mp4"
-    width, height, fps, total_sec = 320, 180, 25, 2.4
-    cmd = [
-        str(ff),
-        "-y",
-        "-v",
-        "error",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "-s",
-        f"{width}x{height}",
-        "-r",
-        str(fps),
-        "-i",
-        "-",
-        "-c:v",
-        "libx264",
-        "-pix_fmt",
-        "yuv420p",
-        str(mp4_path),
-    ]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
-    assert proc.stdin is not None
-    for fi in range(int(round(total_sec * fps))):
-        t = fi / float(fps)
-        if 0.40 <= t < 1.20:
-            val = 120
-        elif 1.20 <= t < 1.60:
-            val = 220
-        else:
-            val = 20
-        frame = np.full((height, width, 3), val, dtype=np.uint8)
-        proc.stdin.write(frame.tobytes())
-    proc.stdin.close()
+    font = find_cjk_font(40)
+    blank = Image.new("RGB", (1280, 720), (20, 20, 20))
+    cue = blank.copy()
+    draw = ImageDraw.Draw(cue)
+    for y, text in [(582, "不是这个词"), (637, "That's not the line.")]:
+        draw.text(
+            (640, y),
+            text,
+            font=font,
+            anchor="mt",
+            fill="white",
+            stroke_width=2,
+            stroke_fill="black",
+        )
+    proc = subprocess.Popen(
+        [
+            str(ff),
+            "-v",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            "1280x720",
+            "-r",
+            "25",
+            "-i",
+            "-",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(mp4_path),
+        ],
+        stdin=subprocess.PIPE,
+    )
+    assert proc.stdin
+    with proc.stdin:
+        for i in range(60):
+            proc.stdin.write((cue if 10 <= i < 40 else blank).tobytes())
     assert proc.wait() == 0
 
-    class _TailDropoutEngine:
-        def recognize(self, image_bgr: np.ndarray, min_confidence: float = 0.95) -> tuple[str, float]:
-            del min_confidence
-            mean_val = float(np.mean(image_bgr))
-            if mean_val < 70.0:
-                return "", 0.0
-            if mean_val < 170.0:
-                return "不是这个词\nThat's not the line.", 0.99
-            return "不是这个词", 0.99
+    pipe = SubtitleOcrPipeline(OcrEngine(use_gpu=False), ff)
+    detect = scan.detect_samples
+    dropped = []
 
-    pipeline = SubtitleOcrPipeline(ocr_engine=_TailDropoutEngine(), ffmpeg_path=ff)  # type: ignore[arg-type]
-    live_entries = []
-    entries = pipeline.run(
-        video_path=mp4_path,
-        rois={RoiRole.MAIN: NormalizedRect(0.10, 0.70, 0.80, 0.25)},
-        settings=OcrSettings(
-            sample_fps=5.0,
-            enable_boundary_refine=True,
-            min_confidence=0.95,
-            similarity_threshold=0.90,
-            min_duration_sec=0.20,
-        ),
-        on_live_entry=live_entries.append,
+    def partial(*args, **kwargs):
+        records = detect(*args, **kwargs)
+        for sample in records[RoiRole.MAIN]:
+            if 1.2 <= sample.timestamp_sec < 1.6:
+                assert len(sample.readings) == 2
+                dropped.append(sample.timestamp_sec)
+                sample.readings = [min(sample.readings, key=lambda r: r.box.cy)]
+        return records
+
+    monkeypatch.setattr(scan, "detect_samples", partial)
+    live = []
+    entries = pipe.run(
+        mp4_path,
+        {RoiRole.MAIN: NormalizedRect(0.1, 0.76, 0.8, 0.21)},
+        OcrSettings(min_confidence=0.95, min_duration_sec=0.20),
+        on_live_entry=live.append,
     )
-
-    assert len(entries) == 1, f"Expected single merged entry, got: {entries}"
+    assert len(dropped) == 2
+    assert live == entries
+    assert len(entries) == 1
     assert entries[0].text == "不是这个词\nThat's not the line."
     assert abs(entries[0].start_sec - 0.40) <= 0.08
     assert abs(entries[0].end_sec - 1.60) <= 0.08
-
-    assert len(live_entries) == 1
-    assert live_entries[0].text == "不是这个词\nThat's not the line."
 
 
 def test_pipeline_moving_bg_low_contrast_variant_jitter_stays_merged(tmp_path: Path) -> None:
@@ -833,11 +814,11 @@ def test_v3_pipeline_cpu_fallback_e2e(tmp_path: Path) -> None:
 def test_state_inference_splits_sustained_change_and_ignores_transient() -> None:
     from dataclasses import dataclass
 
+    from subtitle_ocr.core.measurements import BoxVisualStats, build_det_box
     from subtitle_ocr.core.coreml_static import decode_ctc_with_spaces
     from subtitle_ocr.core.observations import Reading, Sample
-    from subtitle_ocr.core.timeline import infer_events
-    from subtitle_ocr.core.box_filter import BoxVisualStats, build_det_box
     from subtitle_ocr.core.temporal_fusion import synthesize_aligned_line_views
+    from subtitle_ocr.core.timeline import infer_events
     from subtitle_ocr.models import VideoMeta
 
     chars = ["blank", "我", "七", "十", "一", "五", " "]
@@ -921,7 +902,7 @@ def test_state_inference_splits_sustained_change_and_ignores_transient() -> None
             e.event_idx: [synthesize_aligned_line_views([images[j] for j in e.frame_indices], lb)]
             for e in events
         }
-        return pipe._read_events(
+        return readout.read_events(pipe.ocr_engine,
             meta, {RoiRole.MAIN: events}, {RoiRole.MAIN: views}, [],
             OcrSettings(min_confidence=.95, filter_background_text=False), None, None,
         )
@@ -1079,7 +1060,6 @@ def test_format_stage1_progress_msg_variants() -> None:
 def test_v3_stage1_progress_monotonic_under_out_of_order_shards(monkeypatch) -> None:
     import threading
 
-    import subtitle_ocr.core.pipeline as pipeline_mod
     from subtitle_ocr.models import VideoMeta
 
     saw_nonzero_progress = threading.Event()
@@ -1100,13 +1080,13 @@ def test_v3_stage1_progress_monotonic_under_out_of_order_shards(monkeypatch) -> 
 
     class _FakeStage1Engine:
         det_gpu_workers = 1
-        _static_coreml = None
+        supports_async_gpu_pipeline = True
 
         def prepare_det_item(self, frame_bgr: np.ndarray):
             return None
 
     monkeypatch.setattr(
-        pipeline_mod, "stream_roi_frames_sharded", _fake_stream_roi_frames_sharded
+        scan, "stream_roi_frames_sharded", _fake_stream_roi_frames_sharded
     )
 
     pipe = SubtitleOcrPipeline(
@@ -1127,7 +1107,7 @@ def test_v3_stage1_progress_monotonic_under_out_of_order_shards(monkeypatch) -> 
         if pct > 0.0:
             saw_nonzero_progress.set()
 
-    raw_records = pipe._detect_samples(
+    raw_records = scan.detect_samples(pipe.ocr_engine, pipe.ffmpeg_path,
         video_path=Path("long_movie.mkv"),
         meta=meta,
         pixel_rects={RoiRole.MAIN: (0, 800, 1920, 200)},
@@ -1162,7 +1142,7 @@ def test_v3_stage1_progress_monotonic_under_out_of_order_shards(monkeypatch) -> 
 
 
 def test_consensus_merges_cross_band_overlapping_rows() -> None:
-    from subtitle_ocr.core.box_filter import BoxVisualStats, build_det_box
+    from subtitle_ocr.core.measurements import BoxVisualStats, build_det_box
     from subtitle_ocr.core.visual_tracker import VisualSubtitleEvent
 
     rw, rh = 1705, 120
@@ -1304,7 +1284,7 @@ def test_stage3_bucket_first_contiguous_grouping_and_cached_order() -> None:
     spy = _SpyBucketEngine()
     pipe = SubtitleOcrPipeline(ocr_engine=spy, ffmpeg_path=Path("/usr/bin/true"))  # type: ignore[arg-type]
     meta = VideoMeta(path=Path("bucket_test.mp4"), width=rw, height=rh, fps=25.0, duration_sec=135.0)
-    entries = pipe._read_events(
+    entries = readout.read_events(pipe.ocr_engine,
         meta=meta,
         events_by_role={RoiRole.MAIN: events},
         line_views_by_role={RoiRole.MAIN: line_views},
@@ -1327,8 +1307,8 @@ def test_stage3_bucket_first_contiguous_grouping_and_cached_order() -> None:
 
 def test_stage2_out_of_order_chunk_completion_parity(monkeypatch) -> None:
     import time
-    import subtitle_ocr.core.pipeline as pipeline_mod
-    from subtitle_ocr.core.box_filter import BoxVisualStats, build_det_box
+
+    from subtitle_ocr.core.measurements import BoxVisualStats, build_det_box
     from subtitle_ocr.core.visual_tracker import VisualSubtitleEvent
     from subtitle_ocr.models import VideoMeta
 
@@ -1418,17 +1398,13 @@ def test_stage2_out_of_order_chunk_completion_parity(monkeypatch) -> None:
             t += 0.04
         return out
 
-    monkeypatch.setattr(pipeline_mod, "extract_window_frames", _fake_extract_window)
+    monkeypatch.setattr(event_windows, "extract_window_frames", _fake_extract_window)
 
-    class _DummyEngine:
-        pass
-
-    pipe = SubtitleOcrPipeline(ocr_engine=_DummyEngine(), ffmpeg_path=Path("/usr/bin/true"))  # type: ignore[arg-type]
     meta = VideoMeta(path=Path("ooo.mp4"), width=rw, height=rh, fps=25.0, duration_sec=13.0)
     settings = OcrSettings(sample_fps=5.0, enable_boundary_refine=True)
 
     evs_inorder = _make_events()
-    lv_inorder, amb_inorder = pipe._measure_events(
+    lv_inorder, amb_inorder = event_windows.measure_events(Path("/usr/bin/true"),
         video_path=Path("ooo.mp4"),
         meta=meta,
         pixel_rects={RoiRole.MAIN: (0, 0, rw, rh)},
@@ -1443,7 +1419,7 @@ def test_stage2_out_of_order_chunk_completion_parity(monkeypatch) -> None:
 
     delay_first_chunk["enabled"] = True
     evs_ooo = _make_events()
-    lv_ooo, amb_ooo = pipe._measure_events(
+    lv_ooo, amb_ooo = event_windows.measure_events(Path("/usr/bin/true"),
         video_path=Path("ooo.mp4"),
         meta=meta,
         pixel_rects={RoiRole.MAIN: (0, 0, rw, rh)},
@@ -1506,8 +1482,7 @@ def test_select_nearest_frame_index_deterministic_ties_across_framerates() -> No
 
 
 def test_stage2_short_25fps_cue_tie_break_invariant_to_ulp_jitter(monkeypatch) -> None:
-    import subtitle_ocr.core.pipeline as pipeline_mod
-    from subtitle_ocr.core.box_filter import BoxVisualStats, build_det_box
+    from subtitle_ocr.core.measurements import BoxVisualStats, build_det_box
     from subtitle_ocr.core.visual_tracker import VisualSubtitleEvent
     from subtitle_ocr.models import VideoMeta
 
@@ -1546,12 +1521,8 @@ def test_stage2_short_25fps_cue_tie_break_invariant_to_ulp_jitter(monkeypatch) -
             (319.32, blank_frame),
         ]
 
-    monkeypatch.setattr(pipeline_mod, "extract_window_frames", _fake_extract_window)
+    monkeypatch.setattr(event_windows, "extract_window_frames", _fake_extract_window)
 
-    class _DummyEngine:
-        pass
-
-    pipe = SubtitleOcrPipeline(ocr_engine=_DummyEngine(), ffmpeg_path=Path("/usr/bin/true"))  # type: ignore[arg-type]
     meta = VideoMeta(path=Path("tie25.mp4"), width=rw, height=rh, fps=25.0, duration_sec=330.0)
     settings = OcrSettings(sample_fps=5.0, enable_boundary_refine=False)
 
@@ -1574,7 +1545,7 @@ def test_stage2_short_25fps_cue_tie_break_invariant_to_ulp_jitter(monkeypatch) -
             band_polarities={0: "light"},
             interior_timestamps=[319.10, 319.30],
         )
-        line_views, _ = pipe._measure_events(
+        line_views, _ = event_windows.measure_events(Path("/usr/bin/true"),
             video_path=Path("tie25.mp4"),
             meta=meta,
             pixel_rects={RoiRole.MAIN: (0, 0, rw, rh)},
@@ -1597,8 +1568,7 @@ def test_stage2_backpressure_deadlock_free_and_pre_downscales_crops(monkeypatch)
 
     import cv2
 
-    import subtitle_ocr.core.pipeline as pipeline_mod
-    from subtitle_ocr.core.box_filter import BoxVisualStats, build_det_box
+    from subtitle_ocr.core.measurements import BoxVisualStats, build_det_box
     from subtitle_ocr.core.coreml_static import REC_IMG_HEIGHT
     from subtitle_ocr.core.visual_tracker import VisualSubtitleEvent
     from subtitle_ocr.models import VideoMeta
@@ -1689,17 +1659,13 @@ def test_stage2_backpressure_deadlock_free_and_pre_downscales_crops(monkeypatch)
             t += 0.2
         return out
 
-    monkeypatch.setattr(pipeline_mod, "extract_window_frames", _fake_extract_window)
+    monkeypatch.setattr(event_windows, "extract_window_frames", _fake_extract_window)
 
-    class _DummyEngine:
-        pass
-
-    pipe = SubtitleOcrPipeline(ocr_engine=_DummyEngine(), ffmpeg_path=Path("/usr/bin/true"))  # type: ignore[arg-type]
     meta = VideoMeta(path=Path("bp.mp4"), width=rw, height=rh, fps=25.0, duration_sec=26.0)
     settings = OcrSettings(sample_fps=5.0, enable_boundary_refine=True)
 
     evs_unlim = _make_events()
-    lv_unlim, amb_unlim = pipe._measure_events(
+    lv_unlim, amb_unlim = event_windows.measure_events(Path("/usr/bin/true"),
         video_path=Path("bp.mp4"),
         meta=meta,
         pixel_rects={RoiRole.MAIN: (0, 0, rw, rh)},
@@ -1714,9 +1680,9 @@ def test_stage2_backpressure_deadlock_free_and_pre_downscales_crops(monkeypatch)
 
     # Extreme 1-byte backpressure + out-of-order chunks must still finish with identical output
     delay_first["enabled"] = True
-    monkeypatch.setattr(pipeline_mod, "_resolve_stage2_max_pending_bytes", lambda: 1)
+    monkeypatch.setattr(event_windows, "_resolve_stage2_max_pending_bytes", lambda: 1)
     evs_bp = _make_events()
-    lv_bp, amb_bp = pipe._measure_events(
+    lv_bp, amb_bp = event_windows.measure_events(Path("/usr/bin/true"),
         video_path=Path("bp.mp4"),
         meta=meta,
         pixel_rects={RoiRole.MAIN: (0, 0, rw, rh)},
@@ -1757,7 +1723,7 @@ def test_stage3_streaming_bucket_byte_order_and_direct_text_ambiguous() -> None:
     from dataclasses import dataclass
 
     from subtitle_ocr.core.coreml_static import REC_IMG_HEIGHT
-    from subtitle_ocr.core.pipeline import _AmbiguousBoundary
+    from subtitle_ocr.core.event_windows import AmbiguousBoundary
     from subtitle_ocr.core.temporal_fusion import AlignedLineViews
     from subtitle_ocr.core.visual_tracker import VisualSubtitleEvent
     from subtitle_ocr.models import VideoMeta
@@ -1871,7 +1837,7 @@ def test_stage3_streaming_bucket_byte_order_and_direct_text_ambiguous() -> None:
 
     # Attach an ambiguous appear boundary on event 4 (bucket 192 -> text "A") moving start earlier from 8.5 to 8.40
     lb_amb = line_views[4][0].line_box
-    amb = _AmbiguousBoundary(
+    amb = AmbiguousBoundary(
         role=RoiRole.MAIN,
         mode="appear",
         left_idx=None,
@@ -1890,7 +1856,7 @@ def test_stage3_streaming_bucket_byte_order_and_direct_text_ambiguous() -> None:
     spy = _SpyStreamingEngine()
     pipe = SubtitleOcrPipeline(ocr_engine=spy, ffmpeg_path=Path("/usr/bin/true"))  # type: ignore[arg-type]
     meta = VideoMeta(path=Path("stream_test.mp4"), width=rw, height=rh, fps=25.0, duration_sec=20.0)
-    entries = pipe._read_events(
+    entries = readout.read_events(pipe.ocr_engine,
         meta=meta,
         events_by_role={RoiRole.MAIN: events},
         line_views_by_role={RoiRole.MAIN: line_views},
@@ -2042,7 +2008,7 @@ def test_stage3_streaming_phase_shift_narrow_punct_rescue() -> None:
     spy = _SpyPhaseEngine()
     pipe = SubtitleOcrPipeline(ocr_engine=spy, ffmpeg_path=Path("/usr/bin/true"))  # type: ignore[arg-type]
     meta = VideoMeta(path=Path("phase_test.mp4"), width=rw, height=rh, fps=25.0, duration_sec=10.0)
-    entries = pipe._read_events(
+    entries = readout.read_events(pipe.ocr_engine,
         meta=meta,
         events_by_role={RoiRole.MAIN: [ev0, ev1]},
         line_views_by_role={RoiRole.MAIN: {0: [alv0], 1: [alv1]}},
@@ -2062,7 +2028,7 @@ def test_stage3_streaming_phase_shift_narrow_punct_rescue() -> None:
 
 
 def test_build_stage2_interior_targets_densifies_short_events_and_skips_dropout_gaps() -> None:
-    from subtitle_ocr.core.pipeline import _build_stage2_interior_targets
+    from subtitle_ocr.core.event_windows import _build_stage2_interior_targets
     from subtitle_ocr.core.visual_tracker import VisualSubtitleEvent
 
     def _mk_ev(ts: list[float], interior: list[float]) -> VisualSubtitleEvent:
@@ -2132,8 +2098,7 @@ def test_build_stage2_interior_targets_densifies_short_events_and_skips_dropout_
 def test_stage2_drops_vertically_scrolling_event_and_respects_filter_flag(monkeypatch) -> None:
     import cv2
 
-    import subtitle_ocr.core.pipeline as pipeline_mod
-    from subtitle_ocr.core.box_filter import BoxVisualStats, build_det_box
+    from subtitle_ocr.core.measurements import BoxVisualStats, build_det_box
     from subtitle_ocr.core.visual_tracker import VisualSubtitleEvent
     from subtitle_ocr.models import VideoMeta
 
@@ -2191,7 +2156,7 @@ def test_stage2_drops_vertically_scrolling_event_and_respects_filter_flag(monkey
             t += 0.04
         return out
 
-    monkeypatch.setattr(pipeline_mod, "extract_window_frames", _fake_extract_window)
+    monkeypatch.setattr(event_windows, "extract_window_frames", _fake_extract_window)
 
     def _make_events() -> list[VisualSubtitleEvent]:
         return [
@@ -2231,15 +2196,11 @@ def test_stage2_drops_vertically_scrolling_event_and_respects_filter_flag(monkey
             ),
         ]
 
-    class _DummyEngine:
-        pass
-
-    pipe = SubtitleOcrPipeline(ocr_engine=_DummyEngine(), ffmpeg_path=Path("/usr/bin/true"))  # type: ignore[arg-type]
     meta = VideoMeta(path=Path("scroll.mp4"), width=rw, height=rh, fps=25.0, duration_sec=4.0)
 
     # 1) filter_background_text=True, enable_boundary_refine=True
     evs_ref = _make_events()
-    lv_ref, amb_ref = pipe._measure_events(
+    lv_ref, amb_ref = event_windows.measure_events(Path("/usr/bin/true"),
         video_path=Path("scroll.mp4"),
         meta=meta,
         pixel_rects={RoiRole.MAIN: (0, 0, rw, rh)},
@@ -2257,7 +2218,7 @@ def test_stage2_drops_vertically_scrolling_event_and_respects_filter_flag(monkey
     assert evs_ref[0].end_sec <= 2.05
 
     # 2) filter_background_text=True, enable_boundary_refine=False
-    lv_noref, _ = pipe._measure_events(
+    lv_noref, _ = event_windows.measure_events(Path("/usr/bin/true"),
         video_path=Path("scroll.mp4"),
         meta=meta,
         pixel_rects={RoiRole.MAIN: (0, 0, rw, rh)},
@@ -2273,7 +2234,7 @@ def test_stage2_drops_vertically_scrolling_event_and_respects_filter_flag(monkey
     assert lv_noref[RoiRole.MAIN][1] == []
 
     # 3) filter_background_text=False preserves both
-    lv_off, _ = pipe._measure_events(
+    lv_off, _ = event_windows.measure_events(Path("/usr/bin/true"),
         video_path=Path("scroll.mp4"),
         meta=meta,
         pixel_rects={RoiRole.MAIN: (0, 0, rw, rh)},
@@ -2290,8 +2251,8 @@ def test_stage2_drops_vertically_scrolling_event_and_respects_filter_flag(monkey
 
 
 def test_stage2_10fps_tighter_boundary_windows_and_stationary_scroll_probe_gating() -> None:
-    from subtitle_ocr.core.box_filter import BoxVisualStats, build_det_box
-    from subtitle_ocr.core.pipeline import _needs_stage2_scroll_probe
+    from subtitle_ocr.core.measurements import BoxVisualStats, build_det_box
+    from subtitle_ocr.core.event_windows import _needs_stage2_scroll_probe
     from subtitle_ocr.core.visual_tracker import VisualSubtitleEvent
     from subtitle_ocr.models import VideoMeta
 
@@ -2377,10 +2338,6 @@ def test_stage2_10fps_tighter_boundary_windows_and_stationary_scroll_probe_gatin
     assert _needs_stage2_scroll_probe(short_ev) is True
     assert _needs_stage2_scroll_probe(drift_ev) is True
 
-    class _DummyEngine:
-        pass
-
-    pipe = SubtitleOcrPipeline(ocr_engine=_DummyEngine(), ffmpeg_path=Path("/usr/bin/true"))  # type: ignore[arg-type]
     meta = VideoMeta(path=Path("dummy.mp4"), width=rw, height=rh, fps=25.0, duration_sec=30.0)
 
     ev_5 = VisualSubtitleEvent(
@@ -2400,7 +2357,7 @@ def test_stage2_10fps_tighter_boundary_windows_and_stationary_scroll_probe_gatin
         band_polarities={0: "light"},
         interior_timestamps=[10.2],
     )
-    chunks_5, _, _ = pipe._build_stage2_role_chunks(
+    chunks_5, _, _ = event_windows.plan_windows(
         meta=meta,
         crop_rect=(0, 0, rw, rh),
         events=[ev_5],
@@ -2408,7 +2365,7 @@ def test_stage2_10fps_tighter_boundary_windows_and_stationary_scroll_probe_gatin
         safe_start=0.0,
         safe_end=30.0,
     )
-    chunks_10, _, _ = pipe._build_stage2_role_chunks(
+    chunks_10, _, _ = event_windows.plan_windows(
         meta=meta,
         crop_rect=(0, 0, rw, rh),
         events=[stat_ev, short_ev, drift_ev],

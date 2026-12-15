@@ -7,6 +7,7 @@ import gc
 import sys
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -29,7 +30,6 @@ from ..core.updater import ReleaseInfo, UpdateCheckResult, UpdateStatus, normali
 from ..models import (
     BatchItemStatus,
     NormalizedRect,
-    OcrSettings,
     RoiRole,
     SubtitleEntry,
     VideoMeta,
@@ -231,6 +231,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._test_frame_active: bool = False
         self._detect_roi_worker: AutoDetectRoiWorker | None = None
         self._current_meta: VideoMeta | None = None
+        self._closing = False
         self._last_imported_srt_path: Path | None = None
         self._rois_dirty: bool = False
         self._syncing_quick_ocr = False
@@ -823,6 +824,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.act_batch_add.setEnabled(not locked)
         self.act_import.setEnabled(not locked)
         self.act_settings.setEnabled(not locked)
+        self.subtitle_table.setEnabled(not locked)
         self.subtitle_table.set_import_enabled(not locked)
         self.batch_panel.set_running(locked)
 
@@ -891,6 +893,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _on_test_frame_completed(self, results: dict, active_backend: str) -> None:
         self._test_frame_active = False
+        if self._closing:
+            return
         self._set_busy_ui(False)
         self.lbl_stage.setText("试识别完成")
         self._on_engine_ready(self._current_model_label(), active_backend)
@@ -911,6 +915,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _on_test_frame_failed(self, err: str) -> None:
         self._test_frame_active = False
+        if self._closing:
+            return
         self._set_busy_ui(False)
         self.lbl_stage.setText("试识别失败")
         self._refresh_backend_badge()
@@ -1045,9 +1051,7 @@ class MainWindow(QtWidgets.QMainWindow):
         settings = copy.deepcopy(self.config.ocr_settings)
         settings.start_sec, settings.end_sec = self._resolve_ocr_range_seconds()
 
-        self._last_imported_srt_path = None
-        self.subtitle_table.clear()
-        self.player_widget.clear_subtitles()
+        # Preserve the current proofreading session until a result is ready.
         self.right_tabs.setCurrentIndex(0)
         self.progress_bar.setValue(0)
         self.lbl_stage.setText("准备识别...")
@@ -1065,7 +1069,6 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         self._single_worker.engineReady.connect(self._on_engine_ready)
         self._single_worker.progressChanged.connect(self._on_single_progress)
-        self._single_worker.entryDetected.connect(self.subtitle_table.append_live_entry)
         self._single_worker.finishedEntries.connect(self._on_single_finished)
         self._single_worker.failed.connect(self._on_single_failed)
         self._single_worker.cancelled.connect(self._on_single_cancelled)
@@ -1089,6 +1092,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.progress_bar.setValue(100)
         self.lbl_stage.setText(f"完成（共 {len(entries)} 条）")
         self._on_engine_ready(self._current_model_label(), active_backend)
+        self._last_imported_srt_path = None
         self.subtitle_table.set_entries(entries)
         self.player_widget.set_completed_subtitles(entries)
         self.statusBar().showMessage(
@@ -1121,7 +1125,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
 
         shared_rois = self.player_widget.rois()
-        if RoiRole.MAIN not in shared_rois:
+        if self.batch_panel.use_shared_rois() and RoiRole.MAIN not in shared_rois:
             QtWidgets.QMessageBox.warning(self, "缺少框选区域", "请先在预览画面中设置主字幕框。")
             return
 
@@ -1146,7 +1150,18 @@ class MainWindow(QtWidgets.QMainWindow):
 
         settings = copy.deepcopy(self.config.ocr_settings)
         self._batch_worker = BatchOcrWorker(
-            items=pending,
+            items=[
+                (
+                    idx,
+                    replace(
+                        item,
+                        output_srt_path=item.video_path.with_suffix(".srt"),
+                        custom_rois=item.custom_rois
+                        or self.config.get_video_rois(item.video_path, touch=False),
+                    ),
+                )
+                for idx, item in pending
+            ],
             shared_rois=shared_rois,
             use_shared_rois=self.batch_panel.use_shared_rois(),
             settings=settings,
@@ -1179,10 +1194,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.progress_bar.setValue(int(round(pct * 100)))
         self.lbl_stage.setText(f"[队列 #{idx + 1}] {msg}")
 
-    def _on_batch_item_finished(self, idx: int, entries: list[SubtitleEntry]) -> None:
+    def _on_batch_item_finished(
+        self, idx: int, entries: list[SubtitleEntry], output: Path, rois: dict[RoiRole, NormalizedRect]
+    ) -> None:
         item = self.batch_panel.item_at(idx)
         if item is not None:
             item.entries = entries
+            item.output_srt_path = output
+            item.result_rois = clone_rois(rois)
         self.batch_panel.update_item_state(idx, BatchItemStatus.DONE, 1.0)
 
     def _on_batch_finished(self, active_backend: str) -> None:
@@ -1202,7 +1221,7 @@ class MainWindow(QtWidgets.QMainWindow):
         item = self.batch_panel.item_at(idx)
         if item is None:
             return
-        rois = item.custom_rois if (not self.batch_panel.use_shared_rois() and item.custom_rois) else None
+        rois = item.result_rois or (None if self.batch_panel.use_shared_rois() else item.custom_rois)
         if self.load_video_file(item.video_path, override_rois=rois, entries=item.entries):
             if item.entries:
                 self.right_tabs.setCurrentIndex(0)
@@ -1298,7 +1317,11 @@ class MainWindow(QtWidgets.QMainWindow):
         out_path = Path(out_file)
         if out_path.suffix.lower() != ".srt":
             out_path = out_path.with_suffix(".srt")
-        write_srt(entries, out_path)
+        try:
+            write_srt(entries, out_path)
+        except OSError as exc:
+            QtWidgets.QMessageBox.critical(self, "导出 SRT 失败", str(exc))
+            return
         self.statusBar().showMessage(f"已导出 SRT：{out_path}")
 
     def _start_silent_update_check(self) -> None:
@@ -1433,16 +1456,15 @@ class MainWindow(QtWidgets.QMainWindow):
         event.acceptProposedAction()
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
-        self._update_controller.cancel()
-        self.player_widget.stop_playback()
-        self.cancel_active_ocr()
-        for worker in (
-            self._single_worker,
-            self._batch_worker,
-            self._test_worker,
-            self._detect_roi_worker,
-        ):
-            if worker is not None and worker.isRunning():
-                worker.wait(3000)
+        if not self._closing:
+            self._closing = True
+            self.setEnabled(False)
+            self._update_controller.cancel()
+            self.player_widget.stop_playback()
+            self.cancel_active_ocr()
+        if self._is_any_ocr_task_running():
+            event.ignore()
+            QtCore.QTimer.singleShot(100, self.close)
+            return
         self._save_config_quietly()
         super().closeEvent(event)

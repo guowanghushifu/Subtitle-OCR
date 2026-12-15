@@ -13,7 +13,7 @@ from ..constants import DEFAULT_OCR_MODEL_VARIANT, MODEL_VARIANT_SHORT_LABELS
 from ..core.ocr_engine import OcrEngine
 from ..core.pipeline import SubtitleOcrPipeline
 from ..core.roi_detector import AutoDetectRoiResult, detect_main_subtitle_roi
-from ..core.srt import write_srt
+from ..core.srt import write_batch_srt
 from ..models import BatchItem, NormalizedRect, OcrSettings, RoiRole, VideoMeta
 
 
@@ -26,11 +26,10 @@ def _release_idle_sessions(engine: object | None) -> None:
 
 
 class SingleOcrWorker(QtCore.QThread):
-    """Runs three-stage V2 SubtitleOcrPipeline on a single video off the UI thread."""
+    """Runs three-stage V3 SubtitleOcrPipeline on a single video off the UI thread."""
 
     engineReady = QtCore.Signal(str, str)  # (model_display_name, active_backend)
     progressChanged = QtCore.Signal(float, str)
-    entryDetected = QtCore.Signal(object)
     finishedEntries = QtCore.Signal(list, str)  # (entries, active_backend)
     failed = QtCore.Signal(str)
     cancelled = QtCore.Signal()
@@ -82,7 +81,6 @@ class SingleOcrWorker(QtCore.QThread):
                 settings=self.settings,
                 cancel_event=self.cancel_event,
                 on_progress=lambda pct, msg: self.progressChanged.emit(pct, msg),
-                on_live_entry=lambda entry: self.entryDetected.emit(entry),
             )
             if self.cancel_event.is_set():
                 _release_idle_sessions(engine)
@@ -111,7 +109,7 @@ class BatchOcrWorker(QtCore.QThread):
     engineReady = QtCore.Signal(str, str)  # (model_display_name, active_backend)
     itemStarted = QtCore.Signal(int)
     itemProgress = QtCore.Signal(int, float, str)
-    itemFinished = QtCore.Signal(int, list)
+    itemFinished = QtCore.Signal(int, list, object, object)  # entries, path, effective ROIs
     itemFailed = QtCore.Signal(int, str)
     itemCancelled = QtCore.Signal(int)
     batchFinished = QtCore.Signal(str)  # active_backend
@@ -164,24 +162,41 @@ class BatchOcrWorker(QtCore.QThread):
                     continue
 
                 self.itemStarted.emit(idx)
-                rois = (
-                    self.shared_rois
-                    if (self.use_shared_rois or item.custom_rois is None)
-                    else item.custom_rois
-                )
                 try:
+                    rois = self.shared_rois if self.use_shared_rois else item.custom_rois
+                    if not rois or RoiRole.MAIN not in rois:
+                        result = detect_main_subtitle_roi(
+                            video_path=item.video_path,
+                            ffmpeg_path=self.ffmpeg_path,
+                            ocr_engine=engine,
+                            cancel_event=self.cancel_event,
+                            on_progress=lambda pct, msg, row=idx: self.itemProgress.emit(
+                                row, 0.1 * pct, msg
+                            ),
+                        )
+                        if self.cancel_event.is_set():
+                            self.itemCancelled.emit(idx)
+                            continue
+                        if not result.detected or result.rect is None:
+                            raise ValueError(f"未能定位主字幕，请指定独立框。{result.reason}")
+                        rois = {RoiRole.MAIN: result.rect}
+                        offset = 0.1
+                    else:
+                        offset = 0.0
                     entries = pipeline.run(
                         video_path=item.video_path,
                         rois=rois,
                         settings=self.settings,
                         cancel_event=self.cancel_event,
-                        on_progress=lambda pct, msg, row=idx: self.itemProgress.emit(row, pct, msg),
+                        on_progress=lambda pct, msg, row=idx, start=offset: self.itemProgress.emit(
+                            row, start + (1.0 - start) * pct, msg
+                        ),
                     )
                     if self.cancel_event.is_set():
                         self.itemCancelled.emit(idx)
                         continue
-                    write_srt(entries, item.output_srt_path)
-                    self.itemFinished.emit(idx, entries)
+                    output = write_batch_srt(entries, item.output_srt_path)
+                    self.itemFinished.emit(idx, entries, output, rois)
                 except Exception as exc:
                     if self.cancel_event.is_set():
                         self.itemCancelled.emit(idx)

@@ -9,12 +9,12 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from .box_filter import DetBox, build_det_box
 from .coreml_static import (
     _calc_rec_resized_w,
     downscale_crop_for_rec,
     select_rec_width_bucket,
 )
+from .measurements import DetBox, build_det_box
 from .ocr_engine import OcrEngine
 
 
@@ -25,6 +25,8 @@ class Reading:
     confidence: float = 0.0
     # Screen-registered edge support, sparse pixel indices, not box-relative.
     edges: np.ndarray | None = None
+    inferred: bool = False
+    presence: float = 1.0
 
 
 @dataclass(slots=True, eq=False)

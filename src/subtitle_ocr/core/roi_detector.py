@@ -16,15 +16,6 @@ import cv2
 import numpy as np
 
 from ..models import NormalizedRect, RoiRole, VideoMeta
-from .box_filter import (
-    DetBox,
-    _box_angle_limit,
-    _count_distinct_visual_clusters,
-    _dedup_boxes_by_visual,
-    _detect_polarity,
-    build_det_box,
-    group_items_into_lines,
-)
 from .coreml_static import PreparedDetItem, decode_ctc_with_spaces
 from .ffmpeg import (
     build_hdr_to_sdr_lut,
@@ -33,6 +24,9 @@ from .ffmpeg import (
     probe_video,
     stream_roi_frames,
 )
+from .fingerprints import count_distinct_visual_clusters, dedup_boxes_by_visual
+from .line_layout import group_items_into_lines
+from .measurements import DetBox, box_angle_limit, build_det_box, detect_polarity
 from .ocr_engine import OcrEngine
 from .text_merger import normalize_for_compare
 
@@ -132,7 +126,7 @@ def _merge_frame_boxes_into_lines(
     for boxes in frame_boxes:
         filtered: list[DetBox] = []
         for b in boxes:
-            if b.angle_deg > _box_angle_limit(b, 7.0):
+            if b.angle_deg > box_angle_limit(b, 7.0):
                 continue
             if b.bh < 0.015 or b.bh > 0.20:
                 continue
@@ -240,7 +234,7 @@ def _append_companion_bands(
                 continue
             sboxes = list(by_frame.values())
             s_cy = float(np.median([b.cy for b in sboxes]))
-            if _count_distinct_visual_clusters(sboxes, cap=5) < 2:
+            if count_distinct_visual_clusters(sboxes, cap=5) < 2:
                 if allow_single_cluster_fn is None or not allow_single_cluster_fn(by_frame, s_cy):
                     continue
 
@@ -333,11 +327,11 @@ def estimate_main_roi_from_detections(
         if frame_hits < 3:
             return None
         cboxes = list(by_frame.values())
-        dist_vis = _count_distinct_visual_clusters(cboxes, cap=17)
+        dist_vis = count_distinct_visual_clusters(cboxes, cap=17)
         if dist_vis < 2:
             return None
 
-        dedup = _dedup_boxes_by_visual(cboxes, 2) or cboxes
+        dedup = dedup_boxes_by_visual(cboxes, 2) or cboxes
         bhs = [b.bh for b in dedup]
         cys = [b.cy for b in dedup]
         bws = [b.bw for b in dedup]
@@ -529,16 +523,16 @@ def estimate_main_roi_from_detections(
         prim_kept = prim_by_frame
 
     prim_boxes = list(prim_kept.values())
-    prim_dedup = _dedup_boxes_by_visual(prim_boxes, 2) or prim_boxes
+    prim_dedup = dedup_boxes_by_visual(prim_boxes, 2) or prim_boxes
     med_p05 = float(np.median([b.visual.p05 for b in prim_dedup]))
     med_p50 = float(np.median([b.visual.p50 for b in prim_dedup]))
     med_p95 = float(np.median([b.visual.p95 for b in prim_dedup]))
     med_con = float(np.median([b.visual.contrast for b in prim_dedup]))
     med_grad = float(np.median([b.visual.grad95 for b in prim_dedup]))
-    polarity = _detect_polarity(med_p05, med_p50, med_p95)
+    polarity = detect_polarity(med_p05, med_p50, med_p95)
 
     def _same_polarity(b: DetBox) -> bool:
-        return _detect_polarity(b.visual.p05, b.visual.p50, b.visual.p95) == polarity
+        return detect_polarity(b.visual.p05, b.visual.p50, b.visual.p95) == polarity
 
     def _is_rejected_band(b: DetBox) -> bool:
         return any(

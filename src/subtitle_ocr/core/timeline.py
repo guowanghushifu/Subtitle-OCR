@@ -10,7 +10,8 @@ from statistics import mean
 import numpy as np
 
 from ..models import OcrSettings, RoiRole, SubtitleEntry
-from .box_filter import group_items_into_lines, join_same_line_segments
+from .line_layout import group_items_into_lines, join_same_line_segments
+from .measurements import detect_polarity
 from .observations import Reading, Sample
 from .text_merger import merge_role_entries, normalize_for_compare, text_similarity
 from .visual_tracker import VisualSubtitleEvent
@@ -25,6 +26,7 @@ class Evidence:
     text: str
     confidence: float
     rows: list[list[Reading]]
+    presence: float = 1.0
 
 
 def observe(readings: list[Reading]) -> Evidence:
@@ -47,7 +49,17 @@ def observe(readings: list[Reading]) -> Evidence:
             text.append(line)
     key = tuple(normalize_for_compare(line, fold_cjk_variants=True) or line for line in text)
     confidence = mean(r.confidence for r in readings) if readings else 0.0
-    return Evidence(key, "\n".join(text), confidence, rows)
+    return Evidence(
+        key, "\n".join(text), confidence, rows, max((r.presence for r in readings), default=0.0)
+    )
+
+
+def _missing_rows(shorter: State, longer: State) -> bool:
+    """An occlusion may delete rows, but cannot reorder or duplicate them."""
+    if len(shorter) >= len(longer):
+        return False
+    it = iter(longer)
+    return all(line in it for line in shorter)
 
 
 def _cost(obs: Evidence, state: State) -> float:
@@ -55,12 +67,12 @@ def _cost(obs: Evidence, state: State) -> float:
         return 0.0
     if not obs.key:
         return 0.42  # A missing detection costs less than a contradiction.
-    certainty = obs.confidence**2
+    certainty = (obs.confidence * obs.presence) ** 2
     if not state:
         return 1.5 * certainty
-    if set(obs.key) < set(state):
+    if _missing_rows(obs.key, state):
         return 0.15 * certainty  # An occluded line is possible.
-    if set(state) < set(obs.key):
+    if _missing_rows(state, obs.key):
         return 0.85 * certainty
     # A single changed word must retain a nonzero penalty, independent
     # of prefix length. An isolated near match can still be OCR noise.
@@ -152,7 +164,7 @@ def infer_events(
         pols = {}
         for j, line in boxes[0].items():
             v = line[0].visual
-            pols[j] = "dark" if v.p50 - v.p05 > 1.8 * (v.p95 - v.p50) and v.p50 > 155 else "light"
+            pols[j] = detect_polarity(v.p05, v.p50, v.p95)
         inner = timestamps[1:-1] if len(timestamps) >= 4 else timestamps
         if len(inner) > 11:
             inner = [inner[round(i * (len(inner) - 1) / 10)] for i in range(11)]
@@ -173,7 +185,11 @@ def infer_events(
                 band_boxes_per_frame=boxes,
                 band_polarities=pols,
                 interior_timestamps=inner,
-                readings=[(obs[i].text, obs[i].confidence) for i in matched],
+                readings=[
+                    (obs[i].text, obs[i].confidence)
+                    for i in matched
+                    if not any(r.inferred for r in rows[i])
+                ],
             )
         )
     return events

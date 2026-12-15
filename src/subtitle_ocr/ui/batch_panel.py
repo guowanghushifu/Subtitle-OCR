@@ -57,7 +57,8 @@ class BatchQueuePanel(QtWidgets.QWidget):
 
         roi_opt = QtWidgets.QHBoxLayout()
         self.chk_shared_roi = QtWidgets.QCheckBox("所有视频共用当前字幕框比例")
-        self.chk_shared_roi.setChecked(True)
+        self.chk_shared_roi.setChecked(False)
+        self.chk_shared_roi.setToolTip("默认优先使用独立框、该片已保存的框，其余逐片自动检测主字幕")
         self.btn_assign_roi = QtWidgets.QPushButton("保存当前框选给选中项")
         self.btn_assign_roi.setEnabled(False)
         self.btn_assign_roi.setToolTip("关闭共用框选后，可为单个视频绑定独立字幕框")
@@ -176,6 +177,10 @@ class BatchQueuePanel(QtWidgets.QWidget):
         item.progress = progress
         item.error_message = error_message
 
+        output = self.table.item(index, self.COL_OUTPUT)
+        if output is not None:
+            output.setText(item.output_srt_path.name)
+            output.setToolTip(str(item.output_srt_path))
         status_item = self.table.item(index, self.COL_STATUS)
         prog_item = self.table.item(index, self.COL_PROGRESS)
         if status_item is not None:

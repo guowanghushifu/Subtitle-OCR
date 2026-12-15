@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
+from itertools import count
 from pathlib import Path
 
+from ..file_io import write_text_atomic
 from ..models import RoiRole, SubtitleEntry
 
 TOP_NOTE_SRT_POSITION_TAG = r"{\an8}"
@@ -175,9 +177,18 @@ def entries_to_srt(entries: Sequence[SubtitleEntry]) -> str:
 
 def write_srt(entries: Sequence[SubtitleEntry], output_path: Path) -> Path:
     """Write standard UTF-8 SRT (without BOM) atomically."""
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+    return write_text_atomic(output_path, entries_to_srt(entries))
+
+
+def write_batch_srt(entries: Sequence[SubtitleEntry], output_path: Path) -> Path:
+    """Leave existing subtitles untouched, including concurrent batch exports."""
     content = entries_to_srt(entries)
-    tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
-    tmp_path.write_text(content, encoding="utf-8")
-    tmp_path.replace(output_path)
-    return output_path
+    for index in count():
+        extra = "" if index == 0 else ".ocr" if index == 1 else f".ocr.{index}"
+        target = output_path.with_name(f"{output_path.stem}{extra}{output_path.suffix}")
+        try:
+            return write_text_atomic(target, content, overwrite=False)
+        except FileExistsError as exc:
+            # A non-directory parent or temporary-file failure is not a collision.
+            if not exc.filename or Path(exc.filename2 or exc.filename) != target:
+                raise

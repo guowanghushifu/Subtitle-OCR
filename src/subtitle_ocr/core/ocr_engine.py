@@ -25,15 +25,6 @@ from ..constants import (
     OCR_MODEL_VARIANTS,
 )
 from ..models import resolve_cpu_threads
-from .box_filter import (
-    BoxFeature,
-    BoxVisualStats,
-    extract_box_features,
-    extract_box_visual_stats,
-    group_items_into_lines,
-    is_cjk_char,
-    join_same_line_segments,
-)
 from .coreml_static import (
     REC_IMG_HEIGHT,
     REC_WIDTH_BUCKETS,
@@ -46,16 +37,20 @@ from .coreml_static import (
     decode_ctc_with_spaces,
     is_metal_gpu_available,
     normalize_rec_crop_bgr,
-    postprocess_det_map as _postprocess_det_map,
-    prepare_det_item as _prepare_det_item,
     preprocess_rec_chw,
     select_rec_width_bucket,
 )
+from .coreml_static import postprocess_det_map as _postprocess_det_map
+from .coreml_static import prepare_det_item as _prepare_det_item
+from .line_layout import render_lines
+from .measurements import (
+    BoxFeature,
+    BoxVisualStats,
+    extract_box_features,
+    extract_box_visual_stats,
+)
 
 _logger = logging.getLogger(__name__)
-
-_is_cjk_char = is_cjk_char
-_join_same_line_segments = join_same_line_segments
 
 
 def group_boxes_reading_order(
@@ -81,28 +76,7 @@ def group_boxes_reading_order(
         y2 = float(np.max(pts[:, 1]))
         items.append((x1, y1, x2, y2, (cleaned, conf)))
 
-    if not items:
-        return "", 0.0
-
-    lines = group_items_into_lines(items)
-    rendered_lines: list[str] = []
-    confs: list[float] = []
-    for line in lines:
-        line_text = join_same_line_segments(
-            [(x[0], x[2], max(1.0, x[3] - x[1]), x[4][0]) for x in line]
-        )
-        if line_text:
-            rendered_lines.append(line_text)
-            confs.extend(x[4][1] for x in line)
-
-    if not rendered_lines:
-        return "", 0.0
-
-    mean_conf = float(sum(confs) / len(confs))
-    if mean_conf < min_confidence:
-        return "", 0.0
-
-    return "\n".join(rendered_lines), mean_conf
+    return render_lines(items)
 
 
 class OcrEngine:
@@ -136,16 +110,6 @@ class OcrEngine:
     def supports_async_gpu_pipeline(self) -> bool:
         """Return True when batched static CoreML runner can run 3-stage async GPU pipeline."""
         return self._static_coreml is not None
-
-    @property
-    def supports_v3_pipeline(self) -> bool:
-        """Support per-observation batch recognition and aligned probability fusion."""
-        return True
-
-    @property
-    def supports_v2_pipeline(self) -> bool:
-        """Return True for V2 decoupled detection + probability-fusion pipeline support."""
-        return True
 
     @property
     def det_gpu_workers(self) -> int:
@@ -236,20 +200,28 @@ class OcrEngine:
         pred_single: np.ndarray,
         item: PreparedDetItem,
         prob_map_size: tuple[int, int] = (32, 192),
+        *,
+        lightweight: bool = False,
     ) -> DetPostResult:
         """Run thread-safe DBNet postprocessing and downsampled prob-map generation."""
         if self._static_coreml is not None:
             return self._static_coreml.postprocess_det_map(
-                pred_single, item, prob_map_size=prob_map_size
+                pred_single, item, prob_map_size=prob_map_size, lightweight=lightweight
             )
         return _postprocess_det_map(
-            self._get_cpu_db_post(), pred_single, item, prob_map_size=prob_map_size
+            self._get_cpu_db_post(),
+            pred_single,
+            item,
+            prob_map_size=prob_map_size,
+            lightweight=lightweight,
         )
 
     def detect_frame_raw(
         self,
         image_bgr: np.ndarray,
         prob_map_size: tuple[int, int] = (32, 192),
+        *,
+        lightweight: bool = False,
     ) -> DetPostResult:
         """Detect text boxes, visual stats, and downsampled prob map for one BGR ROI."""
         pm_h = max(1, int(prob_map_size[0]))
@@ -279,7 +251,9 @@ class OcrEngine:
             bt = np.zeros((bs, 3, item.bucket_h, item.bucket_w), dtype=np.float32)
             bt[0] = item.tensor_chw
             pred = self.run_det_tensor(item.bucket_h, item.bucket_w, bt, worker_idx=0)
-            return self.postprocess_det_map(pred[0:1], item, prob_map_size=(pm_h, pm_w))
+            return self.postprocess_det_map(
+                pred[0:1], item, prob_map_size=(pm_h, pm_w), lightweight=lightweight
+            )
 
         try:
             pred = self.run_det_tensor(
@@ -288,7 +262,9 @@ class OcrEngine:
                 item.tensor_chw[np.newaxis, ...],
                 worker_idx=0,
             )
-            return self.postprocess_det_map(pred[0:1], item, prob_map_size=(pm_h, pm_w))
+            return self.postprocess_det_map(
+                pred[0:1], item, prob_map_size=(pm_h, pm_w), lightweight=lightweight
+            )
         except Exception:
             _logger.exception("CPU run_det_tensor fallback triggered in detect_frame_raw")
             assert self._engine is not None
@@ -320,14 +296,12 @@ class OcrEngine:
                 if (bx2 - bx1) < 1.0 or (by2 - by1) < 1.0:
                     continue
                 boxes.append(pts)
-                visuals.append(extract_box_visual_stats(image_bgr, bx1, by1, bx2, by2))
+                visuals.append(
+                    extract_box_visual_stats(image_bgr, bx1, by1, bx2, by2, lightweight=lightweight)
+                )
                 cv2.fillPoly(mask, [np.rint(pts).astype(np.int32)], 255)
-            interp = (
-                cv2.INTER_AREA if (ori_h >= pm_h and ori_w >= pm_w) else cv2.INTER_LINEAR
-            )
-            prob_map_u8 = cv2.resize(mask, (pm_w, pm_h), interpolation=interp).astype(
-                np.uint8
-            )
+            interp = cv2.INTER_AREA if (ori_h >= pm_h and ori_w >= pm_w) else cv2.INTER_LINEAR
+            prob_map_u8 = cv2.resize(mask, (pm_w, pm_h), interpolation=interp).astype(np.uint8)
             return DetPostResult(
                 ori_h=ori_h,
                 ori_w=ori_w,

@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 
 from ..models import RoiRole
-from .box_filter import DetBox
+from .measurements import DetBox
 
 _DEFAULT_GRAD_SIZE: tuple[int, int] = (48, 384)
 _DEFAULT_TEMPLATE_SIZE: tuple[int, int] = (56, 768)
@@ -54,7 +54,7 @@ class ContinuityResult:
 
 @dataclass(slots=True)
 class VisualSubtitleEvent:
-    """Coarse visual subtitle event produced from consecutive matching VisualFrameRecords."""
+    """Timed event with evidence for local boundary measurement and readout."""
 
     role: RoiRole
     event_idx: int

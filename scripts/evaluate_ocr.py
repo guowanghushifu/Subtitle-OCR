@@ -6,6 +6,7 @@ from pathlib import Path
 from time import perf_counter
 
 from subtitle_ocr.core import OcrEngine, SubtitleOcrPipeline, find_ffmpeg, probe_video
+from subtitle_ocr.core.roi_detector import detect_main_subtitle_roi
 from subtitle_ocr.models import NormalizedRect, OcrSettings, RoiRole
 
 
@@ -52,6 +53,11 @@ def main():
     parser.add_argument("--clips", type=int, nargs="+")
     parser.add_argument("--cpu", action="store_true")
     parser.add_argument(
+        "--auto-roi",
+        action="store_true",
+        help="Detect the main ROI once per source, using the same detector as the GUI.",
+    )
+    parser.add_argument(
         "--context",
         type=float,
         default=0,
@@ -67,6 +73,7 @@ def main():
     pipe = SubtitleOcrPipeline(model, ff)
     print(model.active_backend, model.model_variant, flush=True)
     report = []
+    locations = {}
     for i, (name, start, end, fps, truth, *custom) in enumerate(
         json.loads(args.gold.read_text(encoding="utf8"))
     ):
@@ -79,16 +86,32 @@ def main():
         if abs(meta.fps - fps) > 0.001 or meta.duration_sec < end:
             raise ValueError(f"Wrong video edition: {video}")
         lo, hi = max(0, start - args.context), min(meta.duration_sec, end + args.context)
+        if args.auto_roi:
+            if video not in locations:
+                t0 = perf_counter()
+                result = detect_main_subtitle_roi(video, ff, model, meta=meta)
+                locations[video] = result.rect if result.detected else None
+                print(
+                    name,
+                    "auto ROI",
+                    locations[video],
+                    result.reason,
+                    round(perf_counter() - t0, 2),
+                    flush=True,
+                )
+            roi = locations[video]
+        else:
+            roi = NormalizedRect(*(custom[0] if custom else (0.05, 0.80, 0.90, 0.18)))
         for hz in (5, 10):
             t0 = perf_counter()
-            entries = pipe.run(
-                video,
-                {
-                    RoiRole.MAIN: NormalizedRect(
-                        *(custom[0] if custom else (0.05, 0.80, 0.90, 0.18))
-                    )
-                },
-                OcrSettings(sample_fps=hz, start_sec=lo, end_sec=hi, use_gpu=not args.cpu),
+            entries = (
+                []
+                if roi is None
+                else pipe.run(
+                    video,
+                    {RoiRole.MAIN: roi},
+                    OcrSettings(sample_fps=hz, start_sec=lo, end_sec=hi, use_gpu=not args.cpu),
+                )
             )
             elapsed = round(perf_counter() - t0, 2)
             rows = [
@@ -101,10 +124,14 @@ def main():
                 if e.end_sec > start + 1e-6 and e.start_sec < end - 1e-6
             ]
             matches, errors = evaluate(truth, rows, fps)
+            if roi is None:
+                errors.append(["roi_failed", name])
             print(i, hz, elapsed, len(matches), len(truth), errors, flush=True)
             report.append(
                 {
                     "clip": i,
+                    "roi": roi.to_dict() if roi else None,
+                    "auto_roi": args.auto_roi,
                     "hz": hz,
                     "backend": model.active_backend,
                     "seconds": elapsed,
@@ -135,6 +162,7 @@ def main():
                 "exact": sum(m["exact"] for m in matches),
                 "short": sum(m["short"] for m in matches),
                 "mae_ms": round(sum(delta) / len(delta), 2) if delta else None,
+                "max_error_ms": max(delta, default=None),
                 "seconds": round(sum(c["seconds"] for c in clips), 2),
             },
         )

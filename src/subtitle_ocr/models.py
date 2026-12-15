@@ -27,7 +27,7 @@ def normalize_stage1_sample_fps(value: Any) -> float:
     """Snap persisted or UI Stage-1 sample rate to a supported preset (5.0 or 10.0 fps)."""
     try:
         val = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return DEFAULT_STAGE1_SAMPLE_FPS
     if not math.isfinite(val) or val <= 0.0:
         return DEFAULT_STAGE1_SAMPLE_FPS
@@ -172,34 +172,35 @@ class OcrSettings:
 
     @classmethod
     def from_persisted_dict(cls, data: dict[str, Any] | None) -> "OcrSettings":
-        if not data:
-            return cls()
         defaults = cls()
-        variant = str(data.get("model_variant", defaults.model_variant)).lower()
-        if variant not in OCR_MODEL_VARIANTS:
-            variant = defaults.model_variant
-        min_conf = max(0.0, min(1.0, float(data.get("min_confidence", defaults.min_confidence))))
-        cpu_threads = max(0, min(32, int(data.get("cpu_threads", defaults.cpu_threads))))
+        if not isinstance(data, dict):
+            return defaults
+
+        def number(name: str) -> float:
+            fallback = getattr(defaults, name)
+            try:
+                value = float(data.get(name, fallback))
+            except (ValueError, TypeError, OverflowError):
+                return fallback
+            return value if math.isfinite(value) else fallback
+
+        def flag(name: str) -> bool:
+            value = data.get(name)
+            return value if isinstance(value, bool) else getattr(defaults, name)
+
+        variant = str(data.get("model_variant", "")).lower()
         return cls(
-            sample_fps=normalize_stage1_sample_fps(data.get("sample_fps", defaults.sample_fps)),
-            enable_boundary_refine=bool(
-                data.get("enable_boundary_refine", defaults.enable_boundary_refine)
-            ),
-            use_gpu=bool(data.get("use_gpu", defaults.use_gpu)),
-            model_variant=variant,
-            cpu_threads=cpu_threads,
-            min_confidence=min_conf,
-            similarity_threshold=float(
-                data.get("similarity_threshold", defaults.similarity_threshold)
-            ),
-            min_duration_sec=float(data.get("min_duration_sec", defaults.min_duration_sec)),
-            static_diff_threshold=float(
-                data.get("static_diff_threshold", defaults.static_diff_threshold)
-            ),
-            heartbeat_sec=float(data.get("heartbeat_sec", defaults.heartbeat_sec)),
-            filter_background_text=bool(
-                data.get("filter_background_text", defaults.filter_background_text)
-            ),
+            sample_fps=normalize_stage1_sample_fps(data.get("sample_fps")),
+            enable_boundary_refine=flag("enable_boundary_refine"),
+            use_gpu=flag("use_gpu"),
+            model_variant=variant if variant in OCR_MODEL_VARIANTS else defaults.model_variant,
+            cpu_threads=max(0, min(32, int(number("cpu_threads")))),
+            min_confidence=max(0.0, min(1.0, number("min_confidence"))),
+            similarity_threshold=max(0.0, min(1.0, number("similarity_threshold"))),
+            min_duration_sec=max(0.0, number("min_duration_sec")),
+            static_diff_threshold=number("static_diff_threshold"),
+            heartbeat_sec=number("heartbeat_sec"),
+            filter_background_text=flag("filter_background_text"),
         )
 
 
@@ -246,6 +247,7 @@ class BatchItem:
     error_message: str = ""
     custom_rois: dict[RoiRole, NormalizedRect] | None = None
     entries: list[SubtitleEntry] = field(default_factory=list)
+    result_rois: dict[RoiRole, NormalizedRect] | None = None
 
 
 def resolve_cpu_threads(cpu_threads: int) -> int:

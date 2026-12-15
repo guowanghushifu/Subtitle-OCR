@@ -22,7 +22,7 @@ from rapidocr.ch_ppocr_det.utils import DBPostProcess
 from rapidocr.ch_ppocr_rec.utils import CTCLabelDecode
 from rapidocr.utils.process_img import get_rotate_crop_image
 
-from .box_filter import (
+from .measurements import (
     BoxFeature,
     BoxVisualStats,
     build_box_feature,
@@ -432,6 +432,7 @@ def postprocess_det_map(
     pred_single: np.ndarray,
     item: PreparedDetItem,
     prob_map_size: tuple[int, int] = (32, 192),
+    *, lightweight: bool = False,
 ) -> DetPostResult:
     """Run thread-safe DBNet postprocessing, box stats extraction, and prob-map downsampling."""
     pred_arr = np.asarray(pred_single, dtype=np.float32)
@@ -482,7 +483,7 @@ def postprocess_det_map(
             by2 = float(np.max(mapped_box[:, 1]))
             if (bx2 - bx1) < 1.0 or (by2 - by1) < 1.0:
                 continue
-            visual = extract_box_visual_stats(ori_view, bx1, by1, bx2, by2)
+            visual = extract_box_visual_stats(ori_view, bx1, by1, bx2, by2, lightweight=lightweight)
             boxes.append(mapped_box)
             visuals.append(visual)
 
@@ -853,13 +854,14 @@ class StaticCoreMLRunner:
         pred_single: np.ndarray,
         item: PreparedDetItem,
         prob_map_size: tuple[int, int] = (32, 192),
+        *, lightweight: bool = False,
     ) -> DetPostResult:
         """Run thread-safe DBNet postprocessing and probability downsampling on CPU."""
         return postprocess_det_map(
             self._get_db_post(),
             pred_single,
             item,
-            prob_map_size=prob_map_size,
+            prob_map_size=prob_map_size, lightweight=lightweight,
         )
 
     def _ordered_rec_buckets(self, buckets: Iterable[int]) -> list[int]:

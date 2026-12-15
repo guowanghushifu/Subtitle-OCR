@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from subtitle_ocr.core.box_filter import BoxVisualStats, DetBox
+from subtitle_ocr.core.measurements import BoxVisualStats, DetBox
 from subtitle_ocr.core.ffmpeg import find_ffmpeg
 from subtitle_ocr.core.ocr_engine import OcrEngine
 from subtitle_ocr.core.roi_detector import (

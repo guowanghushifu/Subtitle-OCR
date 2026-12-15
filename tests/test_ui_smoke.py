@@ -2921,3 +2921,134 @@ def test_subtitle_overlay_syncs_and_scrolls_subtitle_table(
         assert not img.isNull()
 
     win.close()
+
+
+def test_per_video_batch_selection_and_safe_publication(qapp, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from subtitle_ocr.ui import worker
+    from subtitle_ocr.models import BatchItemStatus
+
+    monkeypatch.setattr("subtitle_ocr.config.get_app_config_dir", lambda: tmp_path / "cfg")
+    monkeypatch.setattr("subtitle_ocr.ui.main_window.find_ffmpeg", lambda *_: tmp_path / "ffmpeg")
+    win = MainWindow(check_ffmpeg_on_start=False)
+    sources = [tmp_path / name for name in ("a.mkv", "b.mp4", "b.mkv", "d.mp4")]
+    for path in sources:
+        path.touch()
+    (tmp_path / "b.srt").write_text("人工校对")
+    panel = win.batch_panel
+    assert panel.add_videos(sources) == len(sources)
+    assert not panel.use_shared_rois()
+    rects = [NormalizedRect(0.1, y, 0.8, 0.1) for y in (0.8, 0.7, 0.6)]
+    panel.item_at(0).custom_rois = {RoiRole.MAIN: rects[0]}
+    win.config.set_video_rois(sources[0], {RoiRole.MAIN: rects[2]})
+    win.config.set_video_rois(sources[1], {RoiRole.MAIN: rects[1]})
+    detected = []
+    used = []
+
+    def locate(**kwargs):
+        detected.append(kwargs["video_path"])
+        if detected[-1] == sources[-1]:
+            return AutoDetectRoiResult(False, reason="no band")
+        return AutoDetectRoiResult(True, rects[2])
+
+    def run(self, **kwargs):
+        used.append(kwargs["rois"][RoiRole.MAIN])
+        return [SubtitleEntry(RoiRole.MAIN, 1, 2, "输出")]
+
+    monkeypatch.setattr(worker, "detect_main_subtitle_roi", locate)
+    monkeypatch.setattr(worker.SubtitleOcrPipeline, "run", run)
+    monkeypatch.setattr(
+        win,
+        "_get_or_init_engine",
+        lambda *_: SimpleNamespace(model_display_name="model", active_backend="CPU"),
+    )
+    monkeypatch.setattr(worker.BatchOcrWorker, "start", worker.BatchOcrWorker.run)
+    win.start_batch_ocr()
+    assert detected == sources[2:] and used == rects
+    assert [it.result_rois[RoiRole.MAIN] for it in panel.items()[:3]] == rects
+    assert panel.item_at(3).status == BatchItemStatus.FAILED
+    assert not sources[3].with_suffix(".srt").exists()
+    assert (tmp_path / "b.srt").read_text() == "人工校对"
+    for i, name in enumerate(["a.srt", "b.ocr.srt", "b.ocr.2.srt"]):
+        assert panel.table.item(i, panel.COL_OUTPUT).text() == name
+        assert "输出" in (tmp_path / name).read_text()
+    win.close()
+
+
+def test_cancelled_ocr_preserves_proofreading(qapp, tmp_path, monkeypatch):
+    from subtitle_ocr.ui.worker import SingleOcrWorker
+
+    monkeypatch.setattr("subtitle_ocr.config.get_app_config_dir", lambda: tmp_path / "cfg")
+    monkeypatch.setattr("subtitle_ocr.ui.main_window.find_ffmpeg", lambda *_: tmp_path / "ffmpeg")
+    win = MainWindow(check_ffmpeg_on_start=False)
+    win._current_meta = VideoMeta(tmp_path / "film.mp4", 1280, 720, 25.0, 10.0)
+    entry = SubtitleEntry(RoiRole.MAIN, 1.0, 2.0, "已校对")
+    win.subtitle_table.set_entries([entry])
+    win.player_widget.set_completed_subtitles([entry])
+    win._last_imported_srt_path = tmp_path / "old.srt"
+    monkeypatch.setattr(SingleOcrWorker, "start", lambda self: None)
+    monkeypatch.setattr(QtWidgets.QMessageBox, "critical", lambda *_: None)
+    for failed in (True, False):
+        win.start_single_ocr()
+        assert not win.subtitle_table.isEnabled()
+        if failed:
+            win._single_worker.failed.emit("test")
+        else:
+            win._single_worker.cancelled.emit()
+        assert win.subtitle_table.isEnabled()
+        assert win.subtitle_table.entries() == [entry]
+        assert win._last_imported_srt_path == tmp_path / "old.srt"
+        assert win.player_widget.has_completed_subtitles()
+    win.close()
+
+
+def test_config_damage_is_local(tmp_path):
+    cfg = AppConfig()
+    path = tmp_path / "film.mkv"
+    cfg.set_video_rois(path, {RoiRole.MAIN: NormalizedRect(0.1, 0.4, 0.8, 0.1)})
+    raw = cfg.to_dict()
+    raw["ocr_settings"].update(min_confidence="bad", cpu_threads=None, sample_fps=10, use_gpu=False)
+    raw["config_version"] = "invalid"
+    recovered = AppConfig.from_dict(raw)
+    assert recovered.get_video_rois(path) == cfg.get_video_rois(path)
+    assert recovered.ocr_settings.sample_fps == 10 and not recovered.ocr_settings.use_gpu
+    assert recovered.ocr_settings.min_confidence == 0.95
+
+
+def test_concurrent_batch_writes_never_replace_subtitles(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from subtitle_ocr.core.srt import write_batch_srt
+
+    path = tmp_path / "film.srt"
+    path.write_text("old")
+
+    def export(i):
+        return write_batch_srt([SubtitleEntry(RoiRole.MAIN, 1.0, 2.0, str(i))], path)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(export, range(6)))
+    assert len(set(results)) == 6
+    assert path.read_text() == "old"
+    assert all(p.read_text().endswith(f"\n{i}\n") for i, p in enumerate(results))
+    assert len(list(tmp_path.iterdir())) == 7
+    with pytest.raises(OSError):
+        write_batch_srt([], path / "bad.srt")
+
+
+def test_close_defers_until_worker_stops(qapp, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("subtitle_ocr.config.get_app_config_dir", lambda: tmp_path / "cfg")
+    win = MainWindow(check_ffmpeg_on_start=False)
+    pending = []
+    cancelled = []
+    win._single_worker = SimpleNamespace(
+        isRunning=lambda: True, cancel=lambda: cancelled.append(True)
+    )
+    monkeypatch.setattr(QtCore.QTimer, "singleShot", lambda ms, callback: pending.append(callback))
+    event = QtGui.QCloseEvent()
+    win.closeEvent(event)
+    assert not event.isAccepted()
+    assert cancelled and pending
+    win._single_worker = None
+    assert pending[-1]() is True

@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from subtitle_ocr.core.box_filter import DetBox, BoxVisualStats, build_det_box, extract_box_visual_stats
+from subtitle_ocr.core.measurements import DetBox, build_det_box, extract_box_visual_stats
 from subtitle_ocr.core.visual_tracker import (
     VisualFrameRecord,
     _sample_interior_timestamps,

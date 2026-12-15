@@ -19,6 +19,7 @@ from .constants import (
     MODEL_VARIANT_DIRS,
     OCR_MODEL_VARIANTS,
 )
+from .file_io import write_text_atomic
 from .models import (
     NormalizedRect,
     OcrSettings,
@@ -188,7 +189,10 @@ class AppConfig:
             if len(video_rois) > MAX_REMEMBERED_VIDEO_ROIS:
                 video_rois = dict(list(video_rois.items())[-MAX_REMEMBERED_VIDEO_ROIS:])
 
-        raw_ver = int(data.get("config_version", 1) or 1)
+        try:
+            raw_ver = int(data.get("config_version", 1) or 1)
+        except (TypeError, ValueError, OverflowError):
+            raw_ver = cls().config_version
         ocr_settings = OcrSettings.from_persisted_dict(data.get("ocr_settings"))
         if raw_ver < 2:
             if ocr_settings.sample_fps == 3.0:
@@ -259,11 +263,4 @@ def load_config(path: Path | None = None) -> AppConfig:
 
 def save_config(config: AppConfig, path: Path | None = None) -> Path:
     cfg_path = path or get_config_path()
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = cfg_path.with_suffix(".json.tmp")
-    tmp_path.write_text(
-        json.dumps(config.to_dict(), indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
-    tmp_path.replace(cfg_path)
-    return cfg_path
+    return write_text_atomic(cfg_path, json.dumps(config.to_dict(), indent=2, ensure_ascii=False) + "\n")

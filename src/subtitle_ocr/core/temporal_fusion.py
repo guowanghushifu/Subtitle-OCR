@@ -11,8 +11,8 @@ from typing import Any, Protocol
 import cv2
 import numpy as np
 
-from .box_filter import group_items_into_lines
 from .coreml_static import REC_IMG_HEIGHT, _is_cjk_or_kana, decode_ctc_with_spaces
+from .line_layout import group_items_into_lines
 from .text_merger import normalize_for_compare
 
 
