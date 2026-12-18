@@ -81,6 +81,8 @@ def detect_samples(
     hdr_lut: np.ndarray | None,
     cancel_event: threading.Event | None,
     on_progress: ProgressCallback | None,
+    *,
+    frames: Callable[[_CombinedStopEvent], Iterator] | None = None,
 ) -> dict[RoiRole, list[Sample]] | None:
     cpu_cores = os.cpu_count() or 4
     n_prep = min(4, max(2, cpu_cores // 3))
@@ -167,7 +169,7 @@ def detect_samples(
 
     def _decode_worker() -> None:
         try:
-            for global_idx, ts, role_frames in stream_roi_frames_sharded(
+            stream = frames(stream_cancel) if frames else stream_roi_frames_sharded(
                 video_path=video_path,
                 roi_pixel_rects=pixel_rects,
                 sample_fps=settings.sample_fps,
@@ -175,10 +177,11 @@ def detect_samples(
                 start_sec=safe_start,
                 end_sec=safe_end,
                 duration_sec=meta.duration_sec,
-                cancel_event=stream_cancel,  # type: ignore[arg-type]
+                cancel_event=stream_cancel,
                 hdr_lut=hdr_lut,
                 ordered=False,
-            ):
+            )
+            for global_idx, ts, role_frames in stream:
                 if _should_stop():
                     break
                 for role, frame_bgr in role_frames.items():

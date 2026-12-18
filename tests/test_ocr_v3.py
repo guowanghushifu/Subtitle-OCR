@@ -148,7 +148,9 @@ def test_short_cue_only_visible_on_added_ticks(tmp_path):
     assert proc.wait() == 0
     pipe = SubtitleOcrPipeline(OcrEngine(use_gpu=False), ff)
     roi = {RoiRole.MAIN: NormalizedRect(0.05, 0.7, 0.9, 0.28)}
-    assert not pipe.run(video, roi, OcrSettings(sample_fps=5))
+    (recovered,) = pipe.run(video, roi, OcrSettings(sample_fps=5))
+    assert recovered.text == "GO"
+    assert pipe.stats.primary == 5 and pipe.stats.transient > 0
     (entry,) = pipe.run(video, roi, OcrSettings(sample_fps=10))
     assert entry.text == "GO"
     assert entry.start_sec == pytest.approx(0.16, abs=0.041)
@@ -443,9 +445,7 @@ def test_motion_associates_same_word_at_two_screen_positions():
 
     fixed = [reading("Go", 0.5, 0.6) for _ in range(7)]
     moving = [reading("Go", x, 0.3) for x in (0.2, 0.3, 0.4, 0.5, 0.4, 0.3, 0.2)]
-    samples = [
-        Sample(i, i / 10, [fixed[i], moving[i]][:: 1 if i % 2 else -1]) for i in range(7)
-    ]
+    samples = [Sample(i, i / 10, [fixed[i], moving[i]][:: 1 if i % 2 else -1]) for i in range(7)]
     assert _motion(samples) == (set(moving), set(fixed))
 
 
@@ -591,8 +591,7 @@ def test_overlay_cannot_erase_observed_blanks_without_reading_the_frames(monkeyp
 
     role = RoiRole.MAIN
     samples = [
-        Sample(i, i / 5, [reading("Hi", 0.5, 0.5)] if 5 <= i <= 10 else [])
-        for i in range(16)
+        Sample(i, i / 5, [reading("Hi", 0.5, 0.5)] if 5 <= i <= 10 else []) for i in range(16)
     ]
     events = infer_events(role, samples, [s.readings for s in samples], 5, 0, 3.2)
     (event,) = events
@@ -627,3 +626,367 @@ def test_overlay_cannot_erase_observed_blanks_without_reading_the_frames(monkeyp
     assert (event.start_sec, event.end_sec) == original
     assert {a.mode for a in pending} == {"appear", "disappear"}
     assert all(a.old_margin == 0 and a.crops_per_frame for a in pending)
+
+
+@pytest.mark.parametrize("rate", [10, 20])
+def test_seek_matches_sequential_at_nonzero_origin(tmp_path, rate):
+    from subtitle_ocr.core.adaptive import ScanStats, _supplement
+
+    ff = find_ffmpeg()
+    assert ff
+    video = tmp_path / "ticks.mp4"
+    subprocess.run(
+        [
+            str(ff),
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=320x180:r=24000/1001:d=7",
+            "-c:v",
+            "libx264",
+            str(video),
+        ],
+        check=True,
+    )
+    rects = {RoiRole.MAIN: (17, 81, 260, 80), RoiRole.TOP_NOTE: (6, 0, 180, 60)}
+    start, end = 0.371, 6.29
+
+    def stream(hz, lo, hi, ordered, shards=2):
+        return stream_roi_frames_sharded(
+            video,
+            rects,
+            hz,
+            ff,
+            lo,
+            hi,
+            min_shard_span_sec=1.0,
+            max_shards=shards,
+            use_hwaccel=False,
+            ordered=ordered,
+        )
+
+    full = list(stream(rate, start, end, True, 1))
+    shards = list(stream(rate, start, end, True))
+    targets = {RoiRole.MAIN: {4, rate * 4 + 3, rate * 5 + 5}, RoiRole.TOP_NOTE: {4, rate * 5 + 5}}
+    stats = ScanStats()
+    extra = list(_supplement(stream, targets, rate, start, end, stats))
+    assert stats.supplemental == 5 and len(extra) == 3
+    assert len(shards) == len(full)
+    for i, t, images in extra + shards:
+        assert t == pytest.approx(full[i][1])
+        for role, im in images.items():
+            np.testing.assert_array_equal(im, full[i][2][role], err_msg=f"tick {i}")
+
+
+def test_ten_bit_odd_origin_matches_aligned_parent(tmp_path):
+    ff = find_ffmpeg()
+    assert ff
+    video = tmp_path / "color.mkv"
+    subprocess.run(
+        [
+            str(ff),
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=640x360:r=25:d=0.4",
+            "-pix_fmt",
+            "yuv420p10le",
+            "-c:v",
+            "ffv1",
+            str(video),
+        ],
+        check=True,
+    )
+    rects = {RoiRole.MAIN: (21, 33, 399, 199), RoiRole.TOP_NOTE: (20, 32, 400, 200)}
+    frames = list(stream_roi_frames_sharded(video, rects, 10, ff, use_hwaccel=False))
+    assert len(frames) == 4
+    for _, _, images in frames:
+        np.testing.assert_array_equal(images[RoiRole.MAIN], images[RoiRole.TOP_NOTE][1:, 1:])
+
+
+def test_companion_requires_visible_strokes_and_cannot_vote_twice():
+    from subtitle_ocr.core.timeline import complete_rows, infer_events
+
+    a, b = reading("A", 0.5, 0.3), reading("B", 0.5, 0.8)
+    b.edges = np.arange(40000, 40060, dtype=np.uint16)
+    mask = np.zeros(768 * 72, np.uint8)
+    mask[b.edges] = 1
+    raw = [[a, b], [a], [a]]
+    samples = [
+        Sample(i, i / 5, row, np.packbits(mask if i < 2 else mask * 0)) for i, row in enumerate(raw)
+    ]
+    obs = complete_rows(samples, raw)
+    assert obs[0].key == obs[1].key != obs[2].key
+    events = infer_events(
+        RoiRole.MAIN, samples, raw, 5, 0, 0.6, observations=obs, path=[o.key for o in obs]
+    )
+    assert [len(e.readings) for e in events] == [1, 1]
+
+
+def test_bursts_cannot_outvote_a_verified_margin():
+    for count in (3, 15, 60):
+        assert transcript([("am here", 0.99)] * count, "I am here", 0.98, True)[0] == "I am here"
+
+
+def test_alternating_layouts_and_unequal_columns():
+    samples = []
+    for i in range(12):
+        a = reading(str(i // 2) + " hello there", 0.5 if i < 6 else 0.72, 0.5, 0.23)
+        samples.append(
+            Sample(i, i / 5, [reading("tag", 0.25, 0.5), a, reading("bug", 0.95, 0.5, 0.04)])
+        )
+    rows = dialogue_rows(samples, RoiRole.MAIN, 5, True, 3)
+    assert rows == [[s.readings[1]] for s in samples]
+
+
+def test_recovery_of_contaminated_crop_requires_persistent_core():
+    from subtitle_ocr.core.candidates import Layout, _recover_expansions
+
+    samples = []
+    for i in range(3):
+        word = reading("noisy", 0.44, 0.4, 0.22) if i == 1 else reading("X", 0.5, 0.4)
+        word.edges = np.arange(i * 5, i * 5 + 40)
+        samples.append(Sample(i, 0.2 * i, [word, reading("companion", 0.5, 0.8)]))
+    fixed = {s.readings[1] for s in samples}
+    bad = samples[1].readings[0]
+
+    def recover():
+        return _recover_expansions(samples, Layout("cx", 0.5, 0.1, 200), fixed, set())
+
+    assert recover()[bad].inferred and recover()[bad].text == "X"
+    bad.edges += 100
+    assert not recover()
+    bad.edges -= 100
+    samples[1].readings[1].text = "changed"
+    assert not recover()
+
+
+def test_mixed_time_axis_and_single_row_switch():
+    from subtitle_ocr.core.timeline import solve
+
+    a, b = evidence("10:00", "Start"), evidence("10:00", "Stop")
+    times = [0.1, 0.3, 0.5, 0.55, 0.6, 0.65, 0.7, 0.8, 0.9, 1.1]
+    obs = [a if t < 0.6 else b for t in times]
+    path = solve(obs, times, 0, 1.2, [a.key] * len(times))
+    assert path.states == [o.key for o in obs]
+    assert all(m >= 0 for m in path.margins)
+    assert all(alt != state for alt, state in zip(path.alternatives, path.states))
+
+
+@pytest.mark.parametrize("hz", [5, 10])
+def test_low_rate_source_does_not_multiply_exposures(monkeypatch, tmp_path, hz):
+    from subtitle_ocr.core import adaptive
+    from subtitle_ocr.models import VideoMeta
+
+    role = RoiRole.MAIN
+    meta = VideoMeta(tmp_path / "video.mp4", 200, 100, 3.0, 2.0)
+
+    def frames(path, rects, rate, *args, **kwargs):
+        assert rate == meta.fps
+        for i in range(6):
+            yield i, i / rate, {role: None}
+
+    def detect(*args, frames):
+        return {role: [Sample(i, t, []) for i, t, _ in frames(None)]}
+
+    monkeypatch.setattr(adaptive, "stream_roi_frames_sharded", frames)
+    monkeypatch.setattr(adaptive.scan, "detect_samples", detect)
+    stats = adaptive.ScanStats()
+    result = adaptive.scan_video(
+        None,
+        tmp_path,
+        meta.path,
+        meta,
+        {role: (0, 0, 200, 100)},
+        OcrSettings(sample_fps=hz),
+        0,
+        2,
+        None,
+        None,
+        None,
+        stats,
+    )
+    assert stats.primary == 6 and stats.supplemental == 0
+    assert [s.timestamp_sec for s in result[role].samples] == [i / 3 for i in range(6)]
+
+
+def test_refinement_adds_only_missing_ticks_without_diluting_short_cue():
+    from subtitle_ocr.core import adaptive
+
+    role = RoiRole.MAIN
+    samples = [
+        Sample(i, 2.3 + i / 10, [reading("Yes", 0.5, 0.5)] if i == 3 else [])
+        for i in [0, 1, 3, 5, 7, 9]
+    ]
+    settings = OcrSettings()
+    primary = adaptive.estimate(samples, role, settings, 12, 2.3, 3.3)
+    targets = adaptive.requests(primary, 2.3, 3.3, 10, adaptive.ScanStats())
+    assert {2, 4} <= targets <= {2, 4, 6, 8}
+    new = [Sample(i, 2.3 + i / 10, []) for i in targets]
+    all_samples = sorted(samples + new, key=lambda s: s.timestamp_sec)
+    refined = adaptive.estimate(all_samples, role, settings, 12, 2.3, 3.3, primary)
+    assert [s.frame_idx for s, state in zip(all_samples, refined.path.states) if state] == [3]
+
+
+def test_trace_replays_primary_detection_and_probe_without_video(tmp_path, monkeypatch):
+    import gzip
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from subtitle_ocr.core import adaptive
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from replay_ocr import Trace, replay, review_counts
+
+    role = RoiRole.MAIN
+    path = tmp_path / "sample.gz"
+    settings = OcrSettings(sample_fps=10, end_sec=1.0)
+    samples = [
+        Sample(i * 2, i / 10, [reading("Go", 0.5, 0.5)] if i == 4 else []) for i in range(10)
+    ]
+    base = adaptive.estimate(samples, role, settings, 1.0, 0, 1.0)
+    with gzip.open(path, "wt", encoding="utf8") as stream:
+        trace = Trace(
+            stream, settings, SimpleNamespace(duration_sec=1, fps=24), NormalizedRect(0, 0, 1, 1)
+        )
+        trace("initial", role=role, estimate=base, triggers=[0, 4], target=20, ticks=[9])
+        trace("resolved", role=role, estimate=base)
+    stats = review_counts(path, ["test", 0, 1, 10, [[4, 5, "Go"]]])
+    assert stats["resolved_correct"] == 1 and stats["reviewed"] == [0]
+    report = replay(path)
+    assert not report["common"]["events"]
+    assert report["probes"]["samples"] == 7
+    assert report["adaptive"]["events"] == report["full"]["events"]
+    assert len(report["full"]["events"]) == 1
+
+
+def test_selective_sampling_cannot_change_the_global_alignment(monkeypatch, tmp_path):
+    from subtitle_ocr.core import adaptive
+    from subtitle_ocr.models import VideoMeta
+
+    role = RoiRole.MAIN
+    meta = VideoMeta(tmp_path / "video.mp4", 200, 100, 30, 3.0)
+    # Three centered lines of varying widths. Everything unusual selected
+    # for another look contains a right-anchored overlay in the middle.
+    initial = [
+        Sample(2 * i, i / 10, [reading(str(i // 10), 0.5, 0.5, (0.18, 0.40, 0.60)[i // 10])])
+        for i in range(30)
+    ]
+    extras = [
+        Sample(2 * i + 1, i / 10 + 0.05, [reading(f"overlay number {i // 2}", 0.73, 0.5, 0.48)])
+        for i in range(10, 20)
+    ]
+    passes = iter([initial, extras])
+    monkeypatch.setattr(
+        adaptive.scan, "detect_samples", lambda *args, **kwargs: {role: next(passes)}
+    )
+    monkeypatch.setattr(adaptive, "requests", lambda *args: {s.frame_idx for s in extras})
+    result = adaptive.scan_video(
+        None,
+        tmp_path,
+        meta.path,
+        meta,
+        {role: (0, 0, 200, 100)},
+        OcrSettings(sample_fps=10),
+        0,
+        3,
+        None,
+        None,
+        None,
+        adaptive.ScanStats(),
+    )
+    assert result[role].profiles[0].axis == "cx"
+    assert result[role].path.states[0] == ("0",)
+    assert result[role].path.states[-1] == ("2",)
+
+
+def test_phase_difference_alone_requests_new_source_frames():
+    from subtitle_ocr.core import adaptive
+
+    role = RoiRole.MAIN
+    dense = [
+        Sample(2 * i, i / 10, [reading("Hi", 0.5, 0.5)] if 4 <= i <= 9 else []) for i in range(16)
+    ]
+    settings = OcrSettings(sample_fps=10)
+    previous = adaptive.estimate(dense[1::2], role, settings, 2, 0, 1.6)
+    primary = adaptive.estimate(dense, role, settings, 2, 0, 1.6, previous)
+    stats = adaptive.ScanStats()
+    ticks = adaptive.requests(primary, 0, 1.6, 20, stats)
+    assert stats.reasons.get("phase")
+    assert ticks and all(k % 2 for k in ticks)
+
+
+def test_interleaved_shards_trigger_the_same_probes_per_role():
+    from subtitle_ocr.core.adaptive import ScanStats, probe_intervals
+
+    blank = np.zeros((48, 384, 3), np.uint8)
+    marked = blank.copy()
+    marked[10:30, 100:140:3] = 255
+
+    def selected(order):
+        frames = (
+            (
+                i,
+                i / 10,
+                {
+                    RoiRole.MAIN: marked if i == 6 else blank,
+                    RoiRole.TOP_NOTE: marked if i == 2 else blank,
+                },
+            )
+            for i in order
+        )
+        stats = ScanStats()
+        result = sorted((i, tuple(images)) for i, _, images in probe_intervals(frames, stats))
+        assert stats.primary == 10 and stats.probes == 12
+        return result
+
+    sequential = selected(range(11))
+    assert selected([6, 7, 0, 8, 1, 9, 2, 3, 4, 10, 5]) == sequential
+    assert (6, (RoiRole.MAIN,)) in sequential and (2, (RoiRole.TOP_NOTE,)) in sequential
+
+
+def test_cancel_stops_queued_supplement_seeks():
+    import threading
+    from subtitle_ocr.core.adaptive import ScanStats, _supplement
+
+    stop = threading.Event()
+    stats = ScanStats()
+
+    def stream(*args):
+        stop.set()
+        yield 0, 0.0, {RoiRole.MAIN: None}
+
+    list(_supplement(stream, {RoiRole.MAIN: {0, 100, 200}}, 10, 0, 30, stats, stop))
+    assert stats.windows == 1
+
+
+def test_a_missed_row_and_an_ocr_error_are_not_a_complete_replacement():
+    from subtitle_ocr.core.timeline import _line_distance
+
+    original = ("platformnumberfive", "five")
+    partial = ("platformnumberfve",)
+    other = ("noconnection",)
+    assert _line_distance(partial, original) < _line_distance(other, original)
+    assert _line_distance(original[::-1], original) >= _line_distance(other, original)
+    assert _line_distance(("five",), original) < _line_distance(partial, original)
+    for fps in (5, 10, 20):
+        obs = [evidence(*original)] * fps + [evidence(*partial)] + [evidence(*original)] * fps
+        assert all(k == original for k in infer_path(obs, fps))
+
+
+def test_path_costs_compare_both_hypotheses_on_the_same_evidence():
+    from subtitle_ocr.core.timeline import solve
+
+    a, b = evidence("A"), evidence("B")
+    obs = [a, a, b, b, a, a]
+    result = solve(obs, [0.1, 0.3, 0.4, 0.5, 0.6, 0.7], 0, 0.8, [a.key] * len(obs))
+    assert result.prior_cost is not None and result.cost < result.prior_cost
+    assert result.states == [o.key for o in obs]
+    assert (
+        solve(obs, [0.1, 0.3, 0.4, 0.5, 0.6, 0.7], 0, 0.8, [("unobserved",)] * len(obs)).prior_cost
+        is None
+    )

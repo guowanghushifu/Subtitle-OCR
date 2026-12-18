@@ -1,7 +1,12 @@
 """Run both presets against manually marked frame ranges, never exported SRTs."""
 
 import argparse
+import gzip
 import json
+import sys
+import unicodedata
+from contextlib import ExitStack
+from dataclasses import asdict
 from pathlib import Path
 from time import perf_counter
 
@@ -31,6 +36,7 @@ def evaluate(truth, results, fps):
         matches.append(
             {
                 "index": i,
+                "result": j,
                 "exact": actual == text,
                 "short": (b - a) / fps <= 0.5,
                 "start_ms": round(1000 * (x - a) / fps, 2),
@@ -43,20 +49,44 @@ def evaluate(truth, results, fps):
     return matches, errors
 
 
+def content_metrics(truth, results, matches):
+    """Separate fragments and merged spans from independent false alarms.
+
+    Use at least half the shorter interval to ignore small boundary jitter.
+    The primary one-to-one IoU metric is unchanged.
+    """
+    references = [0] * len(truth)
+    predictions = [0] * len(results)
+    for i, (a, b, _) in enumerate(truth):
+        for j, (x, y, _) in enumerate(results):
+            overlap = min(b, y) - max(a, x)
+            if overlap > 0 and 2 * overlap >= min(b - a, y - x):
+                references[i] += 1
+                predictions[j] += 1
+
+    def punctuation(text):
+        return "".join(c for c in text if unicodedata.category(c).startswith("P"))
+
+    pairs = [(truth[m["index"]][2], results[m["result"]][2]) for m in matches]
+    return {
+        "splits": sum(n > 1 for n in references),
+        "merges": sum(n > 1 for n in predictions),
+        "independent_extras": predictions.count(0),
+        "fewer_lines": sum(a.count("\n") > b.count("\n") for a, b in pairs),
+        "punctuation_mismatch": sum(punctuation(a) != punctuation(b) for a, b in pairs),
+    }
+
+
 def compare_presets(report):
     """Never let a new hit on one line offset a regression on another."""
     lost, gained, more_extras = [], [], []
     for low, high in zip(report[::2], report[1::2], strict=True):
         if low["clip"] != high["clip"] or (low["hz"], high["hz"]) != (5, 10):
             raise ValueError("Expected paired 5/10 fps results for each clip")
-        a, b = [
-            {m["index"] for m in clip["matches"] if m["exact"]} for clip in (low, high)
-        ]
+        a, b = [{m["index"] for m in clip["matches"] if m["exact"]} for clip in (low, high)]
         lost.extend((low["clip"], i) for i in sorted(a - b))
         gained.extend((high["clip"], i) for i in sorted(b - a))
-        small, large = [
-            sum(e[0] == "extra" for e in clip["errors"]) for clip in (low, high)
-        ]
+        small, large = [sum(e[0] == "extra" for e in clip["errors"]) for clip in (low, high)]
         if large > small:
             more_extras.append((high["clip"], large - small))
     return {"lost_exact": lost, "gained_exact": gained, "additional_extras": more_extras}
@@ -71,6 +101,7 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--clips", type=int, nargs="+")
     parser.add_argument("--cpu", action="store_true")
+    parser.add_argument("--hz", type=int, choices=[5, 10], help="Run a single preset.")
     parser.add_argument(
         "--auto-roi",
         action="store_true",
@@ -82,7 +113,24 @@ def main():
         default=0,
         help="Also process this many seconds on both sides. Only score marked frames.",
     )
+    parser.add_argument(
+        "--trace-dir", type=Path, help="Write compressed local OCR observations for replay."
+    )
+    parser.add_argument(
+        "--whole",
+        action="store_true",
+        help="Learn from the whole source before scoring marked windows.",
+    )
     args = parser.parse_args()
+    if args.output and args.output.resolve() == args.gold.resolve():
+        parser.error("Choose an output path separate from the annotations")
+    if args.trace_dir:
+        if __package__:
+            from .replay_ocr import Trace
+        else:
+            from replay_ocr import Trace
+
+        args.trace_dir.mkdir(parents=True, exist_ok=True)
     if args.context < 0:
         parser.error("context must be nonnegative")
     ff = find_ffmpeg()
@@ -91,20 +139,27 @@ def main():
     model = OcrEngine(use_gpu=not args.cpu)
     pipe = SubtitleOcrPipeline(model, ff)
     print(model.active_backend, model.model_variant, flush=True)
+    rates = (args.hz,) if args.hz else (5, 10)
     report = []
     locations = {}
+    cached = {}
     for i, (name, start, end, fps, truth, *custom) in enumerate(
         json.loads(args.gold.read_text(encoding="utf8"))
     ):
         if args.clips and i not in args.clips:
             continue
-        (video,) = [
+        videos = [
             p for p in args.directory.glob(name + "*") if p.suffix.lower() in {".mp4", ".mkv"}
         ]
+        if len(videos) != 1:
+            parser.error(f"Expected one video for {name!r}, found {len(videos)}")
+        video = videos[0]
         meta = probe_video(video, ff)
         if abs(meta.fps - fps) > 0.001 or meta.duration_sec < end:
             raise ValueError(f"Wrong video edition: {video}")
         lo, hi = max(0, start - args.context), min(meta.duration_sec, end + args.context)
+        if args.whole:
+            lo, hi = 0.0, meta.duration_sec
         if args.auto_roi:
             if video not in locations:
                 t0 = perf_counter()
@@ -121,17 +176,38 @@ def main():
             roi = locations[video]
         else:
             roi = NormalizedRect(*(custom[0] if custom else (0.05, 0.80, 0.90, 0.18)))
-        for hz in (5, 10):
+        for hz in rates:
             t0 = perf_counter()
-            entries = (
-                []
-                if roi is None
-                else pipe.run(
-                    video,
-                    {RoiRole.MAIN: roi},
-                    OcrSettings(sample_fps=hz, start_sec=lo, end_sec=hi, use_gpu=not args.cpu),
+            key = (video, hz, lo, hi, tuple(roi.to_dict().values()) if roi else None)
+            reused = key in cached
+            if reused:
+                entries, stats = cached[key]
+            elif roi is None:
+                entries, stats = [], {}
+            else:
+                settings = OcrSettings(
+                    sample_fps=hz, start_sec=lo, end_sec=hi, use_gpu=not args.cpu
                 )
-            )
+                with ExitStack() as stack:
+                    stream = None
+                    if args.trace_dir:
+                        trace = args.trace_dir / f"{i}-{hz}.jsonl.gz"
+                        stream = stack.enter_context(gzip.open(trace, "wt", encoding="utf8"))
+                    entries = pipe.run(
+                        video,
+                        {RoiRole.MAIN: roi},
+                        settings,
+                        diagnostic=Trace(stream, settings, meta, roi) if stream else None,
+                    )
+                stats = asdict(pipe.stats)
+                if args.whole:
+                    cached[key] = entries, stats
+            peak_mb = None
+            if sys.platform != "win32":
+                import resource
+
+                scale = 1024**2 if sys.platform == "darwin" else 1024
+                peak_mb = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / scale, 1)
             elapsed = round(perf_counter() - t0, 2)
             rows = [
                 [
@@ -154,7 +230,12 @@ def main():
                     "hz": hz,
                     "backend": model.active_backend,
                     "seconds": elapsed,
+                    "process_peak_mib": peak_mb,
+                    "sample_counts": stats if not reused else {},
+                    "reused": reused,
                     "window": [lo, hi],
+                    "scored": [start, end],
+                    "content": content_metrics(truth, rows, matches),
                     "total_entries": len(entries),
                     "gold": len(truth),
                     "short_gold": sum((b - a) / fps <= 0.5 for a, b, _ in truth),
@@ -169,14 +250,20 @@ def main():
                 )
     if not report:
         parser.error("no test clips selected")
-    for hz in (5, 10):
+    for hz in rates:
         clips = [c for c in report if c["hz"] == hz]
         matches = [m for c in clips for m in c["matches"]]
+        duration = sum(c["scored"][1] - c["scored"][0] for c in clips)
+        metrics = {k: sum(c["content"][k] for c in clips) for k in clips[0]["content"]}
         delta = [abs(m[k]) for m in matches for k in ("start_ms", "end_ms")]
         print(
             hz,
             {
                 "gold": sum(c["gold"] for c in clips),
+                **metrics,
+                "independent_extras_per_hour": round(
+                    metrics["independent_extras"] * 3600 / duration, 2
+                ),
                 "found": len(matches),
                 "missing": sum(c["gold"] for c in clips) - len(matches),
                 "roi_failed": sum(c["roi"] is None for c in clips),
@@ -188,10 +275,21 @@ def main():
                 "mae_ms": round(sum(delta) / len(delta), 2) if delta else None,
                 "max_error_ms": max(delta, default=None),
                 "seconds": round(sum(c["seconds"] for c in clips), 2),
+                "scans": {
+                    name: sum(c["sample_counts"].get(name, 0) for c in clips)
+                    for name in (
+                        "primary",
+                        "probes",
+                        "transient",
+                        "supplemental",
+                        "decisions_changed",
+                    )
+                },
             },
         )
 
-    print("10 fps vs 5 fps", compare_presets(report))
+    if not args.hz:
+        print("10 fps vs 5 fps", compare_presets(report))
     if any(c["errors"] for c in report):
         raise SystemExit(1)
 

@@ -426,11 +426,13 @@ def _hwaccel_args(use_hwaccel: bool) -> list[str]:
 
 def _sample_time(start: float, index: int, fps: float) -> float:
     # The odd 10 Hz ticks coincide with the centers of the 5 Hz cells.
-    phase = 0.0 if fps == 10.0 else 0.5
+    phase = 0.0 if fps in (10.0, 20.0) else 0.5
     return start + (index + phase) / fps
 
 
 def _sample_filter(fps: float) -> str:
+    if fps == 20.0:
+        return "fps=20:round=up:start_time=0"
     if fps not in (5.0, 10.0):
         return f"fps={fps:.6g}"
     # round=up picks the last frame at or before a tick. Decimate before
@@ -474,6 +476,19 @@ def _decoded_frames(
             _terminate_process(proc)
 
 
+def _crop_bgr(x: int, y: int, w: int, h: int) -> str:
+    """Crop subsampled YUV on its chroma grid, then trim in RGB.
+
+    Odd origins with crop:exact can address the wrong chroma samples on
+    hardware-decoded 4:2:0 surfaces. Keep the requested pixel coordinates.
+    """
+    dx, dy = x % 2, y % 2
+    outer = f"crop={w+dx}:{h+dy}:{x-dx}:{y-dy}:exact=1,format=bgr24"
+    if dx or dy:
+        return f"{outer},crop={w}:{h}:{dx}:{dy}:exact=1"
+    return outer
+
+
 def _stream_roi_frames_once(
     video_path: Path,
     roi_pixel_rects: dict[RoiRole, tuple[int, int, int, int]],
@@ -501,14 +516,15 @@ def _stream_roi_frames_once(
         span = limit - safe_start
         # FFmpeg rounds output -t to the nearest filter tick. Decode through
         # the final partial cell and enforce the half-open range below.
-        if fps_val in (5.0, 10.0):
-            span = math.ceil(span * 10 - 1e-8) / 10
+        if fps_val in (5.0, 10.0, 20.0):
+            grid = max(10, fps_val)
+            span = math.ceil(span * grid - 1e-8) / grid
         cmd.extend(["-t", f"{span:.6f}"])
 
     if len(roles) == 1:
         role = roles[0]
         x, y, w, h = roi_pixel_rects[role]
-        vf = f"{_sample_filter(fps_val)},crop={w}:{h}:{x}:{y}:exact=1"
+        vf = f"{_sample_filter(fps_val)},{_crop_bgr(x, y, w, h)}"
         cmd.extend(["-vf", vf])
         out_w, out_h = w, h
     elif len(roles) == 2:
@@ -519,8 +535,8 @@ def _stream_roi_frames_once(
         out_h = h0 + h1
         fc = (
             f"[0:v]{_sample_filter(fps_val)},split=2[v0][v1];"
-            f"[v0]crop={w0}:{h0}:{x0}:{y0}:exact=1,format=bgr24,pad={out_w}:{h0}:0:0[c0];"
-            f"[v1]crop={w1}:{h1}:{x1}:{y1}:exact=1,format=bgr24,pad={out_w}:{h1}:0:0[c1];"
+            f"[v0]{_crop_bgr(x0, y0, w0, h0)},pad={out_w}:{h0}:0:0[c0];"
+            f"[v1]{_crop_bgr(x1, y1, w1, h1)},pad={out_w}:{h1}:0:0[c1];"
             f"[c0][c1]vstack=inputs=2"
         )
         cmd.extend(["-filter_complex", fc])
@@ -752,8 +768,8 @@ def stream_roi_frames_sharded(
         total_steps,
     )
     # Start both rates' shards on the same 200 ms cells, including partial tails.
-    stride = 2 if fps_val == 10.0 else 1
-    cells = max(1, round(span_sec * 5)) if stride == 2 else total_steps
+    stride = {10.0: 2, 20.0: 4}.get(fps_val, 1)
+    cells = max(1, round(span_sec * 5)) if stride > 1 else total_steps
     n_shards = min(n_shards, cells)
     bounds = [stride * round(i * cells / n_shards) for i in range(n_shards + 1)]
 
@@ -782,7 +798,10 @@ def stream_roi_frames_sharded(
 
     def _run_shard(shard_idx: int, k_start: int, k_next: int | None) -> None:
         target_q = shard_queues[shard_idx] if ordered else shared_q
-        shard_start = safe_start + (k_start / fps_val)
+        # The fps filter uses the last frame at or before a tick. Seek one
+        # common cell earlier so a shard boundary cannot lose that frame.
+        preroll = stride if k_start and fps_val in (5, 10, 20) else 0
+        shard_start = safe_start + (k_start - preroll) / fps_val
         shard_end = (safe_start + (k_next / fps_val)) if k_next is not None else eff_end
         try:
             for j, (_ts_local, role_frames) in enumerate(
@@ -800,7 +819,9 @@ def stream_roi_frames_sharded(
             ):
                 if shard_cancel.is_set():
                     break
-                global_idx = k_start + j
+                if j < preroll:
+                    continue
+                global_idx = k_start + j - preroll
                 if k_next is not None and global_idx >= k_next:
                     break
                 ts = _sample_time(safe_start, global_idx, fps_val)
@@ -910,7 +931,7 @@ def extract_single_frame(
     if crop_rect is not None:
         x, y, w, h = crop_rect
         out_w, out_h = w, h
-        vf_args = ["-vf", f"crop={w}:{h}:{x}:{y}:exact=1"]
+        vf_args = ["-vf", _crop_bgr(x, y, w, h)]
     else:
         if frame_size is None:
             meta = probe_video(video_path, ffmpeg_path)
@@ -972,10 +993,10 @@ def extract_fast_keyframe_crop(
     x, y, w, h = crop_rect
     if output_size is not None and output_size != (w, h):
         out_w, out_h = max(1, int(output_size[0])), max(1, int(output_size[1]))
-        vf = f"crop={w}:{h}:{x}:{y}:exact=1,scale={out_w}:{out_h}"
+        vf = f"{_crop_bgr(x, y, w, h)},scale={out_w}:{out_h}"
     else:
         out_w, out_h = w, h
-        vf = f"crop={w}:{h}:{x}:{y}:exact=1"
+        vf = _crop_bgr(x, y, w, h)
 
     expected = out_w * out_h * 3
     cmd = [
@@ -1085,7 +1106,7 @@ def _extract_window_frames_once(
         "-t",
         f"{duration:.6f}",
         "-vf",
-        f"fps={target_fps:.12g}:start_time=0,crop={w}:{h}:{x}:{y}:exact=1",
+        f"fps={target_fps:.12g}:start_time=0,{_crop_bgr(x, y, w, h)}",
         "-an",
         "-sn",
         "-dn",

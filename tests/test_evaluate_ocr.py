@@ -26,3 +26,19 @@ def test_score_short_cues_exactly_and_report_each_preset_change(monkeypatch):
     }
     with pytest.raises(ValueError):
         compare_presets(report[::-1])
+
+
+def test_overlaps_separate_split_merge_and_background(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+    from scripts.evaluate_ocr import content_metrics, evaluate
+
+    truth = [[0, 30, "A!\na"], [30, 60, "B"], [60, 90, "C"]]
+    results = [[0, 20, "A"], [20, 30, "A"], [30, 90, "B"], [92, 100, "D"]]
+    matches, _ = evaluate(truth, results, 30)
+    assert content_metrics(truth, results, matches) == {
+        "splits": 1,
+        "merges": 1,
+        "independent_extras": 1,
+        "fewer_lines": 1,
+        "punctuation_mismatch": 1,
+    }

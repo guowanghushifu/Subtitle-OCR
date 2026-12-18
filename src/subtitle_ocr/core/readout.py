@@ -10,6 +10,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
+import cv2
 import numpy as np
 
 from ..models import OcrSettings, RoiRole, SubtitleEntry, VideoMeta
@@ -51,7 +52,7 @@ class _Retry:
     line: AlignedLineViews
     text: str
     confidence: float
-    hypothesis: SeparatorRetry | set[str]
+    hypothesis: SeparatorRetry | set[str] | None
     crops: list[np.ndarray]
     position: int = -1
 
@@ -94,6 +95,7 @@ def read_events(
     settings: OcrSettings,
     cancel_event: threading.Event | None,
     on_progress: ProgressCallback | None,
+    diagnostic=None,
 ) -> list[SubtitleEntry]:
     if on_progress:
         on_progress(0.75, "阶段3/3：去背景融合识别...")
@@ -109,11 +111,12 @@ def read_events(
     total_amb_crops = sum(len(fc) for amb in ambiguous_boundaries for fc in amb.crops_per_frame)
     total_crops = total_event_crops + total_amb_crops
     if total_crops == 0:
-        return []
+        return render(events_by_role, {}, settings, meta.duration_sec, diagnostic)
 
     character = engine.character_list
     processed_crops = 0
     decoded_lines: dict[tuple[RoiRole, int], list[tuple[ConsensusLineBox, str, float]]] = {}
+    confirmed: dict[tuple[RoiRole, int], set[int]] = {}
     amb_box_decoded: dict[tuple[int, int, int], tuple[str, float]] = {}
 
     # Group all lines and ambiguous boundary crops by width bucket so each Rec
@@ -192,6 +195,19 @@ def read_events(
                         suspected,
                         [shift_rec_crop_half_stride(c) for c in alv.views],
                     )
+                elif txt and alv.raw_view_frame_indices:
+                    # Re-sample a disputed reading at a different horizontal
+                    # scale. Synthetic views never count as additional frames.
+                    event = events_by_role[role][ev_idx]
+                    band = alv.line_box.band_idx
+                    lines = [text.splitlines() for text, _ in event.readings]
+                    if any(band < len(parts) and parts[band] != txt for parts in lines):
+                        raw = alv.views[alv.raw_view_offset:]
+                        crops = [
+                            cv2.resize(im, None, fx=1.2, fy=1, interpolation=cv2.INTER_CUBIC)
+                            for im in raw
+                        ]
+                        retry_info = _Retry(role, ev_idx, alv, txt, conf, None, crops)
             finally:
                 alv.views.clear()
             out_lines.append((role, ev_idx, alv.line_box, txt, conf, retry_info))
@@ -245,6 +261,18 @@ def read_events(
     bs_fn = getattr(engine, "rec_batch_size_for_bucket", None)
 
     def _apply_retry_result(item: _Retry, probs: list[Any]) -> None:
+        if item.hypothesis is None:
+            # A correlated burst only verifies stability. Never add its
+            # members to the primary vote count.
+            votes = []
+            for po in probs:
+                candidate, quality = decode_ctc_with_spaces(
+                    po.probs[np.newaxis, ...], [po.valid_steps], character
+                )[0]
+                votes.append(candidate == item.text and quality >= settings.min_confidence)
+            if len(votes) >= 2 and sum(votes) > len(votes)/2:
+                confirmed.setdefault((item.role, item.event), set()).add(item.line.line_box.line_order)
+            return
         text, conf, fused = fuse_aligned_ctc_probs_with_diagnostics(
             probs, item.line.weights, character, has_cleaned_view=item.line.has_cleaned_view
         )
@@ -519,7 +547,27 @@ def read_events(
             ltexts = [p[1] for p in parts]
             lconfs = [p[2] for p in parts]
             joined_txt, mean_conf = _join_line_boxes_and_texts(lboxes, ltexts, lconfs)
-            joined_txt, mean_conf = transcript(events[ev_idx].readings, joined_txt, mean_conf)
+            event = events[ev_idx]
+            if diagnostic:
+                diagnostic("readout", role=role, index=ev_idx, start=event.start_sec, end=event.end_sec,
+                           fused=joined_txt, confidence=mean_conf, initial=event.row_readings,
+                           verified=sorted(confirmed.get((role, ev_idx), ())))
+            lines = joined_txt.splitlines()
+            if (
+                len(lines) == len(parts) == len(event.row_readings)
+                and [box.band_idx for box in lboxes] == list(range(len(lines)))
+            ):
+                # Only recombine rows that were observed together in this
+                # event. A partial observation cannot shift row indices.
+                checked = confirmed.get((role, ev_idx), set())
+                selected = [
+                    transcript(event.row_readings[j], line, lconfs[j], j in checked)
+                    for j, line in enumerate(lines)
+                ]
+                joined_txt = "\n".join(t for t, _ in selected)
+                mean_conf = sum(c for _, c in selected) / len(selected)
+            else:
+                joined_txt, mean_conf = transcript(event.readings, joined_txt, mean_conf)
             if joined_txt:
                 event_texts[(role, ev_idx)] = (joined_txt, mean_conf, lboxes)
 
@@ -619,4 +667,4 @@ def read_events(
                     ev_l.end_sec = b_ts
                     ev_r.start_sec = b_ts
 
-    return render(events_by_role, event_texts, settings, meta.duration_sec)
+    return render(events_by_role, event_texts, settings, meta.duration_sec, diagnostic)

@@ -527,7 +527,8 @@ def test_pipeline_bilingual_tail_dropout_merged_and_stage2_preserves_full_end(
         OcrSettings(min_confidence=0.95, min_duration_sec=0.20),
         on_live_entry=live.append,
     )
-    assert len(dropped) == 2
+    # Both the original observations and the requested midpoint checks lose the row.
+    np.testing.assert_allclose(sorted(dropped), [1.2, 1.3, 1.4, 1.5])
     assert live == entries
     assert len(entries) == 1
     assert entries[0].text == "不是这个词\nThat's not the line."

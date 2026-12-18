@@ -8,8 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from ..models import NormalizedRect, OcrSettings, RoiRole, SubtitleEntry
-from . import event_windows, readout, scan
-from .candidates import dialogue_rows
+from . import adaptive, event_windows, readout
 from .ffmpeg import (
     build_hdr_to_sdr_lut,
     probe_video,
@@ -27,6 +26,7 @@ class SubtitleOcrPipeline:
     def __init__(self, ocr_engine: OcrEngine, ffmpeg_path: Path) -> None:
         self.ocr_engine = ocr_engine
         self.ffmpeg_path = ffmpeg_path
+        self.stats = adaptive.ScanStats()
 
     def run(
         self,
@@ -36,7 +36,10 @@ class SubtitleOcrPipeline:
         cancel_event: threading.Event | None = None,
         on_progress: ProgressCallback | None = None,
         on_live_entry: LiveEntryCallback | None = None,
+        *,
+        diagnostic: Callable[..., None] | None = None,
     ) -> list[SubtitleEntry]:
+        self.stats = adaptive.ScanStats()
         if RoiRole.MAIN not in rois:
             raise ValueError("必须设置主字幕框（MAIN ROI）")
 
@@ -51,14 +54,13 @@ class SubtitleOcrPipeline:
             return []
         if settings.end_sec is not None and settings.end_sec > safe_start:
             safe_end = min(safe_end, settings.end_sec) if safe_end else settings.end_sec
-        span_sec = safe_end - safe_start if safe_end is not None else 1.0
 
         hdr_lut = build_hdr_to_sdr_lut(meta.color_transfer) if meta.is_hdr else None
 
         def cancelled() -> bool:
             return cancel_event is not None and cancel_event.is_set()
 
-        records = scan.detect_samples(
+        estimates = adaptive.scan_video(
             self.ocr_engine,
             self.ffmpeg_path,
             video_path,
@@ -67,43 +69,38 @@ class SubtitleOcrPipeline:
             settings,
             safe_start,
             safe_end,
-            span_sec,
             hdr_lut,
             cancel_event,
             on_progress,
+            self.stats,
+            diagnostic,
         )
-        if records is None or cancelled():
+        if estimates is None or cancelled():
             return []
-
-        if on_progress:
-            on_progress(0.46, "阶段1/3：推断字幕布局与时间序列")
         events_by_role = {}
-        for role, samples in records.items():
+        for role in list(estimates):
+            estimate = estimates.pop(role)
             if cancelled():
                 return []
-            samples.sort(key=lambda s: s.frame_idx)
-            rows = dialogue_rows(
-                samples,
-                role,
-                settings.sample_fps,
-                settings.filter_background_text,
-                meta.duration_sec,
-            )
+            samples = estimate.samples
+            end = safe_end
+            if end is None:
+                end = (
+                    samples[-1].timestamp_sec + 0.5 / settings.sample_fps if samples else safe_start
+                )
             events_by_role[role] = infer_events(
                 role,
                 samples,
-                rows,
+                estimate.rows,
                 settings.sample_fps,
                 safe_start,
-                safe_end
-                or (
-                    samples[-1].timestamp_sec + 0.5 / settings.sample_fps if samples else safe_start
-                ),
+                end,
+                observations=estimate.observations,
+                path=estimate.path.states,
             )
-            samples.clear()
-            del rows
-        if cancelled():
-            return []
+            if diagnostic:
+                diagnostic("resolved", role=role, estimate=estimate)
+            del estimate, samples
 
         # Stage 2 (0.50 -> 0.75): Coalesced Frame Pull + Changepoint Refinement + Aligned Views
         line_views_by_role, ambiguous_boundaries = event_windows.measure_events(
@@ -129,6 +126,7 @@ class SubtitleOcrPipeline:
             events_by_role=events_by_role,
             line_views_by_role=line_views_by_role,
             ambiguous_boundaries=ambiguous_boundaries,
+            diagnostic=diagnostic,
             settings=settings,
             cancel_event=cancel_event,
             on_progress=on_progress,

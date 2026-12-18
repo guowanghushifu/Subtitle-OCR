@@ -116,8 +116,8 @@ class SettingsDialog(QtWidgets.QDialog):
         for fps_opt in STAGE1_SAMPLE_FPS_OPTIONS:
             self.combo_fps.addItem(STAGE1_SAMPLE_FPS_LABELS[fps_opt], fps_opt)
         self.combo_fps.setToolTip(
-            "默认 5 fps，每 200 毫秒检测一次。"
-            "10 fps 保留原采样点，每隔 100 毫秒检测一次，提高短台词命中率。"
+            "默认 5 fps，每 200 毫秒检测一次，短暂变化和疑难片段按需补到 10 fps。"
+            "10 fps 每 100 毫秒检测一次，源帧率足够时疑难片段可补到 20 fps。"
         )
         form.addRow("阶段1检测采样帧率：", self.combo_fps)
 

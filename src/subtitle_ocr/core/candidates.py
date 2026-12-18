@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import re
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from math import sqrt
 from statistics import median
 
@@ -25,6 +24,7 @@ class Layout:
     contrast: float
     # Cells along y with several stable transcripts, including companion rows.
     bands: frozenset[int] = frozenset()
+    peripheral: bool = False
 
     def distance(self, reading: Reading) -> float:
         return abs(getattr(reading.box, self.axis) - self.anchor)
@@ -141,16 +141,11 @@ def _learn(readings: list[Reading]) -> Layout | None:
         height,
         median(b.visual.contrast for b in near),
         frozenset(y for y, texts in vertical.items() if len(texts) >= 3),
+        # A single anomalously wide detection must not promote a column
+        # of corner labels. Count distinct captions, as for the axis fit.
+        len({normalize_for_compare(r.text) for r in aligned if not _peripheral(r.box.cx, r.box.bw)})
+        < 3,
     )
-
-
-# A title and a separate name field, or repeated role cards. A word like
-# "导演" within a sentence is insufficient evidence.
-_ROLE = re.compile(
-    r"^(?:总?制片人|出品人|总?导演|领衔主演|联合主演|主演|特别出演|编剧|监制|"
-    r"executive producer|produced by|directed by|starring|cast)(?:[：:\s]+.+)?$",
-    re.IGNORECASE,
-)
 
 
 def _word_groups(rows: list[Reading]) -> list[list[Reading]]:
@@ -161,10 +156,10 @@ def _word_groups(rows: list[Reading]) -> list[list[Reading]]:
     return connected_fragments(items)
 
 
-def _credit_fields(rows: list[Reading], edge: bool) -> set[Reading]:
+def _credit_fields(rows: list[Reading]) -> set[Reading]:
     """Find a table by matching baselines and column centers, without reading names."""
     fields: set[Reading] = set()
-    if len(rows) == 1 and not edge:
+    if len(rows) < 2:
         return fields
     # A single three-word line may cause three detections. Count columns
     # across physical gaps, never between adjacent parts of the same word.
@@ -173,20 +168,19 @@ def _credit_fields(rows: list[Reading], edge: bool) -> set[Reading]:
     for r in rows:
         b = r.box
         peers = [p for p in rows if abs(p.box.cy - b.cy) < 0.45 * min(b.bh, p.box.bh)]
-        if (
-            edge
-            and _ROLE.fullmatch(r.text)
-            and (len(rows) > 1 or len(r.text.split()) > 1 or "：" in r.text)
-        ):
-            fields.update(peers)
-        # A single two-part utterance isn't a table. Look for a repeated
-        # column pair. At the film edges one row of three fields can suffice.
+        # Three separated fields on one baseline, or two recurring columns.
         right = [p for p in peers if p.box.cx - b.cx > 0.11 and column[p] != column[r]]
         if not right:
             continue
         last = max(right, key=lambda p: p.box.cx)
-        if edge and any(column[p] != column[last] and last.box.cx - p.box.cx > 0.11 for p in right):
-            fields.update(peers)
+        # One row alone needs a regular grid. A dialogue flanked by a
+        # speaker label and an unrelated logo is not evidence of a table.
+        for mid in right:
+            if column[mid] == column[last] or last.box.cx - mid.box.cx <= 0.11:
+                continue
+            spacing = (last.box.cx - b.cx) / 2
+            if abs(mid.box.cx - b.cx - spacing) <= 0.15 * spacing:
+                fields.update((r, mid, last))
         for x1, x2, y, group in pairs:
             if (
                 abs(x1 - b.cx) < 0.04
@@ -208,21 +202,20 @@ def _credit_fields(rows: list[Reading], edge: bool) -> set[Reading]:
     return fields
 
 
-def _credits(samples: list[Sample], duration: float) -> set[Reading]:
+def _credits(samples: list[Sample]) -> set[Reading]:
     """Carry table evidence across partial detections of the same card."""
     marked = set()
     near = []
     for s in samples:
         if not s.readings:
             continue
-        edge = duration > 180 and (s.timestamp_sec < 100 or s.timestamp_sec > duration - 120)
-        fields = _credit_fields(s.readings, edge)
+        fields = _credit_fields(s.readings)
         marked.update(fields)
         near.append((s, fields))
     for i, (s, _) in enumerate(near):
         adjacent = [
             q
-            for other, labels in near[max(0, i - 3) : i + 4]
+            for other, labels in near[max(0, i - 6) : i + 7]
             if abs(other.timestamp_sec - s.timestamp_sec) <= 0.31
             for q in labels
         ]
@@ -235,17 +228,51 @@ def _credits(samples: list[Sample], duration: float) -> set[Reading]:
     return marked
 
 
+def _persistent_core(
+    sample: Sample,
+    neighbours: list[Sample],
+    ref: Reading,
+    fixed: set[Reading],
+    layout: Layout,
+    excluded: set[Reading],
+) -> np.ndarray | None:
+    """Separate glyphs from clutter by intersecting two clean views.
+
+    If even the letters disagree, require the same companion on both
+    occasions. A common companion alone cannot prove the row was static.
+    """
+    companions = {
+        r.text
+        for r in sample.readings
+        if r in fixed and abs(r.box.cy - ref.box.cy) > 0.5 * ref.box.bh
+    }
+    if not companions:
+        return None
+    matches = []
+    for other in neighbours:
+        if other is sample or not any(r in fixed and r.text in companions for r in other.readings):
+            continue
+        for r in other.readings:
+            if (
+                r not in excluded
+                and r.text == ref.text
+                and r.confidence >= 0.85
+                and layout.distance(r) < 0.03
+                and r.edges is not None
+                and abs(r.box.cy - ref.box.cy) < 0.25 * ref.box.bh
+            ):
+                matches.append((other.timestamp_sec, r.edges))
+    if len(matches) < 2 or matches[-1][0] - matches[0][0] < 0.15:
+        return None
+    return np.intersect1d(matches[0][1], matches[-1][1], assume_unique=True)
+
+
 def _recover_expansions(
     samples: list[Sample], layout: Layout, fixed: set[Reading], excluded: set[Reading]
 ) -> dict[Reading, Reading]:
-    """Recover a stable inscription inside a box contaminated by adjacent pixels.
-
-    Require independent agreement in screen space and in the OCR text. Never
-    borrow a clean neighbour's confidence or count the inferred text as a vote.
-    """
+    """Recover geometry inside one-sided expansions. Never cast a synthetic vote."""
     recovered = {}
-    left = 0
-    right = 0
+    left = right = 0
     for sample in samples:
         t = sample.timestamp_sec
         while samples[left].timestamp_sec < t - 0.8:
@@ -260,9 +287,11 @@ def _recover_expansions(
             if not raw:
                 continue
             best = 0.55
-            for nearby in samples[left:right]:
+            neighbours = samples[left:right]
+            cores = {}
+            for nearby in neighbours:
                 for ref in nearby.readings:
-                    if ref not in fixed or ref.confidence < 0.85 or layout.distance(ref) >= 0.03:
+                    if ref in excluded or ref.confidence < 0.85 or layout.distance(ref) >= 0.03:
                         continue
                     q = ref.box
                     if (
@@ -273,10 +302,20 @@ def _recover_expansions(
                     ):
                         continue
                     key = normalize_for_compare(ref.text)
-                    if not key or key not in raw or ref.edges is None or len(ref.edges) < 12:
+                    if not key or ref.edges is None:
                         continue
-                    shared = np.intersect1d(ref.edges, r.edges, assume_unique=True)
-                    score = len(shared) / len(ref.edges)
+                    if key in raw and ref in fixed:
+                        template = ref.edges
+                    else:
+                        if ref.text not in cores:
+                            cores[ref.text] = _persistent_core(
+                                sample, neighbours, ref, fixed, layout, excluded
+                            )
+                        template = cores[ref.text]
+                    if template is None or len(template) < 12:
+                        continue
+                    shared = np.intersect1d(template, r.edges, assume_unique=True)
+                    score = len(shared) / len(template)
                     if score > best:
                         best = score
                         recovered[r] = Reading(q, ref.text, r.confidence, shared, inferred=True)
@@ -306,7 +345,11 @@ def _aligned_fragments(
         peers = [
             r
             for r in neighbours
-            if (r.box.bh >= 0.70 * h and abs(r.box.cy - core.box.cy) <= 0.24 * h)
+            if (
+                r.box.bh >= 0.70 * h
+                and abs(r.box.cy - core.box.cy) <= 0.24 * h
+                and r.box.visual.outline_score >= 0.5 * core.box.visual.outline_score
+            )
             or (r.text and all(ch in "'’.,!?…。，！？" for ch in r.text))
         ]
         for group in _word_groups(peers):
@@ -355,21 +398,81 @@ def _independent_crops(
     return {r: alt for r, alt in proposals.items() if alt in stable}
 
 
+def resolve_baselines(samples: list[Sample]) -> list[Sample]:
+    """Competing crops share a frame. Select a segmentation before tracking."""
+    result = []
+    for sample in samples:
+        rows = []
+        for r in sample.readings:
+            parts = r.stacked
+            if (
+                len(parts) == 2
+                and all(p.text and p.confidence >= 0.85 for p in parts)
+                and sum(p.confidence for p in parts) / len(parts) > r.confidence
+                and not any(
+                    q is not r
+                    and abs(q.box.cy - p.box.cy) < 0.4 * p.box.bh
+                    and min(q.box.x2, p.box.x2) > max(q.box.x1, p.box.x1)
+                    for q in sample.readings
+                    for p in parts
+                )
+            ):
+                rows.extend(parts)
+            else:
+                rows.append(r)
+        result.append(Sample(sample.frame_idx, sample.timestamp_sec, rows, sample.screen))
+    return result
+
+
+def _layouts(samples: list[Sample], fixed: set[Reading]) -> list[Layout]:
+    """Fit alternate alignments only on frames without the stronger layer.
+
+    A speaker label displayed alongside a line cannot learn an independent
+    dialogue profile from those same frames.
+    """
+    groups = [[r for r in s.readings if r in fixed and r.confidence >= 0.75] for s in samples]
+    layouts = []
+    while groups:
+        profile = _learn([r for rows in groups for r in rows])
+        if not profile:
+            break
+        layouts.append(profile)
+        groups = [
+            rows for rows in groups if rows and all(profile.distance(r) > 0.065 for r in rows)
+        ]
+    return layouts
+
+
+def learn_profiles(samples: list[Sample]) -> tuple[Layout, ...]:
+    """Only use the uniformly sampled population for the source prior."""
+    resolved = resolve_baselines(samples)
+    _, fixed = _motion(resolved)
+    fixed.difference_update(_credits(resolved))
+    return tuple(_layouts(resolved, fixed))
+
+
 def dialogue_rows(
-    samples: list[Sample], role: RoiRole, fps: float, enabled: bool, duration: float
+    samples: list[Sample],
+    role: RoiRole,
+    fps: float,
+    enabled: bool,
+    duration: float,
+    *,
+    details: list[dict] | None = None,
+    profiles: tuple[Layout, ...] | None = None,
 ) -> list[list[Reading]]:
+    samples = resolve_baselines(samples)
     if not enabled:
         return [s.readings for s in samples]
-    excluded, fixed = _motion(samples)
-    if role == RoiRole.MAIN:
-        excluded.update(_credits(samples, duration))
+    moving, fixed = _motion(samples)
+    fields = _credits(samples) if role == RoiRole.MAIN else set()
+    excluded = moving | fields
     fixed.difference_update(excluded)
-    # Distinct wording, not sample counts, determines support at either rate.
-    layout = _learn(
-        [r for s in samples for r in s.readings if r in fixed and r.confidence >= 0.75]
-    )
-    in_body = layout is not None and body_alignment(samples, layout, duration)
-
+    layouts = profiles if profiles is not None else _layouts(samples, fixed)
+    if role != RoiRole.MAIN:
+        layouts = ()
+    primary = layouts[0] if layouts else None
+    layout = primary
     compact = (
         _recover_expansions(samples, layout, fixed, excluded)
         if role == RoiRole.MAIN and layout
@@ -379,20 +482,41 @@ def dialogue_rows(
         compact.update(_independent_crops(samples, layout, excluded))
     result = []
     for sample in samples:
-        t = sample.timestamp_sec
-        edge = duration > 180 and (t < 100 or t > duration - 120) and role == RoiRole.MAIN
-        peripheral_filter = edge and not in_body
+        layout = primary
+        for profile in layouts:
+            if any(profile.distance(r) < 0.065 for r in sample.readings if r not in excluded):
+                layout = profile
+                break
+        rejected = []
+        if details is not None:
+            details.append(
+                {
+                    "layout": (
+                        {**asdict(layout), "bands": sorted(layout.bands)} if layout else None
+                    ),
+                    "rejected": rejected,
+                }
+            )
+
+        def reject(r, reason, rejected=rejected):
+            if details is not None:
+                rejected.append((r.text, r.box.cx, r.box.cy, reason))
+
+        peripheral_filter = layout is not None and layout.peripheral
         kept = []
         # A rejected detection must never extend another line's bounds.
         candidates = []
         for original in sample.readings:
             if original in excluded:
+                reject(original, "table" if original in fields else "motion_or_static")
                 continue
             r = compact.get(original, original)
             b = r.box
             if b.angle_deg > box_angle_limit(b, 12):
+                reject(r, "angle")
                 continue
             if r.confidence < 0.45 and b.visual.outline_score < 0.55:
+                reject(r, "weak")
                 continue
             if (
                 role == RoiRole.MAIN
@@ -400,6 +524,7 @@ def dialogue_rows(
                 and original not in fixed
                 and b.visual.contrast < 0.50 * layout.contrast
             ):
+                reject(r, "contrast")
                 continue
             candidates.append(r)
         aligned = (
@@ -409,10 +534,15 @@ def dialogue_rows(
         )
         for r in candidates:
             b = r.box
-            if role == RoiRole.MAIN and layout:
-                if r not in aligned and (layout.distance(r) > 0.065 or b.bh < 0.45 * layout.height):
-                    continue
+            if (
+                layout
+                and r not in aligned
+                and (layout.distance(r) > 0.065 or b.bh < 0.45 * layout.height)
+            ):
+                reject(r, "layout")
+                continue
             if r not in aligned and peripheral_filter and _peripheral(b.cx, b.bw):
+                reject(r, "peripheral")
                 continue
             # A confident transcription alone doesn't establish text presence.
             # Stationary textures can recur too. Accumulate weak evidence
@@ -424,23 +554,19 @@ def dialogue_rows(
             # Suppress competing fine print only alongside an established
             # row. Never veto a standalone cue on vertical position alone.
             core = [r for r in kept if layout.in_band(r)]
+            before = kept
             kept = [
                 r
                 for r in kept
                 if layout.in_band(r)
                 or not any(
-                    r.box.bh < 0.7 * q.box.bh
-                    and abs(r.box.cy - q.box.cy) > 0.55 * q.box.bh
+                    r.box.bh < 0.7 * q.box.bh and abs(r.box.cy - q.box.cy) > 0.55 * q.box.bh
                     for q in core
                 )
             ]
+            if details is not None:
+                for r in before:
+                    if r not in kept:
+                        reject(r, "fine_print")
         result.append(kept)
     return result
-
-
-def body_alignment(samples: list[Sample], layout: Layout, duration: float) -> bool:
-    return any(
-        100 <= s.timestamp_sec <= duration - 120 and layout.distance(r) < 0.04
-        for s in samples
-        for r in s.readings
-    )

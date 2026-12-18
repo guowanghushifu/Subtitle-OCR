@@ -29,6 +29,7 @@ class Reading:
     presence: float = 1.0
     # Mutually exclusive segmentations of the same image, never two votes.
     alternative: Reading | None = None
+    stacked: tuple[Reading, ...] = ()
 
 
 @dataclass(slots=True, eq=False)
@@ -36,6 +37,8 @@ class Sample:
     frame_idx: int
     timestamp_sec: float
     readings: list[Reading]
+    # Packed, screen-registered edges also cover undetected companion rows.
+    screen: np.ndarray | None = None
 
 
 Crop = tuple[Reading, np.ndarray]
@@ -77,6 +80,47 @@ def _separate_scales(image: np.ndarray, gray: np.ndarray, box: DetBox) -> DetBox
     quad = np.array([[left, y1], [right, y1], [right, y2], [left, y2]], np.float32)
     visual = extract_box_visual_stats(image, left, y1, right, y2, lightweight=True)
     return build_det_box(quad, w, h, visual)
+
+
+def _separate_baselines(image: np.ndarray, gray: np.ndarray, box: DetBox) -> list[DetBox]:
+    """Propose two row crops when a horizontal gutter separates two stroke fields."""
+    h, w = gray.shape
+    x1, x2 = round(w * box.x1), round(w * box.x2)
+    y1, y2 = round(h * box.y1), round(h * box.y2)
+    height = y2 - y1
+    if height < 16 or x2 - x1 < 3:
+        return []
+    crop = gray[y1:y2, x1:x2]
+    kernel = np.ones((3, 3), np.uint8)
+    contrast = cv2.morphologyEx(crop, cv2.MORPH_GRADIENT, kernel)
+    mask = contrast > max(32, 0.4 * box.visual.contrast)
+    density = mask.mean(axis=1)
+    # Search for a gap relative to the observed density, not a fixed baseline.
+    ink = density >= max(1 / crop.shape[1], 0.18 * density.mean())
+    ids = np.flatnonzero(ink)
+    if len(ids) < 6:
+        return []
+    gaps = np.diff(ids)
+    cut = int(gaps.argmax())
+    if gaps[cut] < max(3, 0.06 * height):
+        return []
+    seam = (ids[cut] + ids[cut + 1]) // 2
+    result = []
+    for rows in (ids[: cut + 1], ids[cut + 1 :]):
+        if rows[-1] - rows[0] < height * 0.2 or len(rows) < height * 0.12:
+            return []
+        cols = np.flatnonzero(mask[rows].any(axis=0))
+        pad = max(2, round((rows[-1] - rows[0]) * 0.12))
+        left, right = max(x1, x1 + cols[0] - pad), min(x2, x1 + cols[-1] + pad + 1)
+        top = y1 if rows[0] < seam else y1 + seam
+        bottom = y1 + seam if rows[0] < seam else y2
+        quad = np.array([[left, top], [right, top], [right, bottom], [left, bottom]], np.float32)
+        visual = extract_box_visual_stats(image, left, top, right, bottom, lightweight=True)
+        part = build_det_box(quad, w, h, visual)
+        if part is None:
+            return []
+        result.append(part)
+    return result
 
 
 def measure(
@@ -125,8 +169,13 @@ def measure(
             inner = _separate_scales(image, gray, box)
             if inner is not None:
                 reading.alternative = submit(inner)
+        # Only boxes spanning a substantial part of the ROI or taller than
+        # the local line population need a second segmentation hypothesis.
+        if box.bh > 0.6 or box.bw * w < 2 * box.bh * h:
+            parts = _separate_baselines(image, gray, box)
+            reading.stacked = tuple(r for part in parts if (r := submit(part)) is not None)
         readings.append(reading)
-    return Sample(idx, ts, readings)
+    return Sample(idx, ts, readings, np.packbits(edges))
 
 
 def recognize(crops: Iterable[Crop], engine: OcrEngine, cancelled: Callable[[], bool]) -> None:
