@@ -317,3 +317,47 @@ def test_only_new_phase_can_introduce_a_cue():
     assert not any(low.path.states)
     assert [i for i, s in enumerate(high.path.states) if s] == [4]
     assert high.path.cost < high.path.prior_cost
+
+
+def test_benchmark_gate_requires_both_presets_and_unrounded_medians(monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+    from scripts.compare_benchmarks import compare, compare_once
+
+    runs = []
+    for hz in (5, 10):
+        for tag in ("dev", "base", "base", "dev", "dev", "base"):
+            runs.append(
+                {
+                    "started_at": 300 * len(runs),
+                    "duration": 20,
+                    "total_s": 100 if tag == "base" else 160,
+                    "revision": tag,
+                    "pipeline": "v4" if tag == "dev" else None,
+                    "source": "one",
+                    "backend": "gpu",
+                    "stages": {"1.0": 1},
+                    "hardware_requests": 4,
+                    "videotoolbox_preflight": True,
+                    "entries": [[1, 2, "a"]],
+                    "count": 1,
+                    "model_s": 2,
+                    "roi_s": 2,
+                    "child_cpu_s": 10,
+                    "peak_rss_bytes": 400,
+                    "settings": {"start_sec": 0, "end_sec": None, "sample_fps": hz},
+                }
+            )
+    assert compare_once(runs[1], runs[0])[5]["passed"]
+    runs[0]["total_s"] = 200
+    assert not compare_once(runs[1], runs[0])[5]["passed"]
+    runs[6]["total_s"] = 160.001
+    runs[9]["total_s"] = 160.002
+    result = compare(runs[::-1], "base", "dev")
+    assert result[5]["passed"] and not result[10]["passed"]
+    with pytest.raises(ValueError, match="Overlapping"):
+        compare(runs[:-1] + [runs[0]], "base", "dev")
+    runs[-1]["settings"]["start_sec"] = 10
+    with pytest.raises(ValueError, match="settings"):
+        compare(runs, "base", "dev")
