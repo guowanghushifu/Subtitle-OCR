@@ -8,7 +8,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from subtitle_ocr.core import OcrEngine, SubtitleOcrPipeline, find_ffmpeg
 from subtitle_ocr.core.candidates import dialogue_rows
-from subtitle_ocr.core.ffmpeg import stream_roi_frames_sharded
+from subtitle_ocr.core.ffmpeg import _crop_bgr, stream_roi_frames_sharded
 from subtitle_ocr.core.observations import Sample
 from subtitle_ocr.core.timeline import Evidence, infer_path, transcript
 from subtitle_ocr.models import NormalizedRect, OcrSettings, RoiRole
@@ -678,6 +678,28 @@ def test_seek_matches_sequential_at_nonzero_origin(tmp_path, rate):
         assert t == pytest.approx(full[i][1])
         for role, im in images.items():
             np.testing.assert_array_equal(im, full[i][2][role], err_msg=f"tick {i}")
+
+
+@pytest.mark.parametrize("pixel_format", ["nv12", "p010le", "yuv420p", "yuv420p10le"])
+def test_roi_conversion_is_explicit_and_matches_full_frame(pixel_format):
+    """Disallow implicit full-frame auto_scale and check chroma at ROI boundaries."""
+    ff = find_ffmpeg()
+    assert ff
+
+    def render(filters, width, height):
+        raw = subprocess.check_output(
+            [
+                str(ff), "-v", "error", "-noauto_conversion_filters",
+                "-f", "lavfi", "-i", f"testsrc2=s=640x360:r=25:d=0.2,format={pixel_format}",
+                "-vf", f"fps=10,{filters}", "-pix_fmt", "bgr24", "-f", "rawvideo", "-",
+            ]
+        )
+        return np.frombuffer(raw, np.uint8).reshape(2, height, width, 3)
+
+    full = render("scale=iw:ih:threads=1,format=bgr24", 640, 360)
+    for x, y, w, h in [(21, 33, 398, 198), (0, 0, 123, 73), (511, 253, 129, 107)]:
+        actual = render(_crop_bgr(x, y, w, h), w, h)
+        np.testing.assert_array_equal(actual, full[:, y : y + h, x : x + w])
 
 
 def test_ten_bit_odd_origin_matches_aligned_parent(tmp_path):

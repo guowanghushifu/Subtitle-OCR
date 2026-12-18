@@ -477,16 +477,24 @@ def _decoded_frames(
 
 
 def _crop_bgr(x: int, y: int, w: int, h: int) -> str:
-    """Crop subsampled YUV on its chroma grid, then trim in RGB.
+    """Convert only the sampled ROI to BGR, then trim to exact coordinates.
 
-    Odd origins with crop:exact can address the wrong chroma samples on
-    hardware-decoded 4:2:0 surfaces. Keep the requested pixel coordinates.
+    A bare format=bgr24 lets FFmpeg insert auto_scale *before* fps and
+    crop. An explicit identity-size scale pins conversion after both.
+    Keep four pixels for bicubic chroma interpolation. Align to the
+    8-pixel dithering grid, preserving input width modulo 16 so swscale
+    uses the same SIMD path. Use one scaler thread per shard to avoid
+    NV12 slice artifacts and oversubscribing CPUs on multi-shard runs.
     """
-    dx, dy = x % 2, y % 2
-    outer = f"crop={w+dx}:{h+dy}:{x-dx}:{y-dy}:exact=1,format=bgr24"
-    if dx or dy:
-        return f"{outer},crop={w}:{h}:{dx}:{dy}:exact=1"
-    return outer
+    left = max(0, (x - 4) // 16 * 16)
+    top = max(0, (y - 4) // 8 * 8)
+    # Discard whole blocks from the right. Clip padding at frame edges.
+    width = f"iw-{left}-16*max(0,floor((iw-{x+w+4})/16))"
+    height = f"ih-{top}-8*max(0,floor((ih-{y+h+4})/8))"
+    return (
+        f"crop='{width}':'{height}':{left}:{top}:exact=1,"
+        f"scale=iw:ih:threads=1,format=bgr24,crop={w}:{h}:{x-left}:{y-top}:exact=1"
+    )
 
 
 def _stream_roi_frames_once(
