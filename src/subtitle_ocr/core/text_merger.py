@@ -8,7 +8,7 @@ from difflib import SequenceMatcher
 
 from ..models import RoiRole, SubtitleEntry
 
-_PUNCT_STRIP_RE = re.compile(r"[\s\u3000.,!?;:'\"`~·•，。！？；：、‘’“”（）()【】\[\]<>《》—\-_]+")
+_PUNCT_STRIP_RE = re.compile(r"[\s\u3000.,!?;:'\"`~·•，。！？；：、‘’“”（）()【】\[\]<>《》…—\-_]+")
 _CJK_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
 _ASCII_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
 _NUMERIC_TOKEN_RE = re.compile(r"[0-9]+|[〇零一二三四五六七八九十百千万两兩]+")

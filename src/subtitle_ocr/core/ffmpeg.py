@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from collections.abc import Iterator
 from pathlib import Path
@@ -332,7 +333,7 @@ def _read_exact(pipe: Any, num_bytes: int) -> bytes | None:
         if not chunk:
             if not chunks:
                 return None
-            return None
+            raise RuntimeError(f"FFmpeg 解码失败，最后一帧缺少 {remaining} 字节")
         chunks.append(chunk)
         remaining -= len(chunk)
     return b"".join(chunks) if len(chunks) > 1 else chunks[0]
@@ -438,6 +439,41 @@ def _sample_filter(fps: float) -> str:
     return grid if fps == 10.0 else grid + ",select='mod(n,2)',setpts=N/(5*TB)"
 
 
+def _decoded_frames(
+    cmd: list[str],
+    frame_bytes: int,
+    buffer_size: int,
+    cancel_event: threading.Event | None,
+) -> Iterator[bytes]:
+    """Read complete frames and require a successful exit, even after partial output."""
+    # Reading stdout while stderr is an undrained PIPE can deadlock on a
+    # damaged video. Keep diagnostics separate and only read their tail.
+    with tempfile.TemporaryFile() as errors:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=errors,
+            bufsize=buffer_size,
+            **_subprocess_kwargs(),
+        )
+        try:
+            assert proc.stdout is not None
+            while cancel_event is None or not cancel_event.is_set():
+                frame = _read_exact(proc.stdout, frame_bytes)
+                if frame is None:
+                    break
+                yield frame
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            rc = proc.wait(timeout=5)
+            if rc:
+                errors.seek(max(0, errors.tell() - 4096))
+                tail = errors.read().decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"FFmpeg 解码失败 (exit {rc}): {tail or '未知错误'}")
+        finally:
+            _terminate_process(proc)
+
+
 def _stream_roi_frames_once(
     video_path: Path,
     roi_pixel_rects: dict[RoiRole, tuple[int, int, int, int]],
@@ -450,7 +486,7 @@ def _stream_roi_frames_once(
     hdr_lut: np.ndarray | None = None,
 ) -> Iterator[tuple[float, dict[RoiRole, np.ndarray]]]:
     roles = list(roi_pixel_rects.keys())
-    cmd: list[str] = [str(ffmpeg_path), "-hide_banner", "-v", "error"]
+    cmd: list[str] = [str(ffmpeg_path), "-hide_banner", "-v", "error", "-xerror"]
     cmd.extend(_hwaccel_args(use_hwaccel))
 
     safe_start = max(0.0, float(start_sec))
@@ -494,57 +530,30 @@ def _stream_roi_frames_once(
     cmd.extend(["-an", "-sn", "-dn", "-fps_mode", "passthrough", "-pix_fmt", "bgr24", "-f", "rawvideo", "-"])
 
     frame_bytes = out_w * out_h * 3
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        bufsize=max(frame_bytes * 2, 1024 * 1024),
-        **_subprocess_kwargs(),
-    )
+    stream = _decoded_frames(cmd, frame_bytes, max(frame_bytes * 2, 1024 * 1024), cancel_event)
+    for frame_idx, raw in enumerate(stream):
+        timestamp = _sample_time(safe_start, frame_idx, fps_val)
+        if limit is not None and timestamp >= limit - 1e-8:
+            continue
 
-    frame_idx = 0
-    try:
-        assert proc.stdout is not None
-        while True:
-            if cancel_event is not None and cancel_event.is_set():
-                break
-            raw = _read_exact(proc.stdout, frame_bytes)
-            if raw is None:
-                break
-
-            timestamp = _sample_time(safe_start, frame_idx, fps_val)
-            frame_idx += 1
-            if limit is not None and timestamp >= limit - 1e-8:
-                continue
-
-            stacked = np.frombuffer(raw, dtype=np.uint8).reshape((out_h, out_w, 3))
-            if len(roles) == 1:
-                roi_img = (
-                    apply_hdr_lut(stacked, hdr_lut)
-                    if hdr_lut is not None
-                    else stacked.copy()
-                )
-                yield timestamp, {roles[0]: roi_img}
-            else:
-                r0, r1 = roles[0], roles[1]
-                _, _, w0, h0 = roi_pixel_rects[r0]
-                _, _, w1, h1 = roi_pixel_rects[r1]
-                s0 = stacked[:h0, :w0]
-                s1 = stacked[h0 : h0 + h1, :w1]
-                yield timestamp, {
-                    r0: apply_hdr_lut(s0, hdr_lut) if hdr_lut is not None else s0.copy(),
-                    r1: apply_hdr_lut(s1, hdr_lut) if hdr_lut is not None else s1.copy(),
-                }
-
-        if cancel_event is None or not cancel_event.is_set():
-            rc = proc.wait(timeout=5)
-            if rc != 0 and frame_idx == 0:
-                err = ""
-                if proc.stderr is not None:
-                    err = proc.stderr.read().decode("utf-8", errors="replace").strip()
-                raise RuntimeError(f"FFmpeg 解码失败 (exit {rc}): {err or '未知错误'}")
-    finally:
-        _terminate_process(proc)
+        stacked = np.frombuffer(raw, dtype=np.uint8).reshape((out_h, out_w, 3))
+        if len(roles) == 1:
+            roi_img = (
+                apply_hdr_lut(stacked, hdr_lut)
+                if hdr_lut is not None
+                else stacked.copy()
+            )
+            yield timestamp, {roles[0]: roi_img}
+        else:
+            r0, r1 = roles[0], roles[1]
+            _, _, w0, h0 = roi_pixel_rects[r0]
+            _, _, w1, h1 = roi_pixel_rects[r1]
+            s0 = stacked[:h0, :w0]
+            s1 = stacked[h0 : h0 + h1, :w1]
+            yield timestamp, {
+                r0: apply_hdr_lut(s0, hdr_lut) if hdr_lut is not None else s0.copy(),
+                r1: apply_hdr_lut(s1, hdr_lut) if hdr_lut is not None else s1.copy(),
+            }
 
 
 def stream_roi_frames(
@@ -1052,14 +1061,14 @@ def _extract_window_frames_once(
     hdr_lut: np.ndarray | None = None,
     keep_ranges: list[tuple[float, float]] | None = None,
     start_grid_idx: int | None = None,
-) -> tuple[list[tuple[float, np.ndarray]], int]:
+) -> list[tuple[float, np.ndarray]]:
     merged_ranges: list[tuple[float, float]] | None = None
     if keep_ranges is not None:
         if not keep_ranges:
-            return [], 0
+            return []
         merged_ranges = _merge_keep_ranges(keep_ranges)
         if not merged_ranges:
-            return [], 0
+            return []
 
     x, y, w, h = crop_rect
     cmd = [
@@ -1067,6 +1076,7 @@ def _extract_window_frames_once(
         "-hide_banner",
         "-v",
         "error",
+        "-xerror",
         *_hwaccel_args(use_hwaccel),
         "-ss",
         f"{safe_start:.6f}",
@@ -1087,50 +1097,28 @@ def _extract_window_frames_once(
     ]
 
     frame_bytes = w * h * 3
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        bufsize=max(frame_bytes * 4, 256 * 1024),
-        **_subprocess_kwargs(),
-    )
-
     frames: list[tuple[float, np.ndarray]] = []
-    idx = 0
     range_idx = 0
-    rc = 0
-    try:
-        assert proc.stdout is not None
-        while True:
-            if cancel_event is not None and cancel_event.is_set():
-                break
-            raw = _read_exact(proc.stdout, frame_bytes)
-            if raw is None:
-                break
-            ts = (
-                (start_grid_idx + idx) / target_fps
-                if start_grid_idx is not None
-                else (safe_start + (idx / target_fps))
-            )
-            idx += 1
-            if merged_ranges is not None:
-                while range_idx < len(merged_ranges) and ts > merged_ranges[range_idx][1] + 1e-9:
-                    range_idx += 1
-                if range_idx >= len(merged_ranges) or ts < merged_ranges[range_idx][0] - 1e-9:
-                    continue
-            raw_view = np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 3))
-            arr = (
-                apply_hdr_lut(raw_view, hdr_lut)
-                if hdr_lut is not None
-                else raw_view.copy()
-            )
-            frames.append((ts, arr))
-        if cancel_event is None or not cancel_event.is_set():
-            rc = proc.wait(timeout=5)
-    finally:
-        _terminate_process(proc)
-
-    return frames, rc
+    stream = _decoded_frames(cmd, frame_bytes, max(frame_bytes * 4, 256 * 1024), cancel_event)
+    for idx, raw in enumerate(stream):
+        ts = (
+            (start_grid_idx + idx) / target_fps
+            if start_grid_idx is not None
+            else (safe_start + (idx / target_fps))
+        )
+        if merged_ranges is not None:
+            while range_idx < len(merged_ranges) and ts > merged_ranges[range_idx][1] + 1e-9:
+                range_idx += 1
+            if range_idx >= len(merged_ranges) or ts < merged_ranges[range_idx][0] - 1e-9:
+                continue
+        raw_view = np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 3))
+        arr = (
+            apply_hdr_lut(raw_view, hdr_lut)
+            if hdr_lut is not None
+            else raw_view.copy()
+        )
+        frames.append((ts, arr))
+    return frames
 
 
 def extract_window_frames(
@@ -1167,8 +1155,9 @@ def extract_window_frames(
     duration = safe_end - safe_start
     if duration <= 0.01:
         return []
-    if sys.platform == "darwin":
-        frames, rc = _extract_window_frames_once(
+
+    def decode(hardware: bool) -> list[tuple[float, np.ndarray]]:
+        return _extract_window_frames_once(
             video_path=video_path,
             target_fps=target_fps,
             crop_rect=crop_rect,
@@ -1176,25 +1165,18 @@ def extract_window_frames(
             duration=duration,
             ffmpeg_path=ffmpeg_path,
             cancel_event=cancel_event,
-            use_hwaccel=True,
+            use_hwaccel=hardware,
             hdr_lut=hdr_lut,
             keep_ranges=merged_ranges,
             start_grid_idx=start_grid_idx,
         )
-        if frames or rc == 0 or (cancel_event is not None and cancel_event.is_set()):
-            return frames
 
-    frames, _ = _extract_window_frames_once(
-        video_path=video_path,
-        target_fps=target_fps,
-        crop_rect=crop_rect,
-        safe_start=safe_start,
-        duration=duration,
-        ffmpeg_path=ffmpeg_path,
-        cancel_event=cancel_event,
-        use_hwaccel=False,
-        hdr_lut=hdr_lut,
-        keep_ranges=merged_ranges,
-        start_grid_idx=start_grid_idx,
-    )
-    return frames
+    if sys.platform == "darwin":
+        try:
+            return decode(True)
+        except RuntimeError:
+            if cancel_event is not None and cancel_event.is_set():
+                return []
+            # The window is private until complete. Discard partial frames
+            # before replaying the entire window with software decoding.
+    return decode(False)

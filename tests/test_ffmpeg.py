@@ -880,3 +880,37 @@ def test_extract_window_frames_chunk_start_invariance_all_framerates(tmp_path: P
         assert [ts for ts, _ in ov_a] == [ts for ts, _ in ov_b], f"Timestamp drift at {label}fps"
         for (_, arr_a), (_, arr_b) in zip(ov_a, ov_b, strict=True):
             assert np.array_equal(arr_a, arr_b), f"Frame content mismatch at {label}fps"
+
+
+@pytest.mark.parametrize("mode", ["partial", "nonzero"])
+def test_decode_cannot_publish_a_successful_prefix(mode):
+    from subtitle_ocr.core.ffmpeg import _decoded_frames
+
+    program = (
+        "import sys; sys.stdout.buffer.write(b'123456'); sys.stdout.flush(); "
+        "sys.stderr.write('x' * 200000 + 'damaged'); "
+        + ("sys.exit(7)" if mode == "nonzero" else "sys.stdout.buffer.write(b'12')")
+    )
+    stream = _decoded_frames([sys.executable, "-c", program], 6, 4096, None)
+    assert next(stream) == b"123456"
+    with pytest.raises(RuntimeError, match="damaged" if mode == "nonzero" else "最后一帧"):
+        next(stream)
+
+
+def test_window_retries_from_scratch_then_propagates_failure(tmp_path, monkeypatch):
+    from subtitle_ocr.core import ffmpeg
+    from subtitle_ocr.models import VideoMeta
+
+    calls = []
+
+    def fail(**kwargs):
+        calls.append(kwargs["use_hwaccel"])
+        raise RuntimeError("bad frame")
+
+    monkeypatch.setattr(ffmpeg.sys, "platform", "darwin")
+    monkeypatch.setattr(ffmpeg, "_extract_window_frames_once", fail)
+    path = tmp_path / "sample.mp4"
+    meta = VideoMeta(path, 320, 240, 25, 15)
+    with pytest.raises(RuntimeError, match="bad frame"):
+        extract_window_frames(path, meta, (0, 0, 100, 100), 0, 1, tmp_path / "ffmpeg")
+    assert calls == [True, False]

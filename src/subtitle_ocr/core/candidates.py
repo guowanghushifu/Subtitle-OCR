@@ -23,9 +23,14 @@ class Layout:
     anchor: float
     height: float
     contrast: float
+    # Cells along y with several stable transcripts, including companion rows.
+    bands: frozenset[int] = frozenset()
 
     def distance(self, reading: Reading) -> float:
         return abs(getattr(reading.box, self.axis) - self.anchor)
+
+    def in_band(self, reading: Reading) -> bool:
+        return round(reading.box.cy / (0.25 * self.height)) in self.bands
 
 
 def _translation(a: float, b: float) -> float:
@@ -34,17 +39,38 @@ def _translation(a: float, b: float) -> float:
 
 
 def _tracks(samples: list[Sample]):
-    tracks: dict[str, list[tuple[float, Reading]]] = defaultdict(list)
+    """Associate equal strings one-to-one, nearest screen location first."""
+    active: dict[str, list[list[tuple[float, Reading]]]] = defaultdict(list)
     for sample in samples:
+        groups: dict[str, list[Reading]] = defaultdict(list)
         for r in sample.readings:
-            if not r.text:
-                continue
-            track = tracks[r.text]
-            if track and not 0 < sample.timestamp_sec - track[-1][0] <= 0.41:
-                yield track
-                tracks[r.text] = track = []
-            track.append((sample.timestamp_sec, r))
-    yield from tracks.values()
+            if r.text:
+                groups[r.text].append(r)
+        t = sample.timestamp_sec
+        for key, rows in groups.items():
+            tracks = []
+            for track in active[key]:
+                if 0 < t - track[-1][0] <= 0.41:
+                    tracks.append(track)
+                else:
+                    yield track
+            pairs = []
+            for i, track in enumerate(tracks):
+                a = track[-1][1].box
+                for j, r in enumerate(rows):
+                    dx = abs(a.cx - r.box.cx)
+                    dy = abs(a.cy - r.box.cy) / max(a.bh, r.box.bh)
+                    if dx < 0.25 and dy < 2:
+                        pairs.append((dx + dy / 10, i, j))
+            used = set()
+            for _, i, j in sorted(pairs):
+                if j not in used and tracks[i][-1][0] != t:
+                    tracks[i].append((t, rows[j]))
+                    used.add(j)
+            tracks.extend([[(t, r)] for j, r in enumerate(rows) if j not in used])
+            active[key] = tracks
+    for tracks in active.values():
+        yield from tracks
 
 
 def _motion(samples: list[Sample]) -> tuple[set[Reading], set[Reading]]:
@@ -54,12 +80,15 @@ def _motion(samples: list[Sample]) -> tuple[set[Reading], set[Reading]]:
         if len(track) < 2:
             continue
         first_t, first = track[0]
-        last_t, last = track[-1]
+        last_t = track[-1][0]
         run = [r for _, r in track]
         h = median(r.box.bh for r in run)
-        a, b = first.box, last.box
-        dx = _translation(a.x1 - b.x1, a.x2 - b.x2)
-        dy = _translation(a.y1 - b.y1, a.y2 - b.y2) / h
+        # Include a sustained excursion even when the text returns home.
+        # A single outlier inside a long track should not erase the line.
+        a = first.box
+        rank = int(0.8 * len(run))
+        dx = sorted(_translation(a.x1 - r.box.x1, a.x2 - r.box.x2) for r in run)[rank]
+        dy = sorted(_translation(a.y1 - r.box.y1, a.y2 - r.box.y2) for r in run)[rank] / h
         if last_t - first_t >= 20 or dx > 0.022 or dy > 0.28:
             moving.update(run)
         elif dx <= 0.012 and dy <= 0.12:
@@ -74,11 +103,15 @@ def _learn(readings: list[Reading]) -> Layout | None:
         key = normalize_for_compare(r.text, fold_cjk_variants=True)
         if not key:
             continue
+        # Require support in both independent symbols and horizontal
+        # extent. A narrow nameplate and nearby small product labels can
+        # share an edge without occupying as much space as full sentences.
+        weight = r.confidence**2 * sqrt(min(len(key), 16) * min(r.box.bw, 0.6))
         for axis in ("cx", "x1", "x2"):
             cell = round(getattr(r.box, axis) * 50)
             for k in (cell - 1, cell, cell + 1):
                 slot = votes[axis, k]
-                slot[key] = max(slot.get(key, 0.0), r.confidence)
+                slot[key] = max(slot.get(key, 0.0), weight)
     if not votes:
         return None
 
@@ -86,18 +119,28 @@ def _learn(readings: list[Reading]) -> Layout | None:
         axis, k = key
         # Count distinct information rather than changes of a short
         # speaker label or logo. Cap the influence of any single long line.
-        support = sum(sqrt(min(len(t), 16)) * conf**2 for t, conf in votes[key].items())
+        support = sum(votes[key].values())
         return (len(votes[key]) >= 3, support, axis == "cx", -abs(k - 25))
 
     axis, k = max(votes, key=rank)
     if len(votes[axis, k]) < 3:
         return None
-    near = [r.box for r in readings if abs(getattr(r.box, axis) - k / 50) <= 0.035]
+    aligned = [r for r in readings if abs(getattr(r.box, axis) - k / 50) <= 0.035]
+    near = [r.box for r in aligned]
+    height = median(b.bh for b in near)
+    vertical: dict[int, set[str]] = defaultdict(set)
+    for r in aligned:
+        key = normalize_for_compare(r.text, fold_cjk_variants=True)
+        if key:
+            cell = round(r.box.cy / (0.25 * height))
+            for y in (cell - 1, cell, cell + 1):
+                vertical[y].add(key)
     return Layout(
         axis,
         median(getattr(b, axis) for b in near),
-        median(b.bh for b in near),
+        height,
         median(b.visual.contrast for b in near),
+        frozenset(y for y, texts in vertical.items() if len(texts) >= 3),
     )
 
 
@@ -251,17 +294,65 @@ def _aligned_fragments(
     aligned = set()
     if len(rows) < 2:
         return aligned
-    for group in _word_groups(rows):
-        if len(group) < 2 or max(r.box.bh for r in group) < 0.45 * layout.height:
+    for neighbours in _word_groups(rows):
+        if len(neighbours) < 2:
             continue
-        left = min(r.box.x1 for r in group)
-        right = max(r.box.x2 for r in group)
-        if peripheral_filter and _peripheral((left + right) / 2, right - left):
+        core = max(neighbours, key=lambda r: r.box.bh)
+        h = core.box.bh
+        if h < 0.45 * layout.height:
             continue
-        anchor = {"cx": (left + right) / 2, "x1": left, "x2": right}[layout.axis]
-        if abs(anchor - layout.anchor) <= 0.065:
-            aligned.update(group)
+        # Touching bounding boxes from different type sizes are common
+        # over screenshots. Recompute connectivity after removing them.
+        peers = [
+            r
+            for r in neighbours
+            if (r.box.bh >= 0.70 * h and abs(r.box.cy - core.box.cy) <= 0.24 * h)
+            or (r.text and all(ch in "'’.,!?…。，！？" for ch in r.text))
+        ]
+        for group in _word_groups(peers):
+            if len(group) < 2 or core not in group:
+                continue
+            left = min(r.box.x1 for r in group)
+            right = max(r.box.x2 for r in group)
+            if peripheral_filter and _peripheral((left + right) / 2, right - left):
+                continue
+            anchor = {"cx": (left + right) / 2, "x1": left, "x2": right}[layout.axis]
+            if abs(anchor - layout.anchor) <= 0.065:
+                aligned.update(group)
     return aligned
+
+
+def _independent_crops(
+    samples: list[Sample], layout: Layout, excluded: set[Reading]
+) -> dict[Reading, Reading]:
+    """Use a mixed-scale subregion only with independent support over time."""
+    proposals = {}
+    subframes = []
+    for s in samples:
+        rows = []
+        for r in s.readings:
+            alt = r.alternative
+            if (
+                alt is not None
+                and r not in excluded
+                and layout.distance(r) > 0.065
+                and layout.distance(alt) <= 0.03
+                and 0.7 * layout.height <= alt.box.bh <= 1.3 * layout.height
+                and alt.box.visual.contrast >= 0.5 * layout.contrast
+                and alt.confidence >= 0.9
+                and alt.confidence > r.confidence
+                and not any(
+                    layout.distance(q) <= 0.03 and abs(q.box.cy - alt.box.cy) < alt.box.bh / 2
+                    for q in s.readings
+                    if q not in excluded
+                )
+            ):
+                proposals[r] = alt
+                rows.append(alt)
+        if rows:
+            subframes.append(Sample(s.frame_idx, s.timestamp_sec, rows))
+    _, stable = _motion(subframes)
+    return {r: alt for r, alt in proposals.items() if alt in stable}
 
 
 def dialogue_rows(
@@ -273,13 +364,10 @@ def dialogue_rows(
     if role == RoiRole.MAIN:
         excluded.update(_credits(samples, duration))
     fixed.difference_update(excluded)
-    # Fit the common grid first, with a fallback for sparse 10 Hz sequences.
-    stable = [
-        (s.frame_idx, r) for s in samples for r in s.readings if r in fixed and r.confidence >= 0.75
-    ]
-    layout = _learn([r for i, r in stable if fps != 10 or i % 2])
-    if not layout and fps == 10:
-        layout = _learn([r for _, r in stable])
+    # Distinct wording, not sample counts, determines support at either rate.
+    layout = _learn(
+        [r for s in samples for r in s.readings if r in fixed and r.confidence >= 0.75]
+    )
     in_body = layout is not None and body_alignment(samples, layout, duration)
 
     compact = (
@@ -287,6 +375,8 @@ def dialogue_rows(
         if role == RoiRole.MAIN and layout
         else {}
     )
+    if role == RoiRole.MAIN and layout:
+        compact.update(_independent_crops(samples, layout, excluded))
     result = []
     for sample in samples:
         t = sample.timestamp_sec
@@ -330,6 +420,20 @@ def dialogue_rows(
             if r.edges is not None and b.visual.outline_score < 0.40:
                 r = replace(r, presence=b.visual.outline_score / 0.40)
             kept.append(r)
+        if role == RoiRole.MAIN and layout and layout.bands and len(kept) > 1:
+            # Suppress competing fine print only alongside an established
+            # row. Never veto a standalone cue on vertical position alone.
+            core = [r for r in kept if layout.in_band(r)]
+            kept = [
+                r
+                for r in kept
+                if layout.in_band(r)
+                or not any(
+                    r.box.bh < 0.7 * q.box.bh
+                    and abs(r.box.cy - q.box.cy) > 0.55 * q.box.bh
+                    for q in core
+                )
+            ]
         result.append(kept)
     return result
 

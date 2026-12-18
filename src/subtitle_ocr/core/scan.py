@@ -318,6 +318,7 @@ def detect_samples(
                 detection.boxes,
                 detection.visuals,
                 lambda crop: _safe_put(crop_q, crop),
+                separate_scales=role == RoiRole.MAIN and settings.filter_background_text,
             )
             _append_record(role, sample)
 

@@ -43,6 +43,25 @@ def evaluate(truth, results, fps):
     return matches, errors
 
 
+def compare_presets(report):
+    """Never let a new hit on one line offset a regression on another."""
+    lost, gained, more_extras = [], [], []
+    for low, high in zip(report[::2], report[1::2], strict=True):
+        if low["clip"] != high["clip"] or (low["hz"], high["hz"]) != (5, 10):
+            raise ValueError("Expected paired 5/10 fps results for each clip")
+        a, b = [
+            {m["index"] for m in clip["matches"] if m["exact"]} for clip in (low, high)
+        ]
+        lost.extend((low["clip"], i) for i in sorted(a - b))
+        gained.extend((high["clip"], i) for i in sorted(b - a))
+        small, large = [
+            sum(e[0] == "extra" for e in clip["errors"]) for clip in (low, high)
+        ]
+        if large > small:
+            more_extras.append((high["clip"], large - small))
+    return {"lost_exact": lost, "gained_exact": gained, "additional_extras": more_extras}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
@@ -138,6 +157,7 @@ def main():
                     "window": [lo, hi],
                     "total_entries": len(entries),
                     "gold": len(truth),
+                    "short_gold": sum((b - a) / fps <= 0.5 for a, b, _ in truth),
                     "matches": matches,
                     "errors": errors,
                     "results": rows,
@@ -158,22 +178,20 @@ def main():
             {
                 "gold": sum(c["gold"] for c in clips),
                 "found": len(matches),
+                "missing": sum(c["gold"] for c in clips) - len(matches),
+                "roi_failed": sum(c["roi"] is None for c in clips),
                 "extra": sum(len(c["results"]) - len(c["matches"]) for c in clips),
                 "exact": sum(m["exact"] for m in matches),
-                "short": sum(m["short"] for m in matches),
+                "short_gold": sum(c["short_gold"] for c in clips),
+                "short_found": sum(m["short"] for m in matches),
+                "short_exact": sum(m["short"] and m["exact"] for m in matches),
                 "mae_ms": round(sum(delta) / len(delta), 2) if delta else None,
                 "max_error_ms": max(delta, default=None),
                 "seconds": round(sum(c["seconds"] for c in clips), 2),
             },
         )
 
-    def correct(clip):
-        return {m["index"] for m in clip["matches"] if m["exact"]}
-
-    regressions = []
-    for low, high in zip(report[::2], report[1::2]):
-        regressions.extend((low["clip"], i) for i in correct(low) - correct(high))
-    print("Lost exact matches at 10 fps:", regressions)
+    print("10 fps vs 5 fps", compare_presets(report))
     if any(c["errors"] for c in report):
         raise SystemExit(1)
 

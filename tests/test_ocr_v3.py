@@ -427,3 +427,203 @@ def test_three_adjacent_words_are_not_three_credit_columns():
     ]
     samples = [Sample(0, 10, words)]
     assert dialogue_rows(samples, RoiRole.MAIN, 5, True, 500) == [words]
+
+
+@pytest.mark.parametrize("fps", [5, 10, 20])
+def test_one_exposure_has_the_same_opportunity_to_propose_an_event(fps):
+    # The readout may later achieve a higher score in a local window.
+    clear = Evidence(("go",), "go", 0.80, [])
+    weak = Evidence(("go",), "go", 0.80, [], 0.40)
+    assert infer_path([evidence(), clear, evidence()], fps) == [(), clear.key, ()]
+    assert not any(infer_path([evidence(), weak, evidence()], fps))
+
+
+def test_motion_associates_same_word_at_two_screen_positions():
+    from subtitle_ocr.core.candidates import _motion
+
+    fixed = [reading("Go", 0.5, 0.6) for _ in range(7)]
+    moving = [reading("Go", x, 0.3) for x in (0.2, 0.3, 0.4, 0.5, 0.4, 0.3, 0.2)]
+    samples = [
+        Sample(i, i / 10, [fixed[i], moving[i]][:: 1 if i % 2 else -1]) for i in range(7)
+    ]
+    assert _motion(samples) == (set(moving), set(fixed))
+
+
+def test_small_print_cannot_borrow_the_dialogue_alignment():
+    from dataclasses import replace
+
+    from subtitle_ocr.core.candidates import Layout, _aligned_fragments
+
+    layout = Layout("cx", 0.50, 0.1, 200)
+    left = reading("go", 0.45, 0.5)
+    right = reading("now", 0.55, 0.5)
+    mark = reading("!", 0.605, 0.52, 0.01)
+    mark.box = replace(mark.box, bh=0.03)
+    noise = reading("tag", 0.36, 0.52, 0.08)
+    noise.box = replace(noise.box, bh=0.06)
+    assert _aligned_fragments([left, right, noise, mark], layout, False) == {left, right, mark}
+
+
+def test_subregion_is_an_alternative_not_a_second_vote():
+    from subtitle_ocr.core.candidates import Layout, _independent_crops
+    from subtitle_ocr.core.measurements import extract_box_visual_stats
+    from subtitle_ocr.core.observations import measure
+
+    def scan(i, mixed=True):
+        image = np.zeros((60, 800, 3), np.uint8)
+        for x in range(0, 560, 14):
+            height = 14 if x < 240 and mixed else 42
+            image[30 - height // 2 : 30 + height // 2, x : x + 6] = 255
+        quad = np.array([[0, 3], [562, 3], [562, 57], [0, 57]], np.float32)
+        visual = extract_box_visual_stats(image, 0, 3, 562, 57)
+        crops = []
+
+        def enqueue(crop):
+            crops.append(crop)
+            return True
+
+        sample = measure(i, i / 5, image, [quad], [visual], enqueue, separate_scales=True)
+        (original,) = sample.readings
+        original.text, original.confidence = "blur", 0.61
+        if mixed:
+            assert len(crops) == 2
+            assert original.alternative is crops[1][0]
+            original.alternative.text, original.alternative.confidence = "Main", 0.99
+        else:
+            assert len(crops) == 1
+        return sample
+
+    samples = [scan(0), scan(1), scan(2, False)]
+    layout = Layout("cx", 0.5, 0.9, 210)
+    assert not _independent_crops(samples[:1], layout, set())
+    assert not _independent_crops(samples, Layout("x1", 0, 0.9, 210), set())
+    result = _independent_crops(samples, layout, set())
+    assert len(result) == 2
+    assert all(src.alternative is alt and alt.text == "Main" for src, alt in result.items())
+    assert dialogue_rows(samples, RoiRole.MAIN, 5, False, 30) == [s.readings for s in samples]
+
+
+def test_line_separators_require_consistent_pixels_and_a_matching_model_read():
+    from subtitle_ocr.core.separators import separator_retry
+    from subtitle_ocr.core.temporal_fusion import AlignedLineViews, ConsensusLineBox
+
+    def line(image):
+        h, w = image.shape[:2]
+        box = ConsensusLineBox(0, 0, 0, 0, w, h)
+        return AlignedLineViews(box, [image.copy() for _ in range(4)], [0.25] * 4, False, 1)
+
+    image = np.zeros((48, 168, 3), np.uint8)
+    for x in (6, 42, 92, 128):
+        image[8:40, x : x + 29] = 255
+    views = line(image)
+    retry = separator_retry(views, "没有看到")
+    assert retry and retry.expected == "没有 看到"
+    assert retry.accepts("没有 看到", 0.99, 0.99)
+    assert not retry.accepts("没有 看错", 0.999, 0.99)
+    assert not retry.accepts("没有 看到", 0.8, 0.99)
+    assert not separator_retry(views, "abcd")
+    for crop in views.views[1:]:
+        crop[:, 72:92] = 255
+    assert not separator_retry(views, "没有看到")
+    regular = np.zeros((48, 156, 3), np.uint8)
+    for x in (6, 42, 78, 114):
+        regular[8:40, x : x + 29] = 255
+    assert not separator_retry(line(regular), "没有看到")
+
+    dots = np.zeros((48, 100, 3), np.uint8)
+    for x in (65, 75, 85):
+        dots[30:35, x : x + 5] = 255
+    views = line(dots)
+    assert separator_retry(views, "Hi..").expected == "Hi..."
+    assert not separator_retry(views, "Hi...")
+    views.views[1].fill(0)
+    views.views[2].fill(0)
+    assert not separator_retry(views, "Hi..")
+
+
+@pytest.mark.parametrize("fps", [5, 10])
+def test_narrow_unrelated_labels_sharing_an_edge_do_not_beat_the_dialogue(fps):
+    # Several unrelated labels and a speaker column share a right edge.
+    # They have more distinct spellings than the dialogue over this window.
+    samples = []
+    lines = ["今天去哪啊", "我们去走走", "看那边"]
+    for i, label in enumerate(("示例甲", "示例乙", "姓名甲", "姓名乙", "姓名丙")):
+        for _ in range(fps // 2):
+            rows = [reading(label, 0.27, 0.2 if i < 2 else 0.6, 0.06)]
+            if i >= 2:
+                rows.append(reading(lines[i - 2], 0.59, 0.6, 0.3 - 0.04 * i))
+            samples.append(Sample(len(samples), 200 + len(samples) / fps, rows))
+    output = dialogue_rows(samples, RoiRole.MAIN, fps, True, 900)
+    assert [r.text for row in output for r in row] == [
+        line for line in lines for _ in range(fps // 2)
+    ]
+
+
+@pytest.mark.parametrize("fps", [5, 10])
+def test_repeated_second_band_and_an_isolated_short_cue_survive_fine_print(fps):
+    from dataclasses import replace
+
+    def small(text, y):
+        r = reading(text, 0.5, y)
+        r.box = replace(r.box, bh=0.06, y1=y - 0.03, y2=y + 0.03)
+        return r
+
+    samples = []
+    expected = []
+    for zh, en in [("早上好", "Morning."), ("快来", "Come."), ("等等", "Wait.")]:
+        for _ in range(fps):
+            rows = [reading(zh, 0.5, 0.5), small(en, 0.62)]
+            expected.append(rows.copy())
+            if zh == "快来":
+                rows.append(small("overlay", 0.23))
+            samples.append(Sample(len(samples), 200 + len(samples) / fps, rows))
+    short = [reading("走", 0.5, 0.5), small("GO", 0.62)]
+    samples.append(Sample(len(samples), 203.0, short))
+    standalone = [small("single", 0.23)]
+    samples.append(Sample(len(samples), 203.0 + 1 / fps, standalone))
+    assert dialogue_rows(samples, RoiRole.MAIN, fps, True, 900) == [*expected, short, standalone]
+
+
+def test_overlay_cannot_erase_observed_blanks_without_reading_the_frames(monkeypatch, tmp_path):
+    from subtitle_ocr.core import event_windows
+    from subtitle_ocr.core.timeline import infer_events
+    from subtitle_ocr.models import VideoMeta
+
+    role = RoiRole.MAIN
+    samples = [
+        Sample(i, i / 5, [reading("Hi", 0.5, 0.5)] if 5 <= i <= 10 else [])
+        for i in range(16)
+    ]
+    events = infer_events(role, samples, [s.readings for s in samples], 5, 0, 3.2)
+    (event,) = events
+    original = (event.start_sec, event.end_sec)
+    frame = np.zeros((100, 1000, 3), np.uint8)
+    frame[47:54, 450:550] = 255
+
+    def pull(start_sec, end_sec, **kwargs):
+        return [(t, frame) for t in np.arange(start_sec, end_sec, 0.04)]
+
+    monkeypatch.setattr(event_windows, "extract_window_frames", pull)
+    # A high confidence stroke match at both extremes of each search window.
+    monkeypatch.setattr(
+        event_windows,
+        "score_gradients_against_template",
+        lambda gradients, _: np.ones(len(gradients), dtype=np.float32),
+    )
+    meta = VideoMeta(tmp_path / "v.mp4", 1000, 100, 25.0, 3.2)
+    _, pending = event_windows.measure_events(
+        tmp_path / "ffmpeg",
+        meta.path,
+        meta,
+        {role: (0, 0, 1000, 100)},
+        {role: events},
+        OcrSettings(filter_background_text=False),
+        0,
+        3.2,
+        None,
+        None,
+        None,
+    )
+    assert (event.start_sec, event.end_sec) == original
+    assert {a.mode for a in pending} == {"appear", "disappear"}
+    assert all(a.old_margin == 0 and a.crops_per_frame for a in pending)

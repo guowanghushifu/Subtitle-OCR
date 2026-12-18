@@ -795,6 +795,19 @@ def measure_events(
                     new_left_end = boundary_ts
                     new_right_start = boundary_ts
 
+        # A stationary overlay can match the gradient template throughout
+        # the window. If it would erase a previously observed blank, keep
+        # the coarse boundary until the actual line is read in that window.
+        tolerance = 1.0 / min(_STAGE2_MAX_FPS, meta.fps or 25)
+        if eff_mode == "appear" and eff_right is not None:
+            before = events_by_role[role][eff_right].prev_diff_t
+            if before is not None and boundary_ts < before - tolerance:
+                new_right_start, margin = None, 0.0
+        if eff_mode == "disappear" and eff_left is not None:
+            after = events_by_role[role][eff_left].next_diff_t
+            if after is not None and boundary_ts > after + tolerance:
+                new_left_end, margin = None, 0.0
+
         amb_obj: AmbiguousBoundary | None = None
         if margin < _AMBIGUOUS_MARGIN_THRESH:
             if eff_mode == "appear":

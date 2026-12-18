@@ -103,6 +103,25 @@ def _switch_cost(left: Evidence, right: Evidence) -> float:
     return 0.04 + 0.16 * min(scores) ** 2
 
 
+def _support(observations: list[Evidence], fps: float) -> list[float]:
+    """Combine an instantaneous sighting with elapsed evidence without double counting.
+
+    A readable line can propose an event even if only one exposure samples it.
+    Credit the strongest observation once per run, or its integrated support,
+    whichever is larger. Empty cells still measure time only.
+    """
+    weights = [1 / fps] * len(observations)
+    for key, group in groupby(range(len(observations)), key=lambda i: observations[i].key):
+        if not key:
+            continue
+        ids = list(group)
+        strength = [(observations[i].confidence * observations[i].presence) ** 2 for i in ids]
+        peak = max(strength)
+        if peak:
+            weights[ids[strength.index(peak)]] += max(0.0, 0.2 - sum(strength) / (fps * peak))
+    return weights
+
+
 def infer_path(observations: list[Evidence], fps: float) -> list[State]:
     """Viterbi with costs in seconds. State space is sparse and local."""
     if not observations:
@@ -110,6 +129,7 @@ def infer_path(observations: list[Evidence], fps: float) -> list[State]:
     radius = max(1, round(0.4 * fps))
     scores = {BLANK: 0.0}
     back = []
+    weights = _support(observations, fps)
     for i, obs in enumerate(observations):
         change = _switch_cost(observations[i - 1], obs) if i else 0.0
         states = dict.fromkeys(
@@ -125,7 +145,7 @@ def infer_path(observations: list[Evidence], fps: float) -> list[State]:
             stay = scores.get(state, float("inf"))
             switch = scores[best] + change
             parents[state] = state if stay <= switch else best
-            current[state] = min(stay, switch) + _cost(obs, state) / fps
+            current[state] = min(stay, switch) + _cost(obs, state) * weights[i]
         back.append(parents)
         scores = current
     state = min(scores, key=scores.get)

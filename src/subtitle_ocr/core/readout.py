@@ -7,6 +7,7 @@ import threading
 from collections import deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -21,6 +22,7 @@ from .coreml_static import (
 from .event_windows import AmbiguousBoundary
 from .line_layout import render_lines
 from .ocr_engine import OcrEngine
+from .separators import SeparatorRetry, separator_retry
 from .temporal_fusion import (
     AlignedLineViews,
     ConsensusLineBox,
@@ -40,6 +42,21 @@ from .visual_tracker import (
 )
 
 ProgressCallback = Callable[[float, str], None]
+
+
+@dataclass(slots=True)
+class _Retry:
+    role: RoiRole
+    event: int
+    line: AlignedLineViews
+    text: str
+    confidence: float
+    hypothesis: SeparatorRetry | set[str]
+    crops: list[np.ndarray]
+    position: int = -1
+
+
+_FusedLine = tuple[RoiRole, int, ConsensusLineBox, str, float, _Retry | None]
 
 
 def _predict_crop_rec_bucket(crop: np.ndarray | None) -> int:
@@ -149,26 +166,8 @@ def read_events(
 
     def _fuse_event_lines(
         ready_lines: list[tuple[RoiRole, int, list[Any], AlignedLineViews]],
-    ) -> list[
-        tuple[
-            RoiRole,
-            int,
-            ConsensusLineBox,
-            str,
-            float,
-            tuple[AlignedLineViews, set[str], list[np.ndarray]] | None,
-        ]
-    ]:
-        out_lines: list[
-            tuple[
-                RoiRole,
-                int,
-                ConsensusLineBox,
-                str,
-                float,
-                tuple[AlignedLineViews, set[str], list[np.ndarray]] | None,
-            ]
-        ] = []
+    ) -> list[_FusedLine]:
+        out_lines: list[_FusedLine] = []
         for role, ev_idx, slice_probs, alv in ready_lines:
             try:
                 txt, conf, fused_2d = fuse_aligned_ctc_probs_with_diagnostics(
@@ -177,11 +176,19 @@ def read_events(
                     character,
                     has_cleaned_view=alv.has_cleaned_view,
                 )
-                suspected = detect_ctc_narrow_punct_squeeze(fused_2d, character)
-                retry_info: tuple[AlignedLineViews, set[str], list[np.ndarray]] | None = None
-                if suspected and alv.views:
-                    retry_info = (
+                detail = separator_retry(alv, txt)
+                retry_info = None
+                if detail:
+                    retry_info = _Retry(role, ev_idx, alv, txt, conf, detail, detail.crops)
+                elif alv.views and (
+                    suspected := detect_ctc_narrow_punct_squeeze(fused_2d, character)
+                ):
+                    retry_info = _Retry(
+                        role,
+                        ev_idx,
                         alv,
+                        txt,
+                        conf,
                         suspected,
                         [shift_rec_crop_half_stride(c) for c in alv.views],
                     )
@@ -212,21 +219,7 @@ def read_events(
 
     n_fuse = min(4, max(1, (os.cpu_count() or 4) // 2))
     pending_fuses: deque[tuple[str, int, Future[Any]]] = deque()
-    phase_retries_by_bucket: dict[
-        int,
-        list[
-            tuple[
-                RoiRole,
-                int,
-                int,
-                AlignedLineViews,
-                str,
-                float,
-                set[str],
-                list[np.ndarray],
-            ]
-        ],
-    ] = {}
+    retries_by_bucket: dict[int, list[_Retry]] = {}
 
     def _drain_one_fuse() -> None:
         nonlocal processed_crops
@@ -238,20 +231,9 @@ def read_events(
                 line_pos = len(line_list)
                 line_list.append((lbox, txt, conf))
                 if retry_info is not None:
-                    alv_ref, suspected, shifted_crops = retry_info
-                    retry_bw = _predict_crop_rec_bucket(shifted_crops[0])
-                    phase_retries_by_bucket.setdefault(retry_bw, []).append(
-                        (
-                            role,
-                            ev_idx,
-                            line_pos,
-                            alv_ref,
-                            txt,
-                            conf,
-                            suspected,
-                            shifted_crops,
-                        )
-                    )
+                    retry_info.position = line_pos
+                    retry_bw = _predict_crop_rec_bucket(retry_info.crops[0])
+                    retries_by_bucket.setdefault(retry_bw, []).append(retry_info)
         else:
             for a_idx, f_idx, b_idx, txt, conf in res:
                 amb_box_decoded[(a_idx, f_idx, b_idx)] = (txt, conf)
@@ -262,64 +244,28 @@ def read_events(
     run_texts_fn = getattr(engine, "run_rec_texts_batch", None)
     bs_fn = getattr(engine, "rec_batch_size_for_bucket", None)
 
-    def _apply_phase_retry_result(
-        item: tuple[
-            RoiRole,
-            int,
-            int,
-            AlignedLineViews,
-            str,
-            float,
-            set[str],
-            list[np.ndarray],
-        ],
-        shift_probs: list[Any],
-    ) -> None:
-        role, ev_idx, line_pos, alv_ref, orig_txt, orig_conf, suspected, _ = item
-        s_txt, s_conf, s_fused = fuse_aligned_ctc_probs_with_diagnostics(
-            shift_probs,
-            alv_ref.weights,
-            character,
-            has_cleaned_view=alv_ref.has_cleaned_view,
+    def _apply_retry_result(item: _Retry, probs: list[Any]) -> None:
+        text, conf, fused = fuse_aligned_ctc_probs_with_diagnostics(
+            probs, item.line.weights, character, has_cleaned_view=item.line.has_cleaned_view
         )
-        if should_accept_phase_shifted_result(
-            orig_txt,
-            orig_conf,
-            s_txt,
-            s_conf,
-            s_fused,
-            character,
-            suspected,
-        ):
-            decoded_lines[(role, ev_idx)][line_pos] = (
-                alv_ref.line_box,
-                s_txt,
-                s_conf,
+        if isinstance(item.hypothesis, SeparatorRetry):
+            accept = item.hypothesis.accepts(text, conf, item.confidence)
+        else:
+            accept = should_accept_phase_shifted_result(
+                item.text, item.confidence, text, conf, fused, character, item.hypothesis
             )
+        if accept:
+            decoded_lines[item.role, item.event][item.position] = (item.line.line_box, text, conf)
 
-    def _run_phase_retries_for_bucket(
-        retry_bw: int,
-        retry_items: list[
-            tuple[
-                RoiRole,
-                int,
-                int,
-                AlignedLineViews,
-                str,
-                float,
-                set[str],
-                list[np.ndarray],
-            ]
-        ],
-    ) -> bool:
+    def _run_retries_for_bucket(retry_bw: int, retry_items: list[_Retry]) -> bool:
         if not retry_items:
             return True
         if callable(iter_bucket_fn):
-            r_counts = [len(item[7]) for item in retry_items]
+            r_counts = [len(item.crops) for item in retry_items]
 
             def _iter_retry_crops() -> Iterator[np.ndarray]:
                 for item in retry_items:
-                    crops = item[7]
+                    crops = item.crops
                     for c in crops:
                         yield c
                     crops.clear()
@@ -335,7 +281,7 @@ def read_events(
                     for po in batch_probs:
                         cur_probs.append(po)
                         if len(cur_probs) == cur_need:
-                            _apply_phase_retry_result(retry_items[r_pos], cur_probs)
+                            _apply_retry_result(retry_items[r_pos], cur_probs)
                             r_pos += 1
                             cur_probs = []
                             cur_need = r_counts[r_pos] if r_pos < len(r_counts) else 0
@@ -345,24 +291,13 @@ def read_events(
                     close_fn()
             if r_pos != len(retry_items):
                 raise RuntimeError(
-                    f"Stage 3 phase-retry streaming Rec count mismatch for bucket {retry_bw}: "
+                    f"Stage 3 retry streaming Rec count mismatch for bucket {retry_bw}: "
                     f"consumed {r_pos}/{len(retry_items)} lines"
                 )
             return True
 
         sub_limit = 64 if retry_bw >= 640 else 128
-        batch_items: list[
-            tuple[
-                RoiRole,
-                int,
-                int,
-                AlignedLineViews,
-                str,
-                float,
-                set[str],
-                list[np.ndarray],
-            ]
-        ] = []
+        batch_items: list[_Retry] = []
         batch_crops: list[np.ndarray] = []
 
         def _flush_retry_batch() -> bool:
@@ -373,9 +308,9 @@ def read_events(
             all_probs = engine.run_rec_probs_batch(batch_crops)
             off = 0
             for item in batch_items:
-                cnt = len(item[7])
-                _apply_phase_retry_result(item, all_probs[off : off + cnt])
-                item[7].clear()
+                cnt = len(item.crops)
+                _apply_retry_result(item, all_probs[off : off + cnt])
+                item.crops.clear()
                 off += cnt
             batch_items.clear()
             batch_crops.clear()
@@ -384,7 +319,7 @@ def read_events(
         for item in retry_items:
             if cancel_event is not None and cancel_event.is_set():
                 return False
-            crops = item[7]
+            crops = item.crops
             if batch_crops and len(batch_crops) + len(crops) > sub_limit:
                 if not _flush_retry_batch():
                     return False
@@ -507,9 +442,9 @@ def read_events(
                             return []
                         _drain_one_fuse()
 
-                same_bw_retries = phase_retries_by_bucket.pop(bucket_w, [])
+                same_bw_retries = retries_by_bucket.pop(bucket_w, [])
                 if same_bw_retries:
-                    if not _run_phase_retries_for_bucket(bucket_w, same_bw_retries):
+                    if not _run_retries_for_bucket(bucket_w, same_bw_retries):
                         return []
 
                 amb_items = amb_items_by_bucket.pop(bucket_w, [])
@@ -562,10 +497,10 @@ def read_events(
                     return []
                 _drain_one_fuse()
 
-            for rem_bw in sorted(phase_retries_by_bucket):
+            for rem_bw in sorted(retries_by_bucket):
                 if cancel_event is not None and cancel_event.is_set():
                     return []
-                if not _run_phase_retries_for_bucket(rem_bw, phase_retries_by_bucket.pop(rem_bw)):
+                if not _run_retries_for_bucket(rem_bw, retries_by_bucket.pop(rem_bw)):
                     return []
         finally:
             for _, _, fut in pending_fuses:
