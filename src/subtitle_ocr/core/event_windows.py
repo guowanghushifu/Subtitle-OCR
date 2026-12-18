@@ -6,7 +6,7 @@ import os
 import threading
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -16,11 +16,13 @@ from ..models import OcrSettings, RoiRole, VideoMeta
 from .coreml_static import (
     downscale_crop_for_rec,
 )
+from .experiment import v4_enabled
 from .ffmpeg import (
     extract_single_frame,
     extract_window_frames,
 )
 from .line_layout import group_items_into_lines
+from .revision import centered_crop, measure_seam
 from .temporal_fusion import (
     AlignedLineViews,
     ConsensusLineBox,
@@ -684,6 +686,8 @@ def measure_events(
         )
         if line_boxes and frames_for_ev:
             line_boxes = refine_line_boxes_with_frames(frames_for_ev, line_boxes, max_frames=11)
+        if frames_for_ev and ev.center_axis is not None and len(line_boxes) == 1:
+            line_boxes = [centered_crop(frames_for_ev, line_boxes[0], ev.center_axis)]
         views: list[AlignedLineViews] = []
         for lb in line_boxes:
             alv = synthesize_aligned_line_views(frames_for_ev, lb, max_frames=11)
@@ -784,6 +788,12 @@ def measure_events(
                     for fi, fts in enumerate(ts_list)
                 )
             )
+            if v4_enabled():
+                seam = measure_seam(sub_frames, _merge_switch_line_boxes(l_boxes, r_boxes),
+                                    s_left, s_right)
+                if seam is not None and has_blank_gap:
+                    seam = replace(seam, blank=True)
+                events_by_role[role][eff_left].seam = seam
             if has_blank_gap:
                 if dis_ts >= left_first_seen_t - 0.04:
                     new_left_end = min(max_end, dis_ts)

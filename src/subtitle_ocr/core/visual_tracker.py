@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import cv2
 import numpy as np
 
 from ..models import RoiRole
 from .measurements import DetBox
+
+if TYPE_CHECKING:
+    from .revision import Seam
 
 _DEFAULT_GRAD_SIZE: tuple[int, int] = (48, 384)
 _DEFAULT_TEMPLATE_SIZE: tuple[int, int] = (56, 768)
@@ -73,6 +76,8 @@ class VisualSubtitleEvent:
     interior_timestamps: list[float]
     readings: list[tuple[str, float]] = field(default_factory=list)
     row_readings: list[list[tuple[str, float]]] = field(default_factory=list)
+    seam: Seam | None = None
+    center_axis: float | None = None
 
 
 def _to_gray_float32(image_bgr: np.ndarray) -> np.ndarray:

@@ -22,6 +22,7 @@ from rapidocr.ch_ppocr_det.utils import DBPostProcess
 from rapidocr.ch_ppocr_rec.utils import CTCLabelDecode
 from rapidocr.utils.process_img import get_rotate_crop_image
 
+from .experiment import v4_enabled
 from .measurements import (
     BoxFeature,
     BoxVisualStats,
@@ -411,6 +412,11 @@ def prepare_det_item(image_bgr: np.ndarray) -> PreparedDetItem | None:
 
     work_h, work_w = work_img.shape[:2]
     bucket_h, bucket_w = select_det_bucket(work_h, work_w)
+    # Keep the exact resize and padding origin. Very wide strips otherwise
+    # spend most of DB inference on unused zero padding. Preserve a guard
+    # band for convolutions at the lower edge of the image.
+    if v4_enabled() and work_h * bucket_w <= 56 * work_w:
+        bucket_h = 128
     tensor_chw, new_h, new_w = preprocess_det_chw(work_img, bucket_h, bucket_w)
     return PreparedDetItem(
         work_img=work_img,

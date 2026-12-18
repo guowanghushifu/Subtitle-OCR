@@ -17,6 +17,7 @@ import numpy as np
 
 from ..models import NormalizedRect, RoiRole, VideoMeta
 from .coreml_static import PreparedDetItem, decode_ctc_with_spaces
+from .experiment import v4_enabled
 from .ffmpeg import (
     build_hdr_to_sdr_lut,
     extract_fast_keyframe_crop,
@@ -964,6 +965,43 @@ def _sample_stream_frames(
     return frames, interval_sec
 
 
+def _is_counter(texts, times):
+    """Look for a constant-rate overlay, allowing one display tick of rounding."""
+    if len(texts) < 4 or not all(t.isdecimal() and len(t) <= 18 for t in texts):
+        return False
+    values = [int(t) for t in texts]
+    delta = values[-1] - values[0]
+    duration = times[-1] - times[0]
+    if abs(delta) < len(values) - 1 or duration <= 0:
+        return False
+    return all(
+        abs(value - values[0] - delta * (ts - times[0]) / duration) <= 1
+        for ts, value in zip(times, values, strict=True)
+    )
+
+
+def _needs_full_search(result, frames):
+    if not result.detected or result.rect is None:
+        return True
+    rect = result.rect
+    if rect.y <= SEARCH_Y_START + .25 * rect.h or rect.y + rect.h >= .998:
+        return True
+    if result.matched_frames < min(PASS2_TRIGGER_MIN_HITS, max(3, len(frames) // 4)):
+        return True
+    # A second changing band with compatible geometry during absences of
+    # the primary band warrants a full-height audit. A logo does not.
+    alternatives = {}
+    for rows in frames:
+        if any(rect.y <= row.cy <= rect.y + rect.h for row in rows):
+            continue
+        for row in rows:
+            if .55 * rect.h / max(1, result.band_count) < row.bh < 1.5 * rect.h:
+                key = round(row.cy / (row.bh * .5))
+                alternatives.setdefault(key, []).append(row)
+    return any(len(rows) >= 4 and count_distinct_visual_clusters(rows, cap=4) >= 3
+               for rows in alternatives.values())
+
+
 def detect_main_subtitle_roi(
     video_path: Path,
     ffmpeg_path: Path,
@@ -1082,9 +1120,11 @@ def detect_main_subtitle_roi(
             step = (len(keys) - 1) / 5.0
             keys = [keys[int(round(k * step))] for k in range(6)]
         crops: list[np.ndarray] = []
+        times = []
         for fi in keys:
             if fi < 0 or fi >= len(all_frames):
                 continue
+            times.append(all_frames[fi][0])
             img = all_frames[fi][1]
             b = by_frame[fi]
             ih, iw = img.shape[:2]
@@ -1108,21 +1148,26 @@ def detect_main_subtitle_roi(
             return False, []
 
         valid_texts: list[str] = []
+        valid_times = []
         if hasattr(ocr_engine, "run_rec_probs_batch") and hasattr(ocr_engine, "character_list"):
             outs = ocr_engine.run_rec_probs_batch(crops)
             chars = ocr_engine.character_list
-            for o in outs:
+            for ts, o in zip(times, outs):
                 txt, conf = decode_ctc_with_spaces(
                     o.probs[np.newaxis, ...], [o.valid_steps], chars
                 )[0]
                 if txt and conf >= 0.60:
                     valid_texts.append(txt)
+                    valid_times.append(ts)
         else:
-            for crop in crops:
+            for ts, crop in zip(times, crops):
                 txt, conf = ocr_engine.recognize(crop, min_confidence=0.60)
                 if txt and conf >= 0.60:
                     valid_texts.append(txt)
+                    valid_times.append(ts)
 
+        if v4_enabled() and _is_counter(valid_texts, valid_times):
+            return False, valid_texts
         if len(valid_texts) < 2:
             return False, valid_texts
         norm_set = {normalize_for_compare(t) or t.strip().lower() for t in valid_texts}
@@ -1197,6 +1242,45 @@ def detect_main_subtitle_roi(
     if cancel_event is not None and cancel_event.is_set():
         return AutoDetectRoiResult(detected=False, reason="已取消")
 
+    if v4_enabled() and _needs_full_search(result, all_boxes):
+        # Do not mix coordinates of cropped and full-height detection images.
+        # Manual ROIs never pass through this function.
+        times, _, _ = plan_sample_timestamps(meta.duration_sec, target_samples=24)
+        full = _sample_accurate_frames(
+            video_path, ffmpeg_path, times, crop_rect=(0, 0, meta.width, meta.height),
+            output_size=(out_w, max(16, round(meta.height * scale))), hdr_lut=hdr_lut,
+            cancel_event=cancel_event, on_progress=on_progress, prog_start=.95, prog_end=.97,
+        )
+        if cancel_event is not None and cancel_event.is_set():
+            return AutoDetectRoiResult(detected=False, reason="已取消")
+        if full:
+            crop_y, crop_h = 0, meta.height
+            sampled = len(all_frames)
+            all_frames = full
+            boxes = _detect_frames_to_full_boxes(
+                ocr_engine, full, crop_y=0, crop_h=crop_h, full_height=meta.height,
+                cancel_event=cancel_event, on_progress=on_progress, prog_start=.97, prog_end=.99,
+            )
+            audited = estimate_main_roi_from_detections(
+                boxes, [ts for ts, _ in full], meta.duration_sec,
+                verify_band_fn=_verify_band, search_y_start=0.,
+            )
+            if cancel_event is not None and cancel_event.is_set():
+                return AutoDetectRoiResult(detected=False, reason="已取消")
+            if audited.detected and audited.rect:
+                if result.rect and result.detected and audited.align_mode == result.align_mode:
+                    a, b = result.rect, audited.rect
+                    # Merge only compatible heights. Incompatible bands could
+                    # be a separate annotation role.
+                    if .65 <= a.h / b.h <= 1.55:
+                        x, y = min(a.x, b.x), min(a.y, b.y)
+                        audited.rect = NormalizedRect(
+                            x, y, max(a.x+a.w, b.x+b.w)-x, max(a.y+a.h, b.y+b.h)-y
+                        ).clamped()
+                if not result.detected or audited.matched_frames * sampled >= result.matched_frames * len(full):
+                    result = audited
+            result.sampled_frames = sampled + len(full)
+
     if on_progress:
         on_progress(1.0, "主字幕位置检测完成" if result.detected else "未检测到主字幕")
 
@@ -1204,7 +1288,7 @@ def detect_main_subtitle_roi(
         detected=result.detected,
         rect=result.rect,
         sample_interval_sec=effective_interval,
-        sampled_frames=len(all_frames),
+        sampled_frames=max(result.sampled_frames, len(all_frames)),
         matched_frames=result.matched_frames,
         band_count=result.band_count,
         align_mode=result.align_mode,

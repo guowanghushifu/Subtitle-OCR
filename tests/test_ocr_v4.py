@@ -1,0 +1,319 @@
+"""Opposing V4 controls. No movie names, dictionaries or exported transcripts."""
+
+import subprocess
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from subtitle_ocr.core import adaptive, exposures, layers
+from subtitle_ocr.core.candidates import dialogue_rows
+from subtitle_ocr.core.coreml_static import prepare_det_item
+from subtitle_ocr.core.ffmpeg import find_ffmpeg, stream_roi_frames_sharded
+from subtitle_ocr.core.measurements import build_det_box, extract_box_visual_stats
+from subtitle_ocr.core.observations import Reading, Sample
+from subtitle_ocr.core.revision import measure_seam, segment_costs
+from subtitle_ocr.core.timeline import complete_rows
+from subtitle_ocr.models import RoiRole
+
+
+@pytest.fixture(autouse=True)
+def experiment(monkeypatch):
+    monkeypatch.setenv("SUBTITLE_OCR_PIPELINE", "v4")
+
+
+def row(label, x=0.45, y=0.5, w=0.22, h=0.2):
+    quad = np.array(
+        [
+            [x - w / 2, y - h / 2],
+            [x + w / 2, y - h / 2],
+            [x + w / 2, y + h / 2],
+            [x - w / 2, y + h / 2],
+        ]
+    )
+    image = np.zeros((100, 1000, 3), np.uint8)
+    image[::3] = 255
+    visual = extract_box_visual_stats(image, 0, 0, 1000, 100)
+    return Reading(build_det_box(quad * [1000, 100], 1000, 100, visual), label, 0.99)
+
+
+def source(alternate=False):
+    data = []
+    for j in range(36):
+        for k in range(2):
+            x = 0.71 if alternate and j % 2 else 0.45
+            r = row(f"subtitle {j}", x, w=0.12 + 0.03 * (j % 5))
+            data.append(Sample(len(data), 5 * j + k * 0.2, [r]))
+    return data
+
+
+def test_validation_rejects_one_scene_and_keeps_real_alternation():
+    data = source()
+    for j in range(8):
+        for k in range(2):
+            r = row(f"tag{j}", 0.77, 0.23, 0.06, 0.08)
+            data.append(Sample(len(data), 176 + j * 0.4 + k * 0.2, [r]))
+    (first,) = layers.learn_layers(data)
+    assert first.anchor == pytest.approx(0.45)
+    assert first.groups > 2 and first.gain > 0
+    assert sorted(l.anchor for l in layers.learn_layers(source(True))) == pytest.approx(
+        [0.45, 0.71]
+    )
+
+
+def test_foreground_may_coexist_with_card_and_filter_can_be_disabled():
+    layers_ = layers.learn_layers(source())
+    data = [
+        Sample(i, 0.2 * i, [row("x", 0.15, w=0.08), row("y", w=0.10), row("z", 0.75, w=0.08)])
+        for i in range(2)
+    ]
+    clean = dialogue_rows(data, RoiRole.MAIN, 5, True, 100, profiles=layers_)
+    assert [[r.text for r in rows] for rows in clean] == [["y"], ["y"]]
+    assert dialogue_rows(data, RoiRole.MAIN, 5, False, 100) == [s.readings for s in data]
+    for sample in data:
+        sample.readings[1] = row("y", y=0.18, w=0.10, h=0.09)
+    assert not any(dialogue_rows(data, RoiRole.MAIN, 5, True, 100, profiles=layers_))
+
+
+def test_missing_tail_needs_its_own_ink_and_never_votes():
+    full, partial = row("abcde"), row("abc", x=0.39, w=0.1)
+    full.edges = np.arange(265, 425, dtype=np.uint16)
+    partial.edges = full.edges[:75]
+
+    def recover(edges):
+        bitmap = np.zeros(768 * 72, np.uint8)
+        bitmap[edges] = 1
+        rows = [[full], [partial]]
+        samples = [Sample(0, 0, rows[0]), Sample(1, 0.2, rows[1], np.packbits(bitmap))]
+        return complete_rows(samples, rows)[1]
+
+    assert recover(partial.edges).text == "abc"
+    inferred = recover(full.edges)
+    assert inferred.text == "abcde" and inferred.rows[0][0].inferred
+
+
+def test_native_strokes_can_reverse_a_cut_but_never_cross_a_blank():
+    box = SimpleNamespace(x1=0, x2=220, y1=0, y2=20)
+    first = np.zeros((20, 220, 3), np.uint8)
+    first[3:17, ::6] = 255
+    changed = first.copy()
+    changed[:, 180:190] = 0
+    confidence = np.ones(2)
+
+    def solve(second, blank, texts):
+        scores = np.array([1, 0, 1]) if blank else confidence
+        frames = [(0, first), (0.1, second)]
+        seam = measure_seam(frames, [box], scores, scores)
+        events = [
+            SimpleNamespace(start_sec=i, end_sec=i + 1, abut_next=True, seam=seam) for i in range(2)
+        ]
+        return segment_costs(events, [(t, 0.98, []) for t in texts])
+
+    assert len(solve(first, False, ["ABC", "ABC"])) == 1
+    assert len(solve(first, True, ["ABC", "ABC"])) == 2
+    assert len(solve(changed, False, ["ABC", "ABD"])) == 2
+    assert len(solve(first, False, ["ABC", "ABD"])) == 1
+
+
+def test_repeated_exposure_is_not_a_vote_and_origin_is_not_zero():
+    idx = exposures.parse_index(
+        [
+            "packet|pts=500",
+            "packet|pts=900",
+            "packet|pts=620",
+            "stream|index=1|time_base=1/1000",
+            "format|start_time=0.5",
+        ]
+    )
+    assert [idx.at(t) for t in (0.0, 0.11, 0.12, 0.39, 0.4)] == [500, 500, 620, 620, 900]
+    assert exposures.redundant_ticks(idx, 0, 0.51) == {0, 2, 4}
+    data = [Sample(i, i / 10, []) for i in range(6)]
+    unique = exposures.unique_samples(data, idx)
+    assert [s.source_pts for s in unique] == [500, 620, 900]
+    assert not exposures.novel_ticks({1, 2, 3, 4}, unique, idx, 10, 0)
+    assert exposures.parse_index(["packet|pts=7", "packet|pts=7"]) is None
+
+
+def test_parallel_review_preroll_does_not_resubmit_ticks():
+    role = RoiRole.MAIN
+    wanted = set(range(1, 32, 2)) | {100, 200, 300, 400}
+
+    def frames(hz, lo, hi, ordered):
+        for i in range(round((hi - lo) * hz)):
+            yield i, lo + i / hz, {role: 1}
+
+    stats = adaptive.ScanStats()
+    got = list(adaptive._supplement(frames, {role: wanted}, 10, 0, 42, stats))
+    assert [k for k, _, _ in got] == sorted(wanted)
+    assert stats.supplemental == len(wanted)
+
+
+def test_thin_bucket_keeps_every_resized_pixel(monkeypatch):
+    image = np.random.default_rng(42).integers(0, 256, (116, 3280, 3), np.uint8)
+    thin = prepare_det_item(image)
+    monkeypatch.delenv("SUBTITLE_OCR_PIPELINE")
+    ref = prepare_det_item(image)
+    assert thin.bucket_h < ref.bucket_h
+    assert thin.new_h == ref.new_h and thin.new_w == ref.new_w
+    np.testing.assert_array_equal(thin.tensor_chw, ref.tensor_chw[:, : thin.bucket_h])
+    assert not ref.tensor_chw[:, thin.bucket_h :].any()
+
+
+def test_grid_pts_matches_displayed_pixels_at_held_vfr_ticks(tmp_path):
+    ff = find_ffmpeg()
+    path = tmp_path / "held.mkv"
+    subprocess.run(
+        [
+            str(ff),
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=160x96:r=25:d=2",
+            "-vf",
+            "select='eq(mod(n,7),0)+eq(mod(n,7),1)'",
+            "-fps_mode",
+            "vfr",
+            "-c:v",
+            "ffv1",
+            str(path),
+        ],
+        check=True,
+    )
+    index = exposures.index_video(path, ff)
+    assert index and len(index.pts) == 15
+    stream = stream_roi_frames_sharded(
+        path, {RoiRole.MAIN: (0, 0, 160, 96)}, 10, ff, use_hwaccel=False, max_shards=1
+    )
+    raw = subprocess.check_output(
+        [
+            str(ff),
+            "-v",
+            "error",
+            "-i",
+            str(path),
+            "-vf",
+            "scale=iw:ih,format=bgr24",
+            "-fps_mode",
+            "passthrough",
+            "-f",
+            "rawvideo",
+            "-",
+        ]
+    )
+    source = np.frombuffer(raw, np.uint8).reshape(-1, 96, 160, 3)
+    seen = []
+    for _, t, frames in stream:
+        pts = index.at(t)
+        seen.append(pts)
+        np.testing.assert_array_equal(frames[RoiRole.MAIN], source[index.pts.index(pts)])
+    assert len(set(seen)) < len(seen)
+
+
+def test_displaced_surroundings_are_independent_of_strokes():
+    rng = np.random.default_rng(7)
+    a = (rng.random((72, 768)) < 0.15).astype(np.uint8)
+    r, s = row("plate"), row("plate")
+    y, x = np.nonzero(a[30:42, 270:410])
+    r.edges = ((y + 30) * 768 + x + 270).astype(np.uint16)
+    b = np.roll(a, 5, axis=1)
+
+    def score():
+        samples = [Sample(0, 0, [r], np.packbits(a)), Sample(1, 0.2, [s], np.packbits(b))]
+        return layers.screen_motion(samples, {r})
+
+    assert score()[r] < 0
+    b[30:42, 270:410] = a[30:42, 270:410]
+    assert score()[r] > 0
+
+
+def test_ordered_score_is_global_and_does_not_double_count_background(monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+    from scripts.ocr_metrics import ordered_matches, summary
+
+    truth = [(0, 10, "A"), (10, 20, "B")]
+    predicted = [(0, 4, "A"), (4, 15, "B")]
+    assert ordered_matches(truth, predicted, 0.3) == [(0, 0), (1, 1)]
+    data = summary([], [(0, 10, "A"), (8, 12, "B")], 10, 2)
+    assert data["cer"] is None
+    assert data["false_seconds"] == pytest.approx(1.2)
+    assert data["blank_fraction"] == pytest.approx(0.6)
+
+
+def test_counter_needs_a_stable_clock_not_just_numbers():
+    from subtitle_ocr.core.roi_detector import _is_counter
+
+    times = [0.0, 0.5, 1.0, 2.0, 4.0]
+    assert _is_counter(["0", "12", "25", "50", "100"], times)
+    assert not _is_counter(["0", "12", "25", "30", "100"], times)
+    assert not _is_counter(["5", "3", "2"], times[:3])
+    assert not _is_counter(["50", "40", "30", "20", "10"], times)
+
+
+def test_empty_handles_outside_both_views_are_not_a_gap():
+    first = np.zeros((24, 240, 3), np.uint8)
+    first[6:18, ::6] = 255
+    blank = np.zeros_like(first)
+    frames = list(enumerate([blank, first, first, first, blank]))
+    boxes = [SimpleNamespace(x1=0, x2=240, y1=0, y2=24)]
+    score = np.array([0, 1, 1, 1, 0])
+    seam = measure_seam(frames, boxes, score, score)
+    assert not seam.blank and seam.continuity == 1
+    score[2] = 0
+    frames[2] = (2, blank)
+    assert measure_seam(frames, boxes, score, score).blank
+
+
+def test_fused_quality_cannot_borrow_a_confidence_to_pass_threshold():
+    from subtitle_ocr.core.timeline import transcript
+
+    assert transcript([("x", 0.99)] * 5, "x", 0.92) == ("x", 0.92)
+
+
+def test_short_context_uses_geometry_when_folds_are_underidentified():
+    few = source()[:20]
+    for s in few:
+        s.readings.append(row("badge", 0.84, 0.8, 0.1))
+    profiles = layers.learn_layers(few)
+    assert len(profiles) == 1 and not isinstance(profiles[0], layers.Layer)
+    result = dialogue_rows(few, RoiRole.MAIN, 5, True, 60, profiles=profiles)
+    assert all(len(kept) == 1 and kept[0].text.startswith("subtitle") for kept in result)
+
+
+def test_partial_index_with_nonzero_pts_origin(tmp_path):
+    ff = find_ffmpeg()
+    path = tmp_path / "clock.mkv"
+    subprocess.run(
+        [
+            str(ff),
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=64x32:r=10:d=5",
+            "-output_ts_offset",
+            "120",
+            "-c:v",
+            "ffv1",
+            str(path),
+        ],
+        check=True,
+    )
+    idx = exposures.index_video(path, ff, start=3.0, end=3.8)
+    assert idx is not None and idx.origin == 120
+    assert idx.time(idx.at(3.7)) == pytest.approx(3.7)
+
+
+def test_only_new_phase_can_introduce_a_cue():
+    from subtitle_ocr.models import OcrSettings
+
+    data = [Sample(i, i / 10, [row("Go!")] if i == 4 else []) for i in range(10)]
+    low = adaptive.estimate(data[1::2], RoiRole.MAIN, OcrSettings(), 1.0, 0.0, 1.0)
+    high = adaptive.estimate(data, RoiRole.MAIN, OcrSettings(sample_fps=10), 1.0, 0.0, 1.0, low)
+    assert not any(low.path.states)
+    assert [i for i, s in enumerate(high.path.states) if s] == [4]
+    assert high.path.cost < high.path.prior_cost

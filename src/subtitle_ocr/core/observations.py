@@ -14,6 +14,7 @@ from .coreml_static import (
     downscale_crop_for_rec,
     select_rec_width_bucket,
 )
+from .experiment import v4_enabled
 from .measurements import DetBox, build_det_box, extract_box_visual_stats
 from .ocr_engine import OcrEngine
 
@@ -39,6 +40,8 @@ class Sample:
     readings: list[Reading]
     # Packed, screen-registered edges also cover undetected companion rows.
     screen: np.ndarray | None = None
+    source_pts: int | None = None
+    source_sec: float | None = None
 
 
 Crop = tuple[Reading, np.ndarray]
@@ -135,7 +138,7 @@ def measure(
 ) -> Sample:
     h, w = image.shape[:2]
     readings = []
-    if len(boxes) == 0:
+    if len(boxes) == 0 and not v4_enabled():
         return Sample(idx, ts, readings)
     # Register features in ROI coordinates. Separate detections remain
     # separate until their motion and screen alignment have been evaluated.

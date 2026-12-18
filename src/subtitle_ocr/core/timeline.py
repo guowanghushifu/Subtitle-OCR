@@ -11,6 +11,7 @@ from statistics import mean
 import numpy as np
 
 from ..models import OcrSettings, RoiRole, SubtitleEntry
+from .experiment import v4_enabled
 from .line_layout import group_items_into_lines, join_same_line_segments
 from .measurements import detect_polarity
 from .observations import Reading, Sample
@@ -135,6 +136,52 @@ def _screen_support(screen: np.ndarray, edges: np.ndarray) -> float:
     return (int(hit.sum()) + 0.5 * int(near.sum())) / len(edges)
 
 
+def _extend_visible_rows(samples, raw, result):
+    """Test missing portions of a line in screen coordinates on both sides.
+
+    A missing box is not a blank. A shorter detection must be contained
+    spatially as well as textually, and the *missing* ink must still be there.
+    Inferred rows can carry geometry but never add votes or seed another scan.
+    """
+    best = [0.0] * len(raw)
+    for i, ref in enumerate(raw):
+        if len(ref.rows) != 1 or not ref.key or any(r.inferred for r in ref.rows[0]):
+            continue
+        for direction in (-1, 1):
+            j = i + direction
+            if not 0 <= j < len(raw) or raw[j].key == ref.key:
+                continue
+            edges = _row_edges(ref.rows[0])
+            if edges is None or len(edges) < 24:
+                continue
+            while (
+                0 <= j < len(raw)
+                and abs(samples[j].timestamp_sec - samples[i].timestamp_sec) <= 1.2
+            ):
+                obs = raw[j]
+                screen = samples[j].screen
+                if screen is None or obs.key == ref.key:
+                    break
+                missing = edges
+                if obs.key:
+                    if len(obs.key) != 1 or obs.key[0] not in ref.key[0]:
+                        break
+                    lo = min(r.box.x1 for r in obs.rows[0]) * 768
+                    hi = max(r.box.x2 for r in obs.rows[0]) * 768
+                    xs = edges % 768
+                    missing = edges[(xs < lo) | (xs > hi)]
+                    if len(missing) < 16:
+                        break
+                support = min(_screen_support(screen, edges), _screen_support(screen, missing))
+                if support < 0.66:
+                    break
+                if support > best[j]:
+                    copies = [replace(r, inferred=True) for r in ref.rows[0]]
+                    result[j] = replace(ref, rows=[copies], presence=ref.presence * support)
+                    best[j] = support
+                j += direction
+
+
 def complete_rows(samples: list[Sample], rows: list[list[Reading]]) -> list[Evidence]:
     """Test missing companion rows against the actual screen, in both directions.
 
@@ -143,6 +190,8 @@ def complete_rows(samples: list[Sample], rows: list[list[Reading]]) -> list[Evid
     """
     raw = [observe(row) for row in rows]
     result = raw.copy()
+    if v4_enabled():
+        _extend_visible_rows(samples, raw, result)
     support = [0.0] * len(rows)
     for i, ref in enumerate(raw):
         if len(ref.rows) < 2 or len(ref.rows) != len(ref.key):
@@ -303,12 +352,21 @@ def infer_events(
     *,
     observations: list[Evidence] | None = None,
     path: list[State] | None = None,
+    cuts: set[int] | None = None,
 ) -> list[VisualSubtitleEvent]:
     obs = observations if observations is not None else [observe(row) for row in rows]
     if path is None:
         path = solve(obs, [s.timestamp_sec for s in samples], start, end).states
     events = []
-    for key, group in groupby(range(len(path)), key=path.__getitem__):
+    segment = 0
+
+    def segment_key(i):
+        nonlocal segment
+        if cuts and i in cuts:
+            segment += 1
+        return segment, path[i]
+
+    for (_, key), group in groupby(range(len(path)), key=segment_key):
         if not key:
             continue
         ids = list(group)
@@ -327,8 +385,7 @@ def infer_events(
             v = line[0].visual
             pols[j] = detect_polarity(v.p05, v.p50, v.p95)
         # Repeated crops in one original 200 ms cell do not buy votes.
-        # Retain conflicting alternatives and the strongest measurement
-        # per source cell, separately for each row.
+        # Aggregate conflicting alternatives separately per row and cell.
         independent = [{} for _ in key]
         for i in ids:
             cell = int((samples[i].timestamp_sec - start) * 5 + 1e-7)
@@ -338,9 +395,11 @@ def infer_events(
                 if any(r.inferred for r in band):
                     continue
                 votes = independent[j]
-                votes[cell, text] = max(
-                    votes.get((cell, text), 0), mean(r.confidence for r in band)
-                )
+                quality = mean(r.confidence for r in band)
+                if v4_enabled():
+                    votes.setdefault((cell, text), []).append(quality)
+                else:
+                    votes[cell, text] = max(votes.get((cell, text), 0), quality)
         inner = timestamps[1:-1] if len(timestamps) >= 4 else timestamps
         if len(inner) > 11:
             inner = [inner[round(i * (len(inner) - 1) / 10)] for i in range(11)]
@@ -362,7 +421,11 @@ def infer_events(
                 band_polarities=pols,
                 interior_timestamps=inner,
                 row_readings=[
-                    [(text, score) for (_, text), score in votes.items()] for votes in independent
+                    [
+                        (text, mean(score) if isinstance(score, list) else score)
+                        for (_, text), score in votes.items()
+                    ]
+                    for votes in independent
                 ],
                 readings=[
                     (obs[i].text, obs[i].confidence)
@@ -400,7 +463,9 @@ def transcript(
             break
     scores = [c for t, c in readings if t == best]
     if best == fused:
-        return best, max(confidence, mean(scores))
+        # Native readout is the designated quality measurement. Agreement
+        # with initial crops is not another chance to pass the user gate.
+        return best, confidence if v4_enabled() else max(confidence, mean(scores))
     if verified and fused:
         # Compare independent acquisition methods, not the number of
         # adjacent frames obtained with an identical initial crop.

@@ -10,6 +10,7 @@ from statistics import median
 import numpy as np
 
 from ..models import RoiRole
+from .experiment import v4_enabled
 from .line_layout import connected_fragments
 from .measurements import box_angle_limit
 from .observations import Reading, Sample
@@ -420,7 +421,7 @@ def resolve_baselines(samples: list[Sample]) -> list[Sample]:
                 rows.extend(parts)
             else:
                 rows.append(r)
-        result.append(Sample(sample.frame_idx, sample.timestamp_sec, rows, sample.screen))
+        result.append(replace(sample, readings=rows))
     return result
 
 
@@ -445,6 +446,10 @@ def _layouts(samples: list[Sample], fixed: set[Reading]) -> list[Layout]:
 
 def learn_profiles(samples: list[Sample]) -> tuple[Layout, ...]:
     """Only use the uniformly sampled population for the source prior."""
+    if v4_enabled():
+        from .layers import learn_layers
+
+        return learn_layers(samples)
     resolved = resolve_baselines(samples)
     _, fixed = _motion(resolved)
     fixed.difference_update(_credits(resolved))
@@ -459,13 +464,37 @@ def dialogue_rows(
     duration: float,
     *,
     details: list[dict] | None = None,
+    disputed: set[int] | None = None,
     profiles: tuple[Layout, ...] | None = None,
 ) -> list[list[Reading]]:
     samples = resolve_baselines(samples)
     if not enabled:
         return [s.readings for s in samples]
+    v4 = v4_enabled()
+    if v4:
+        from .layers import Layer, card_tracks
+
+        if profiles is None:
+            profiles = learn_profiles(samples)
+        if profiles and isinstance(profiles[0], Layer):
+            moving, fixed = _motion(samples)
+            fields = card_tracks(samples) if role == RoiRole.MAIN else set()
+            return _layer_rows(samples, profiles, moving, fixed, fields, details, disputed)
     moving, fixed = _motion(samples)
-    fields = _credits(samples) if role == RoiRole.MAIN else set()
+    fields = set()
+    if role == RoiRole.MAIN:
+        fields = card_tracks(samples) if v4 else _credits(samples)
+        if v4 and profiles and fields:
+            # Even on a short extract, an independently learned axis and
+            # baseline can explain a foreground row against a card.
+            fields = {
+                r
+                for r in fields
+                if not any(
+                    p.in_band(r) and p.distance(r) <= 0.035 and 0.65 <= r.box.bh / p.height <= 1.55
+                    for p in profiles
+                )
+            }
     excluded = moving | fields
     fixed.difference_update(excluded)
     layouts = profiles if profiles is not None else _layouts(samples, fixed)
@@ -568,5 +597,54 @@ def dialogue_rows(
                 for r in before:
                     if r not in kept:
                         reject(r, "fine_print")
+        result.append(kept)
+    return result
+
+
+def _layer_rows(samples, layers, moving, fixed, fields, details, disputed):
+    from .layers import ownership, screen_motion
+
+    motion = screen_motion(samples, fields | moving)
+    # Construct competing crops before scoring. Neither table nor motion is
+    # a hard veto here; inferred crops cannot create additional OCR votes.
+    compact = {}
+    for layer in layers:
+        crops = _recover_expansions(samples, layer, fixed, set())
+        crops.update(_independent_crops(samples, layer, set()))
+        for original, crop in crops.items():
+            compact.setdefault(original, crop)
+    result = []
+    for sample in samples:
+        rows = [compact.get(r, r) for r in sample.readings]
+        fragments = set()
+        for layer in layers:
+            fragments.update(_aligned_fragments(rows, layer, False))
+        kept = []
+        rejected = []
+        scores = []
+        for original, row in zip(sample.readings, rows):
+            index, margin, strength = ownership(
+                row,
+                layers,
+                fragment=row in fragments,
+                card=original in fields,
+                moving=original in moving,
+                motion=motion.get(original, 0.0),
+            )
+            if details is not None:
+                scores.append((index, margin, original in fields, original in moving))
+            if (
+                disputed is not None
+                and -2 < margin < 1
+                and original in fixed
+                and row.confidence >= 0.85
+            ):
+                disputed.add(len(result))
+            if margin <= 0 or row.box.angle_deg > box_angle_limit(row.box, 12):
+                rejected.append((row.text, row.box.cx, row.box.cy, "layer"))
+                continue
+            kept.append(replace(row, presence=strength))
+        if details is not None:
+            details.append({"rejected": rejected, "scores": scores})
         result.append(kept)
     return result

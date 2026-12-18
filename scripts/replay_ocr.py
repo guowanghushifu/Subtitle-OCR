@@ -11,8 +11,10 @@ from pathlib import Path
 import numpy as np
 
 from subtitle_ocr.core.adaptive import ScanStats, estimate, requests
+from subtitle_ocr.core.experiment import v4_enabled
 from subtitle_ocr.core.measurements import BoxVisualStats, DetBox
 from subtitle_ocr.core.observations import Reading, Sample
+from subtitle_ocr.core.revision import propose_cuts
 from subtitle_ocr.core.text_merger import normalize_for_compare
 from subtitle_ocr.core.timeline import infer_events
 from subtitle_ocr.models import OcrSettings, RoiRole
@@ -57,6 +59,7 @@ class Trace:
         self.stream = stream
         self.write(
             "source",
+            pipeline="v4" if v4_enabled() else "v3",
             settings=asdict(settings),
             duration=meta.duration_sec,
             fps=meta.fps,
@@ -74,6 +77,9 @@ class Trace:
     def __call__(self, stage, *, role, estimate=None, **fields):
         if estimate is not None:
             fields.update(cost=estimate.path.cost, prior_cost=estimate.path.prior_cost)
+            fields["profiles"] = [
+                {**asdict(p), "bands": sorted(p.bands)} for p in estimate.profiles
+            ]
         self.write(stage, role=role, **fields)
         if estimate is None:
             return
@@ -121,6 +127,8 @@ def replay(path, spatial=True):
                     raw["timestamp_sec"],
                     [_reading(r, spatial) for r in raw["readings"]],
                     np.frombuffer(b64decode(mask), np.uint8) if mask and spatial else None,
+                    raw.get("source_pts"),
+                    raw.get("source_sec"),
                 )
             )
     start, end = settings.start_sec, settings.end_sec or source["duration"]
@@ -154,7 +162,7 @@ def replay(path, spatial=True):
             first,
             first.profiles,
         )
-    full = run(samples, 10, common)
+    full = run(samples, 10, adaptive, common.profiles) if v4_enabled() else run(samples, 10, common)
     paths = {}
     for name, result in (
         ("common", common),
@@ -162,6 +170,9 @@ def replay(path, spatial=True):
         ("adaptive", adaptive),
         ("full", full),
     ):
+        states, cuts = result.path.states, set()
+        if v4_enabled() and settings.enable_boundary_refine:
+            states, cuts = propose_cuts(result.samples, result.observations, states)
         events = infer_events(
             role,
             result.samples,
@@ -170,7 +181,8 @@ def replay(path, spatial=True):
             start,
             end,
             observations=result.observations,
-            path=result.path.states,
+            path=states,
+            cuts=cuts,
         )
         paths[name] = {
             "samples": len(result.samples),

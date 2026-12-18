@@ -1,4 +1,4 @@
-"""V3 observation-driven subtitle OCR pipeline."""
+"""Adaptive observation-driven subtitle OCR pipeline."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from pathlib import Path
 
 from ..models import NormalizedRect, OcrSettings, RoiRole, SubtitleEntry
 from . import adaptive, event_windows, readout
+from .experiment import v4_enabled
 from .ffmpeg import (
     build_hdr_to_sdr_lut,
     probe_video,
@@ -88,6 +89,12 @@ class SubtitleOcrPipeline:
                 end = (
                     samples[-1].timestamp_sec + 0.5 / settings.sample_fps if samples else safe_start
                 )
+            cuts = None
+            path = estimate.path.states
+            if v4_enabled() and settings.enable_boundary_refine:
+                from .revision import propose_cuts
+
+                path, cuts = propose_cuts(samples, estimate.observations, path)
             events_by_role[role] = infer_events(
                 role,
                 samples,
@@ -96,10 +103,24 @@ class SubtitleOcrPipeline:
                 safe_start,
                 end,
                 observations=estimate.observations,
-                path=estimate.path.states,
+                path=path,
+                cuts=cuts,
             )
+            if v4_enabled() and len(estimate.profiles) == 1 and estimate.profiles[0].axis == "cx":
+                for event in events_by_role[role]:
+                    event.center_axis = estimate.profiles[0].anchor
             if diagnostic:
-                diagnostic("resolved", role=role, estimate=estimate)
+                diagnostic(
+                    "resolved",
+                    role=role,
+                    estimate=estimate,
+                    cuts=sorted(cuts or ()),
+                    changes=[
+                        (i, state)
+                        for i, state in enumerate(path)
+                        if state != estimate.path.states[i]
+                    ],
+                )
             del estimate, samples
 
         # Stage 2 (0.50 -> 0.75): Coalesced Frame Pull + Changepoint Refinement + Aligned Views

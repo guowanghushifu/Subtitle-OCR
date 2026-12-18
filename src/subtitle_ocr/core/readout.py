@@ -21,8 +21,10 @@ from .coreml_static import (
     select_rec_width_bucket,
 )
 from .event_windows import AmbiguousBoundary
+from .experiment import v4_enabled
 from .line_layout import render_lines
 from .ocr_engine import OcrEngine
+from .revision import revise
 from .separators import SeparatorRetry, separator_retry
 from .temporal_fusion import (
     AlignedLineViews,
@@ -201,7 +203,9 @@ def read_events(
                     event = events_by_role[role][ev_idx]
                     band = alv.line_box.band_idx
                     lines = [text.splitlines() for text, _ in event.readings]
-                    if any(band < len(parts) and parts[band] != txt for parts in lines):
+                    if any(band < len(parts) and parts[band] != txt for parts in lines) or (
+                        v4_enabled() and conf < settings.min_confidence
+                    ):
                         raw = alv.views[alv.raw_view_offset:]
                         crops = [
                             cv2.resize(im, None, fx=1.2, fy=1, interpolation=cv2.INTER_CUBIC)
@@ -265,13 +269,29 @@ def read_events(
             # A correlated burst only verifies stability. Never add its
             # members to the primary vote count.
             votes = []
+            checks = []
             for po in probs:
                 candidate, quality = decode_ctc_with_spaces(
                     po.probs[np.newaxis, ...], [po.valid_steps], character
                 )[0]
+                checks.append((candidate, quality))
                 votes.append(candidate == item.text and quality >= settings.min_confidence)
             if len(votes) >= 2 and sum(votes) > len(votes)/2:
                 confirmed.setdefault((item.role, item.event), set()).add(item.line.line_box.line_order)
+            if v4_enabled() and item.confidence < settings.min_confidence and len(checks) >= 2:
+                # A second, independent scale can supply an alternative full
+                # line. Use the mean over the whole retry, never its maximum.
+                candidate = checks[0][0]
+                if candidate and all(t == candidate for t, _ in checks):
+                    avg = sum(c for _, c in checks) / len(checks)
+                    key = (item.role, item.event)
+                    band = item.line.line_box.band_idx
+                    initial = events_by_role[item.role][item.event].row_readings
+                    if candidate == item.text or (
+                        0 <= band < len(initial) and any(t == candidate for t, _ in initial[band])
+                    ):
+                        decoded_lines[key][item.position] = (item.line.line_box, candidate, avg)
+                        confirmed.setdefault(key, set()).add(item.line.line_box.band_idx)
             return
         text, conf, fused = fuse_aligned_ctc_probs_with_diagnostics(
             probs, item.line.weights, character, has_cleaned_view=item.line.has_cleaned_view
@@ -667,4 +687,6 @@ def read_events(
                     ev_l.end_sec = b_ts
                     ev_r.start_sec = b_ts
 
+    if v4_enabled() and settings.enable_boundary_refine:
+        events_by_role, event_texts = revise(events_by_role, event_texts, diagnostic)
     return render(events_by_role, event_texts, settings, meta.duration_sec, diagnostic)

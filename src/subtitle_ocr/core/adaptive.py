@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from bisect import bisect_left
+from collections import deque
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from itertools import groupby, pairwise
 from pathlib import Path
@@ -12,8 +14,9 @@ import cv2
 import numpy as np
 
 from ..models import OcrSettings, RoiRole, VideoMeta
-from . import scan
+from . import exposures, scan
 from .candidates import Layout, dialogue_rows, learn_profiles
+from .experiment import v4_enabled
 from .ffmpeg import stream_roi_frames_sharded
 from .observations import Reading, Sample
 from .timeline import Evidence, PathEstimate, State, complete_rows, solve
@@ -31,6 +34,7 @@ class Estimate:
     prior: list[State] | None
     details: list[dict] | None = None
     profiles: tuple[Layout, ...] = ()
+    disputed: set[int] = field(default_factory=set)
 
 
 @dataclass(slots=True)
@@ -43,6 +47,10 @@ class ScanStats:
     windows: int = 0
     decisions_changed: int = 0
     phase_changes: int = 0
+    time_source: str = "grid"
+    duplicates: int = 0
+    deferred: int = 0
+    ambiguous_layers: int = 0
     reasons: dict[str, int] = field(default_factory=dict)
 
 
@@ -142,10 +150,11 @@ def estimate(
     if profiles is None:
         profiles = (
             learn_profiles(samples)
-            if role == RoiRole.MAIN and settings.filter_background_text
+            if (role == RoiRole.MAIN or v4_enabled()) and settings.filter_background_text
             else ()
         )
     details = [] if explain else None
+    disputed = set()
     rows = dialogue_rows(
         samples,
         role,
@@ -153,13 +162,14 @@ def estimate(
         settings.filter_background_text,
         duration,
         details=details,
+        disputed=disputed,
         profiles=profiles,
     )
     observations = complete_rows(samples, rows)
     times = [s.timestamp_sec for s in samples]
     prior = _project(previous, times) if previous and previous.samples else None
     path = solve(observations, times, start, end, prior)
-    return Estimate(samples, rows, observations, path, prior, details, profiles)
+    return Estimate(samples, rows, observations, path, prior, details, profiles, disputed)
 
 
 def requests(base: Estimate, start: float, end: float, target: int, stats: ScanStats) -> set[int]:
@@ -167,6 +177,8 @@ def requests(base: Estimate, start: float, end: float, target: int, stats: ScanS
     times = [s.timestamp_sec for s in base.samples]
     known = {round((t - start) * target) for t in times}
     wanted = set()
+    priorities = {}
+    v4 = v4_enabled()
     obs = base.observations
     for state, group in groupby(range(len(times)), key=base.path.states.__getitem__):
         ids = list(group)
@@ -177,7 +189,18 @@ def requests(base: Estimate, start: float, end: float, target: int, stats: ScanS
             reasons = set()
             if obs[i].key != state:
                 reasons.add("conflict")
-            if base.prior and base.prior[i] != state:
+            # A denser grid normally moves a clear transition. Spend
+            # additional decoding on genuinely contested phase changes.
+            if (
+                base.prior
+                and base.prior[i] != state
+                and (
+                    not v4
+                    or obs[i].key != state
+                    or base.path.margins[i] < 0.055
+                    or (state and len(ids) <= 2)
+                )
+            ):
                 reasons.add("phase")
             if any(r.inferred for band in obs[i].rows for r in band):
                 reasons.add("inferred")
@@ -187,13 +210,61 @@ def requests(base: Estimate, start: float, end: float, target: int, stats: ScanS
                 reasons.add("sparse")
             if state and obs[i].confidence < 0.85:
                 reasons.add("weak")
+            if v4 and state and obs[i].confidence < 0.97 and obs[ids[0]].text != obs[i].text:
+                reasons.add("spelling")
+            if v4 and i in base.disputed:
+                reasons.add("layer")
+            if (
+                v4
+                and not state
+                and any(r.confidence >= 0.90 and r.presence >= 0.55 for r in base.rows[i])
+            ):
+                reasons.add("rejected")
             if reasons:
                 flagged.update(reasons)
                 tick = round((times[i] - start) * target)
                 radius = round(target * 0.4)
-                wanted.update(range(max(0, tick - radius), tick + radius + 1))
+                if v4:
+                    priority = (
+                        4
+                        if reasons & {"sparse", "rejected"}
+                        else 3
+                        if reasons & {"conflict", "layer", "inferred"}
+                        else 2
+                        if reasons - {"phase"}
+                        else 1
+                    )
+                    for k in (tick - 1, tick + 1):
+                        if k >= 0 and k not in known and start + k / target < end - 1e-8:
+                            priorities[k] = max(priorities.get(k, 0), priority)
+                else:
+                    wanted.update(range(max(0, tick - radius), tick + radius + 1))
         for reason in sorted(flagged):
             stats.reasons[reason] = stats.reasons.get(reason, 0) + 1
+    if v4:
+        # Cap extra full detections per minute. Resolve spatial/CTC disputes
+        # separately using the native-rate frames already read by stage 2.
+        budget = max(12, round((end - start) * 0.22))
+        # Favour neighbouring requests and distribute ties over the whole
+        # source. A noisy opening must not starve late short events.
+        blocks = {}
+        for k in sorted(priorities):
+            key = (
+                priorities[k],
+                int(k - 2 in priorities) + int(k + 2 in priorities),
+                k // (60 * target),
+            )
+            blocks.setdefault(key, []).append(k)
+        ranked = [
+            k
+            for _, _, _, k in sorted(
+                (-priority, -near, order, k)
+                for (priority, near, _), ticks in blocks.items()
+                for order, k in enumerate(ticks)
+            )
+        ]
+        stats.deferred += max(0, len(ranked) - budget)
+        return set(ranked[:budget])
     return {k for k in wanted - known if start + k / target < end - 1e-8}
 
 
@@ -216,6 +287,7 @@ def _supplement(
     end: float,
     stats: ScanStats,
     cancel_event=None,
+    frame_bytes=0,
 ) -> FrameStream:
     ticks = set.union(*targets.values())
     intervals = _intervals(ticks, rate)
@@ -226,6 +298,42 @@ def _supplement(
         cost = sum(b - a + 2.5 * rate for a, b in intervals)
         if cost >= last - first + 2.5 * rate:
             intervals = [(first, last)]
+    if v4_enabled() and len(intervals) > 4:
+        # Short seeks used to serialize decoder startup and leave the GPU
+        # idle. Bound both pending intervals and the number of retained images.
+        stride = rate // 5
+
+        def fetch(bounds):
+            left, right = bounds
+            origin = max(0, (left // stride - 1) * stride)
+            result = []
+            if cancel_event is not None and cancel_event.is_set():
+                return result
+            for i, _, images in stream(
+                rate, start + origin / rate, min(end, start + right / rate), False
+            ):
+                k = origin + i
+                if k < left or k >= right:
+                    continue
+                selected = {r: im for r, im in images.items() if k in targets[r]}
+                if selected:
+                    result.append((k, start + k / rate, selected))
+            return result
+
+        span = min(rate, max(1, (64 * 1024**2) // max(frame_bytes, 1)))
+        work = iter((i, min(i + span, b)) for a, b in intervals for i in range(a, b, span))
+        pending = deque()
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="Review") as pool:
+            while cancel_event is None or not cancel_event.is_set():
+                while len(pending) < 4 and (bounds := next(work, None)) is not None:
+                    pending.append(pool.submit(fetch, bounds))
+                    stats.windows += 1
+                if not pending:
+                    return
+                for item in pending.popleft().result():
+                    stats.supplemental += len(item[2])
+                    yield item
+        return
     for left, right in intervals:
         if cancel_event is not None and cancel_event.is_set():
             return
@@ -238,6 +346,8 @@ def _supplement(
             rate, start + origin / rate, min(end, start + right / rate), False
         ):
             k = origin + i
+            if not left <= k < right:
+                continue
             selected = {role: im for role, im in frames.items() if k in targets[role]}
             if selected:
                 stats.supplemental += len(selected)
@@ -261,14 +371,28 @@ def scan_video(
 ) -> dict[RoiRole, Estimate] | None:
     rate = settings.sample_fps
     span = end - start if end is not None else 1.0
+    v4 = v4_enabled()
+    partial = end if end is not None and end < meta.duration_sec else None
+    index = (
+        exposures.index_video(video_path, ffmpeg_path, cancel_event, start=start, end=partial)
+        if v4
+        else None
+    )
+    redundant = exposures.redundant_ticks(index, start, end) if rate in (5, 10) else set()
+    if index:
+        stats.time_source = f"packet_pts:v{index.stream}:{index.time_base}:{index.origin}"
+    grid = meta.fps >= 10 or index is not None
 
     def stream(stop, hz, lo, hi, ordered):
-        return stream_roi_frames_sharded(
+        # A non-grid seek can discard the exposure covering lo. Decode
+        # from a preceding cell, preserving the original phase.
+        pre = min(int(lo * hz + 1e-8), int(hz)) if index and lo == start else 0
+        source = stream_roi_frames_sharded(
             video_path,
             pixel_rects,
             hz,
             ffmpeg_path,
-            lo,
+            lo - pre / hz,
             hi,
             meta.duration_sec,
             cancel_event=stop,
@@ -276,30 +400,40 @@ def scan_video(
             ordered=ordered,
         )
 
+        for k, t, images in source:
+            if k >= pre:
+                yield k - pre, (lo + (k - pre) / hz if pre else t), images
+
     triggers = {role: [] for role in pixel_rects}
 
     def mark(index, selected):
         for role in selected:
             triggers[role].append(index)
 
-    def primary(stop):
-        if rate == 5 and meta.fps >= 10:
+    def primary_grid(stop):
+        if rate == 5 and grid:
             yield from probe_intervals(stream(stop, 10, start, end, False), stats)
             return
-        if rate == 10 and meta.fps >= 10 and diagnostic:
-            # Only an explicit diagnostic run computes the 5 Hz detector
-            # requests on the full-rate frames for cache replay.
+        if rate == 10 and grid and (diagnostic or v4):
+            # Simulate the adaptive 5 Hz acquisition without a second decode.
             source = probe_intervals(stream(stop, 10, start, end, False), ScanStats(), mark)
         else:
             # Cap the filter itself. Decimating its repeated output by
             # rounded frame number can skip a real exposure after a seek.
             hz = min(meta.fps, rate) if meta.fps > 0 else rate
             source = stream(stop, hz, start, end, False)
-        for index, ts, images in source:
-            if 0 < meta.fps < rate and meta.fps != 5:
-                ts = start + index / meta.fps
+        for frame_index, ts, images in source:
+            if index is None and 0 < meta.fps < rate and meta.fps != 5:
+                ts = start + frame_index / meta.fps
             stats.primary += len(images)
-            yield index * 2 if rate == 10 else index, ts, images
+            yield frame_index * 2 if rate == 10 else frame_index, ts, images
+
+    def primary(stop):
+        for k, t, images in primary_grid(stop):
+            if (k // 2 if rate == 10 else k) in redundant:
+                stats.duplicates += len(images)
+                continue
+            yield k, t, images
 
     def detect(frames, progress):
         return scan.detect_samples(
@@ -320,7 +454,7 @@ def scan_video(
 
     def primary_progress(fraction, message):
         # Probe-triggered detections do not consume nominal timeline ticks.
-        if rate == 5 and meta.fps >= 10:
+        if rate == 5 and grid:
             scanned = stats.primary
             if end is not None:
                 fraction = 0.46 * min(0.99, scanned / max(1, span * rate * len(pixel_rects)))
@@ -347,17 +481,47 @@ def scan_video(
             return None
         samples.sort(key=lambda s: s.timestamp_sec)
         common = None
-        if rate == 10 and meta.fps >= 10:
+        profiles = None
+        if v4 and grid and rate in (5, 10):
+            # Retain the public 5 Hz exposure when a VFR hold hits both phases.
+            stride = 2 if rate == 5 else 4
+            anchors = [s for s in samples if s.frame_idx % stride == stride // 2]
+            others = [s for s in samples if s.frame_idx % stride != stride // 2]
+            unique = exposures.unique_samples(anchors + others, index)
+            stats.duplicates += len(samples) - len(unique)
+            samples = sorted(unique, key=lambda s: s.timestamp_sec)
+            anchors = [s for s in samples if s.frame_idx % stride == stride // 2]
+            if settings.filter_background_text:
+                profiles = learn_profiles(anchors)
+            if rate == 10:
+                trigger_set = set(triggers[role])
+                low = [s for s in samples if s.frame_idx % 4 or s.frame_idx // 2 in trigger_set]
+                if low:
+                    first = estimate(
+                        low, role, settings, meta.duration_sec, start, end, profiles=profiles
+                    )
+                    wanted = requests(first, start, end, 10, ScanStats())
+                    selected = trigger_set | wanted
+                    subset = [s for s in samples if s.frame_idx % 4 or s.frame_idx // 2 in selected]
+                    common = (
+                        first
+                        if len(subset) == len(low)
+                        else estimate(
+                            subset,
+                            role,
+                            settings,
+                            meta.duration_sec,
+                            start,
+                            end,
+                            first,
+                            profiles=profiles,
+                        )
+                    )
+        elif rate == 10 and grid:
             subset = [s for s in samples if s.frame_idx % 4 == 2]
             if subset:
                 common = estimate(subset, role, settings, meta.duration_sec, start, end)
-        profiles = None
-        if (
-            rate == 5
-            and meta.fps >= 10
-            and role == RoiRole.MAIN
-            and settings.filter_background_text
-        ):
+        elif rate == 5 and grid and role == RoiRole.MAIN and settings.filter_background_text:
             profiles = learn_profiles([s for s in samples if s.frame_idx % 2])
         base = estimate(
             samples,
@@ -370,12 +534,15 @@ def scan_video(
             explain=bool(diagnostic),
             profiles=profiles,
         )
+        stats.ambiguous_layers += len(base.disputed)
         if base.prior:
             stats.phase_changes += sum(old != new for old, new in zip(base.prior, base.path.states))
         estimates[role] = base
         targets[role] = set()
-        if rate in (5, 10) and meta.fps >= target:
-            targets[role] = requests(base, start, end, target, stats)
+        if rate in (5, 10) and (meta.fps >= target or index is not None):
+            targets[role] = exposures.novel_ticks(
+                requests(base, start, end, target, stats), samples, index, target, start
+            )
 
         if diagnostic:
             diagnostic(
@@ -385,6 +552,9 @@ def scan_video(
                 target=target,
                 ticks=sorted(targets[role]),
                 triggers=triggers[role],
+                time_source=stats.time_source,
+                roi_pixels=pixel_rects[role],
+                grid_origin=start,
             )
     stats.requested = sum(map(len, targets.values()))
     if not stats.requested:
@@ -394,7 +564,8 @@ def scan_video(
         def source(hz, lo, hi, ordered):
             return stream(stop, hz, lo, hi, ordered)
 
-        yield from _supplement(source, targets, target, start, end, stats, stop)
+        frame_bytes = sum(w * h * 3 for _, _, w, h in pixel_rects.values())
+        yield from _supplement(source, targets, target, start, end, stats, stop, frame_bytes)
 
     def report(*_):
         if on_progress:
@@ -414,7 +585,9 @@ def scan_video(
         if not added:
             continue
         base = estimates[role]
-        combined = sorted(base.samples + added, key=lambda s: s.timestamp_sec)
+        combined = sorted(
+            base.samples + exposures.unique_samples(added, index), key=lambda s: s.timestamp_sec
+        )
         updated = estimate(
             combined,
             role,

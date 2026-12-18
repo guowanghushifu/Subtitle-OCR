@@ -10,6 +10,11 @@ from dataclasses import asdict
 from pathlib import Path
 from time import perf_counter
 
+if __package__:
+    from .ocr_metrics import summary
+else:
+    from ocr_metrics import summary
+
 from subtitle_ocr.core import OcrEngine, SubtitleOcrPipeline, find_ffmpeg, probe_video
 from subtitle_ocr.core.roi_detector import detect_main_subtitle_roi
 from subtitle_ocr.models import NormalizedRect, OcrSettings, RoiRole
@@ -26,7 +31,7 @@ def evaluate(truth, results, fps):
             overlap = max(0.0, min(b, y) - max(a, x))
             candidates.append((overlap / (max(b, y) - min(a, x)), j))
         iou, j = max(candidates, default=(0.0, -1))
-        if iou < 0.5:
+        if iou + 1e-9 < 0.5:
             errors.append(["missing", i, text])
             continue
         used.add(j)
@@ -236,6 +241,7 @@ def main():
                     "window": [lo, hi],
                     "scored": [start, end],
                     "content": content_metrics(truth, rows, matches),
+                    "ordered": summary(truth, rows, fps, end-start),
                     "total_entries": len(entries),
                     "gold": len(truth),
                     "short_gold": sum((b - a) / fps <= 0.5 for a, b, _ in truth),

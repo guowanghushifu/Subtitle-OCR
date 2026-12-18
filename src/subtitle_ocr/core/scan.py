@@ -15,6 +15,7 @@ from ..models import OcrSettings, RoiRole, VideoMeta
 from .coreml_static import (
     PreparedDetItem,
 )
+from .experiment import v4_enabled
 from .ffmpeg import (
     stream_roi_frames_sharded,
 )
@@ -128,9 +129,23 @@ def detect_samples(
             if not _safe_put(q, None):
                 break
 
-    raw_q: queue.Queue[tuple[int, float, RoiRole, np.ndarray] | None] = queue.Queue(maxsize=24)
+    # Account for full-height and dual-ROI jobs. Keep memory bounded even
+    # when a user manually chooses a very wide search region.
+    raw_limit, prep_limit = 24, 48
+    gpu_limit, post_limit = max(4, det_workers * 3), 12
+    if v4_enabled():
+        frame_bytes = max((w * h * 3 for _, _, w, h in pixel_rects.values()), default=1)
+        tensor_bytes = 3 * 512 * 960 * 4
+        raw_limit = max(1, min(raw_limit, (96 * 1024**2) // max(1, frame_bytes)))
+        prep_limit = max(1, min(prep_limit, (192 * 1024**2) // (frame_bytes + tensor_bytes)))
+        # A queue entry after batching still owns the original frames.
+        batch_limit = max(1, (384 * 1024**2) // (16 * (frame_bytes + tensor_bytes)))
+        gpu_limit, post_limit = min(gpu_limit, batch_limit), min(post_limit, batch_limit)
+    raw_q: queue.Queue[tuple[int, float, RoiRole, np.ndarray] | None] = queue.Queue(
+        maxsize=raw_limit
+    )
     prep_q: queue.Queue[tuple[int, float, RoiRole, PreparedDetItem] | None] = queue.Queue(
-        maxsize=48
+        maxsize=prep_limit
     )
     gpu_q: queue.Queue[
         tuple[
@@ -140,10 +155,10 @@ def detect_samples(
             np.ndarray,
         ]
         | None
-    ] = queue.Queue(maxsize=max(4, det_workers * 3))
+    ] = queue.Queue(maxsize=gpu_limit)
     post_q: queue.Queue[
         tuple[list[tuple[int, float, RoiRole, PreparedDetItem]], np.ndarray] | None
-    ] = queue.Queue(maxsize=12)
+    ] = queue.Queue(maxsize=post_limit)
 
     raw_records_by_role: dict[RoiRole, list[Sample]] = {role: [] for role in pixel_rects}
     records_lock = threading.Lock()
@@ -169,17 +184,21 @@ def detect_samples(
 
     def _decode_worker() -> None:
         try:
-            stream = frames(stream_cancel) if frames else stream_roi_frames_sharded(
-                video_path=video_path,
-                roi_pixel_rects=pixel_rects,
-                sample_fps=settings.sample_fps,
-                ffmpeg_path=ffmpeg_path,
-                start_sec=safe_start,
-                end_sec=safe_end,
-                duration_sec=meta.duration_sec,
-                cancel_event=stream_cancel,
-                hdr_lut=hdr_lut,
-                ordered=False,
+            stream = (
+                frames(stream_cancel)
+                if frames
+                else stream_roi_frames_sharded(
+                    video_path=video_path,
+                    roi_pixel_rects=pixel_rects,
+                    sample_fps=settings.sample_fps,
+                    ffmpeg_path=ffmpeg_path,
+                    start_sec=safe_start,
+                    end_sec=safe_end,
+                    duration_sec=meta.duration_sec,
+                    cancel_event=stream_cancel,
+                    hdr_lut=hdr_lut,
+                    ordered=False,
+                )
             )
             for global_idx, ts, role_frames in stream:
                 if _should_stop():
