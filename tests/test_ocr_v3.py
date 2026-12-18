@@ -696,9 +696,12 @@ def test_roi_conversion_is_explicit_and_matches_full_frame(pixel_format):
         )
         return np.frombuffer(raw, np.uint8).reshape(2, height, width, 3)
 
+    # A single-thread full-frame reference avoids threaded NV12 slice artifacts.
     full = render("scale=iw:ih:threads=1,format=bgr24", 640, 360)
     for x, y, w, h in [(21, 33, 398, 198), (0, 0, 123, 73), (511, 253, 129, 107)]:
-        actual = render(_crop_bgr(x, y, w, h), w, h)
+        filters = _crop_bgr(x, y, w, h)
+        assert "threads=" not in filters
+        actual = render(filters, w, h)
         np.testing.assert_array_equal(actual, full[:, y : y + h, x : x + w])
 
 

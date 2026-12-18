@@ -483,8 +483,10 @@ def _crop_bgr(x: int, y: int, w: int, h: int) -> str:
     crop. An explicit identity-size scale pins conversion after both.
     Keep four pixels for bicubic chroma interpolation. Align to the
     8-pixel dithering grid, preserving input width modulo 16 so swscale
-    uses the same SIMD path. Use one scaler thread per shard to avoid
-    NV12 slice artifacts and oversubscribing CPUs on multi-shard runs.
+    uses the same SIMD path. Let FFmpeg schedule the scaler threads.
+    Converting NV12 directly to BGR can corrupt rows at slice boundaries
+    with threaded swscale. Negotiate a planar layout for NV12 first.
+    Other formats (including P010) can pass through the first scale.
     """
     left = max(0, (x - 4) // 16 * 16)
     top = max(0, (y - 4) // 8 * 8)
@@ -493,7 +495,8 @@ def _crop_bgr(x: int, y: int, w: int, h: int) -> str:
     height = f"ih-{top}-8*max(0,floor((ih-{y+h+4})/8))"
     return (
         f"crop='{width}':'{height}':{left}:{top}:exact=1,"
-        f"scale=iw:ih:threads=1,format=bgr24,crop={w}:{h}:{x-left}:{y-top}:exact=1"
+        "scale=iw:ih,noformat=nv12,scale=iw:ih,format=bgr24,"
+        f"crop={w}:{h}:{x-left}:{y-top}:exact=1"
     )
 
 
