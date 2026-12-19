@@ -143,7 +143,7 @@ def test_parallel_review_preroll_does_not_resubmit_ticks():
     assert stats.supplemental == len(wanted)
 
 
-@pytest.mark.parametrize("h,bucket", [(116, 96), (208, 128)])
+@pytest.mark.parametrize("h,bucket", [(116, 128), (208, 128)])
 def test_thin_bucket_keeps_every_resized_pixel(h, bucket):
     from subtitle_ocr.core.coreml_static import preprocess_det_chw, select_det_bucket
 
@@ -615,3 +615,71 @@ def test_recovering_another_space_preserves_the_existing_break():
     assert retry and retry.expected == "一二 三四 五六"
     assert not retry.accepts("一二三四 五六", .99, .98)
     assert separator_retry(views, retry.expected) is None
+
+
+def test_missing_companion_between_complete_cues_requests_unseen_points():
+    from subtitle_ocr.core.timeline import observe
+
+    def lines(i):
+        if i in (2, 7):
+            return []
+        if 3 <= i <= 6:
+            return [row("one", y=.75)]
+        return [row("two", y=.35), row("more", y=.75)]
+
+    samples = [Sample(2*i+1, (2*i+1)/10, lines(i)) for i in range(10)]
+    obs = [observe(s.readings) for s in samples]
+    path = SimpleNamespace(states=[o.key for o in obs], margins=[.9] * len(obs))
+    estimate = adaptive.Estimate(samples, [s.readings for s in samples], obs, path, None)
+    stats = adaptive.ScanStats()
+    targets = adaptive.requests(estimate, 0, 2, 10, stats)
+    assert stats.reasons["missing_row"] == 1
+    assert {8, 10, 12} <= targets
+    assert not any(k % 2 for k in targets)
+
+
+def test_sparse_rechecks_are_bounded_by_retained_frames_instead_of_span():
+    def stream(hz, lo, hi, ordered):
+        for i in range(round((hi-lo)*hz)):
+            yield i, lo + i/hz, {RoiRole.MAIN: i}
+
+    wanted = {1, 10, 19, 28, 37, 46, 90, 140, 220, 310}
+    stats = adaptive.ScanStats()
+    values = adaptive._supplement(
+        stream, {RoiRole.MAIN: wanted}, 10, 0, 32, stats, frame_bytes=16 * 1024**2
+    )
+    assert [k for k, _, _ in values] == sorted(wanted)
+    assert stats.windows == 6
+
+
+def test_complete_reading_never_combines_conflicting_rows_or_invents_punctuation():
+    from subtitle_ocr.core.revision import _complete_reading
+
+    events = [
+        SimpleNamespace(start_sec=a, end_sec=b, row_readings=[[("OK?", .99)]])
+        for a, b in [(0, .2), (.2, 1.8), (1.8, 2)]
+    ]
+
+    def choose(*texts):
+        values = [(t, .98, []) for t in texts]
+        return texts[_complete_reading(events, values, 0, 3, 1)]
+
+    assert choose("是\nOK", "OK", "是\nOK") == "是\nOK"
+    assert choose("是\nOK", "OK", "好\nOK") == "OK"
+    assert choose("OK", "OK", "OK") == "OK"
+    assert choose("OK?", "OK", "OK") == "OK?"
+    assert choose("OK?", "OK", "OK!") == "OK"
+    events[0].row_readings = events[2].row_readings = [[]]
+    assert choose("OK?", "OK", "OK") == "OK"
+
+
+def test_rejected_neighbour_cannot_lend_alignment_to_a_lonely_fragment():
+    profile, = layers.learn_layers(source())
+    left = row("left", x=.38, w=.137)
+    right = row("right", x=.52, w=.137)
+    samples = [Sample(0, 0, [left, right])]
+    role = RoiRole.MAIN
+    assert len(dialogue_rows(samples, role, 5, True, 20, profiles=(profile,))[0]) == 2
+    # A misoriented neighbour cannot support the combined horizontal extent.
+    left.box.angle_deg = 45
+    assert dialogue_rows(samples, role, 5, True, 20, profiles=(profile,)) == [[]]

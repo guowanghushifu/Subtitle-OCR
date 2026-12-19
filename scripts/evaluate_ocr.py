@@ -62,18 +62,26 @@ def content_metrics(truth, results, matches):
     """
     references = [0] * len(truth)
     predictions = [0] * len(results)
+    exact_overlaps = []
     for i, (a, b, _) in enumerate(truth):
         for j, (x, y, _) in enumerate(results):
             overlap = min(b, y) - max(a, x)
             if overlap > 0 and 2 * overlap >= min(b - a, y - x):
                 references[i] += 1
                 predictions[j] += 1
+                if truth[i][2] == results[j][2]:
+                    exact_overlaps.append((i, j))
 
     def punctuation(text):
         return "".join(c for c in text if unicodedata.category(c).startswith("P"))
 
     pairs = [(truth[m["index"]][2], results[m["result"]][2]) for m in matches]
     return {
+        # Content-only: tolerate timing jitter, but a duplicate, partial
+        # split or merged neighbour disqualifies the entire reference.
+        "unique_exact": sum(
+            references[i] == predictions[j] == 1 for i, j in exact_overlaps
+        ),
         "splits": sum(n > 1 for n in references),
         "merges": sum(n > 1 for n in predictions),
         "independent_extras": predictions.count(0),

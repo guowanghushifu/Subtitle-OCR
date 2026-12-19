@@ -132,3 +132,14 @@ def test_edge_hash_dhash_discriminates_padded_english_sentences() -> None:
     assert edge_hash_distance(v1.edge_hash, v2.edge_hash) > 12
 
     assert len({v1.edge_hash, v2.edge_hash, v3.edge_hash, v4.edge_hash}) == 4
+
+
+def test_uint8_histogram_quantiles_match_linear_interpolation():
+    from subtitle_ocr.core.measurements import _gray_percentiles
+
+    rng = np.random.default_rng(42)
+    for n in (1, 2, 8, 35, 255, 256, 4097):
+        image = rng.integers(0, 256, (n, 7), np.uint8)[:, ::2]
+        for gray in (image, image & 0x80, image * 0):
+            expected = np.percentile(gray, [5, 15, 50, 85, 95])
+            np.testing.assert_allclose(_gray_percentiles(gray), expected, atol=1e-12)

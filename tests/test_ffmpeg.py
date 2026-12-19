@@ -720,7 +720,8 @@ def test_shard_queue_maxsize_respects_4k_byte_budget(
     assert observed_maxsizes == [16]
 
 
-def test_extract_window_frames_keep_ranges(tmp_path: Path) -> None:
+@pytest.mark.parametrize("rate,origin", [("25", 0.0), ("24000/1001", 0.373)])
+def test_extract_window_frames_keep_ranges(tmp_path: Path, rate: str, origin: float) -> None:
     ff = find_ffmpeg()
     assert ff is not None, "ffmpeg must be installed locally for ffmpeg tests"
 
@@ -734,7 +735,7 @@ def test_extract_window_frames_keep_ranges(tmp_path: Path) -> None:
             "-f",
             "lavfi",
             "-i",
-            "testsrc2=s=320x180:r=25:d=2",
+            f"testsrc2=s=320x180:r={rate}:d=2",
             "-c:v",
             "libx264",
             "-pix_fmt",
@@ -750,18 +751,18 @@ def test_extract_window_frames_keep_ranges(tmp_path: Path) -> None:
         video_path=sample_mp4,
         meta=meta,
         crop_rect=crop,
-        start_sec=0.0,
+        start_sec=origin,
         end_sec=2.0,
         ffmpeg_path=ff,
     )
-    assert len(full_frames) >= 40
+    assert len(full_frames) >= (40 if origin == 0 else 35)
 
     assert (
         extract_window_frames(
             video_path=sample_mp4,
             meta=meta,
             crop_rect=crop,
-            start_sec=0.0,
+            start_sec=origin,
             end_sec=2.0,
             ffmpeg_path=ff,
             keep_ranges=[],
@@ -775,7 +776,7 @@ def test_extract_window_frames_keep_ranges(tmp_path: Path) -> None:
         video_path=sample_mp4,
         meta=meta,
         crop_rect=crop,
-        start_sec=0.0,
+        start_sec=origin,
         end_sec=2.0,
         ffmpeg_path=ff,
         keep_ranges=ranges,

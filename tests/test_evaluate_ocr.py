@@ -36,9 +36,21 @@ def test_overlaps_separate_split_merge_and_background(monkeypatch):
     results = [[0, 20, "A"], [20, 30, "A"], [30, 90, "B"], [92, 100, "D"]]
     matches, _ = evaluate(truth, results, 30)
     assert content_metrics(truth, results, matches) == {
+        "unique_exact": 0,
         "splits": 1,
         "merges": 1,
         "independent_extras": 1,
         "fewer_lines": 1,
         "punctuation_mismatch": 1,
     }
+
+
+def test_unique_content_excludes_duplicates_and_keeps_real_repetitions(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+    from scripts.evaluate_ocr import content_metrics, evaluate
+
+    truth = [[0, 30, "A"], [40, 70, "A"], [70, 100, "B"]]
+    results = [[1, 21, "A"], [21, 30, "A"], [39, 68, "A"], [72, 99, "B"]]
+    matches, _ = evaluate(truth, results, 30)
+    assert all(m["exact"] for m in matches)
+    assert content_metrics(truth, results, matches)["unique_exact"] == 2
