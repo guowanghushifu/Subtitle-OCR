@@ -119,13 +119,13 @@ class SettingsDialog(QtWidgets.QDialog):
             "默认 5 fps，每 200 毫秒检测一次，短暂变化和疑难片段按需补到 10 fps。"
             "10 fps 每 100 毫秒检测一次，源帧率足够时疑难片段可补到 20 fps。"
         )
-        form.addRow("阶段1检测采样帧率：", self.combo_fps)
+        form.addRow("阶段 1 检测采样帧率：", self.combo_fps)
 
         self.chk_refine = QtWidgets.QCheckBox(
-            "启用时间轴校准（阶段2/3，局部精修起止时间）"
+            "启用时间轴校准（精修字幕起止时间与分句）"
         )
         self.chk_refine.setToolTip(
-            "对换句前后的画面加密采样，最高 25 fps。难以区分的边界会用文字复核。"
+            "阶段 2 在换句前后加密采样，最高 25 fps。阶段 3 结合识别文字复核分句与起止时间。"
         )
         form.addRow(self.chk_refine)
 

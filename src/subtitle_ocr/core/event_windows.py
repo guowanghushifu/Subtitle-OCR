@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 
 from ..models import OcrSettings, RoiRole, VideoMeta
+from . import progress
 from .coreml_static import (
     downscale_crop_for_rec,
 )
@@ -591,12 +592,10 @@ def measure_events(
 
     if total_work == 0:
         if on_progress:
-            on_progress(0.75, "阶段2/3：字幕复采与时间轴精修")
+            on_progress(progress.STAGE2_START, "阶段 2/3：没有需要提取的字幕图像")
         return line_views_by_role, []
 
-    if on_progress:
-        on_progress(0.50, f"阶段2/3：字幕复采与时间轴精修 (0/{total_work})")
-
+    action = "提取高清字幕与精修时间轴" if settings.enable_boundary_refine else "提取高清字幕图像"
     done_work = 0
     step_sec = 1.0 / max(0.2, float(settings.sample_fps))
     max_end = (
@@ -625,12 +624,12 @@ def measure_events(
 
     def _update_stage2_progress() -> None:
         if on_progress:
-            pct = 0.50 + 0.25 * min(1.0, done_work / float(total_work))
             on_progress(
-                pct,
-                f"阶段2/3：字幕复采与时间轴精修 ({done_work}/{total_work})",
+                progress.fraction(progress.STAGE2_START, progress.STAGE3_START, done_work, total_work),
+                f"阶段 2/3：{action} (任务 {done_work}/{total_work})",
             )
 
+    _update_stage2_progress()
     trace_rows = {}
 
     def _finalize_event_task(

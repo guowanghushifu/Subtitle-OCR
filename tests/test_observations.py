@@ -930,6 +930,42 @@ def test_selective_sampling_cannot_change_the_global_alignment(monkeypatch, tmp_
     assert result[role].path.states[-1] == ("2",)
 
 
+@pytest.mark.parametrize("hz", [5, 10])
+def test_supplement_progress_uses_requested_rate_and_counts_actual_frames(monkeypatch, tmp_path, hz):
+    from subtitle_ocr.core import adaptive
+    from subtitle_ocr.models import VideoMeta
+
+    role = RoiRole.MAIN
+    meta = VideoMeta(tmp_path / "video.mp4", 200, 100, 30, 2.0)
+    updates = []
+    stats = adaptive.ScanStats()
+
+    def stream(_path, _rects, rate, _ff, start, end, _duration, **kwargs):
+        for i in range(round((end - start) * rate)):
+            yield i, start + i / rate, {role: np.zeros((100, 200, 3), np.uint8)}
+
+    def detect(*args, frames, **kwargs):
+        samples = [Sample(k, t, []) for k, t, _ in frames(None)]
+        # A fast decode may finish before the first progress poll.
+        if not stats.requested:
+            args[-1](0.0, "")
+        return {role: samples}
+
+    monkeypatch.setattr(adaptive.exposures, "index_video", lambda *args, **kwargs: None)
+    monkeypatch.setattr(adaptive, "stream_roi_frames_sharded", stream)
+    monkeypatch.setattr(adaptive.scan, "detect_samples", detect)
+    monkeypatch.setattr(adaptive, "requests", lambda *args: {3, 5} if hz == 10 else {4, 6})
+    adaptive.scan_video(
+        None, tmp_path, meta.path, meta, {role: (0, 0, 200, 100)}, OcrSettings(sample_fps=hz),
+        0, 2, None, None, lambda p, m: updates.append((p, m)), stats,
+    )
+    assert updates[0][1].endswith("(00:00:02 / 00:00:02)")
+    assert updates[-2:] == [
+        (0.55, f"阶段 1/3：疑难片段补采 ({2 * hz} fps，0/2)"),
+        (0.59, f"阶段 1/3：疑难片段补采 ({2 * hz} fps，2/2)"),
+    ]
+
+
 def test_phase_difference_alone_requests_new_source_frames():
     from subtitle_ocr.core import adaptive
 

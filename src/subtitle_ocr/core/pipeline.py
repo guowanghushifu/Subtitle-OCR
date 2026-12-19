@@ -8,7 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from ..models import NormalizedRect, OcrSettings, RoiRole, SubtitleEntry
-from . import adaptive, event_windows, readout
+from . import adaptive, event_windows, progress, readout
 from .ffmpeg import (
     build_hdr_to_sdr_lut,
     probe_video,
@@ -24,6 +24,7 @@ class SubtitleOcrPipeline:
     """Extracts timed subtitles for MAIN and optional TOP_NOTE ROIs."""
 
     version = "v4.3"
+    progress_marks = (progress.SCAN_END, progress.STAGE2_START, progress.STAGE3_START, 1.0)
 
     def __init__(self, ocr_engine: OcrEngine, ffmpeg_path: Path) -> None:
         self.ocr_engine = ocr_engine
@@ -47,6 +48,8 @@ class SubtitleOcrPipeline:
         if RoiRole.MAIN not in rois:
             raise ValueError("必须设置主字幕框（MAIN ROI）")
 
+        if on_progress:
+            on_progress(0.0, "阶段 1/3：读取视频信息")
         meta = probe_video(video_path, self.ffmpeg_path)
         pixel_rects: dict[RoiRole, tuple[int, int, int, int]] = {
             role: rect.to_pixel_rect(meta.width, meta.height) for role, rect in rois.items()
@@ -81,6 +84,8 @@ class SubtitleOcrPipeline:
         )
         if estimates is None or cancelled():
             return []
+        if on_progress:
+            on_progress(progress.SUPPLEMENT_END, "阶段 1/3：整理字幕片段")
         events_by_role = {}
         for role in list(estimates):
             estimate = estimates.pop(role)
@@ -125,7 +130,7 @@ class SubtitleOcrPipeline:
                 )
             del estimate, samples
 
-        # Stage 2 (0.50 -> 0.75): Coalesced Frame Pull + Changepoint Refinement + Aligned Views
+        # Stage 2: Coalesced Frame Pull + Changepoint Refinement + Aligned Views
         line_views_by_role, ambiguous_boundaries = event_windows.measure_events(
             self.ffmpeg_path,
             video_path=video_path,
@@ -143,7 +148,7 @@ class SubtitleOcrPipeline:
         if cancel_event is not None and cancel_event.is_set():
             return []
 
-        # Stage 3 (0.75 -> 1.00): Batched GPU Rec + Aligned CTC Fusion + Readout
+        # Stage 3: Batched GPU Rec + Aligned CTC Fusion + Readout
         final_entries = readout.read_events(
             self.ocr_engine,
             meta=meta,

@@ -14,6 +14,7 @@ import cv2
 import numpy as np
 
 from ..models import OcrSettings, RoiRole, SubtitleEntry, VideoMeta
+from . import progress
 from .character_evidence import REVIEW_SCORE, GlyphLibrary, LineEvidence, measure_line, select_line
 from .coreml_static import (
     REC_WIDTH_BUCKETS,
@@ -118,9 +119,6 @@ def read_events(
     pending=None,
     counts=None,
 ) -> list[SubtitleEntry]:
-    if on_progress:
-        on_progress(0.75, "阶段3/3：去背景融合识别...")
-
     event_keys: list[tuple[RoiRole, int]] = [
         (role, ev_idx) for role, events in events_by_role.items() for ev_idx in range(len(events))
     ]
@@ -132,6 +130,8 @@ def read_events(
     total_amb_crops = sum(len(fc) for amb in ambiguous_boundaries for fc in amb.crops_per_frame)
     total_crops = total_event_crops + total_amb_crops
     if total_crops == 0:
+        if on_progress:
+            on_progress(progress.STAGE3_START, "阶段 3/3：生成字幕结果")
         return render(
             events_by_role, {}, settings, meta.duration_sec, diagnostic,
             pending=pending, counts=counts,
@@ -142,6 +142,23 @@ def read_events(
     library = GlyphLibrary()
     character = engine.character_list
     processed_crops = 0
+
+    def _emit_stage3_progress(*, retry: bool = False) -> None:
+        if on_progress:
+            # Retries run between width buckets. They do not add to the
+            # original image count or move the progress bar backwards.
+            action = (
+                "复核疑难文字与标点" if retry
+                else f"多帧融合识别 (图像 {processed_crops}/{total_crops})"
+            )
+            on_progress(
+                progress.fraction(
+                    progress.STAGE3_START, progress.FUSION_END, processed_crops, total_crops
+                ),
+                f"阶段 3/3：{action}",
+            )
+
+    _emit_stage3_progress()
     decoded_lines: dict[tuple[RoiRole, int], list[tuple[ConsensusLineBox, str, float]]] = {}
     confirmed: dict[tuple[RoiRole, int], set[int]] = {}
     amb_box_decoded: dict[tuple[int, int, int], tuple[str, float]] = {}
@@ -259,14 +276,6 @@ def read_events(
             decoded.append((a_idx, f_idx, b_idx, txt, conf))
         return decoded
 
-    def _emit_stage3_progress() -> None:
-        if on_progress:
-            pct = 0.75 + 0.20 * min(1.0, processed_crops / float(total_crops))
-            on_progress(
-                pct,
-                f"阶段3/3：去背景融合识别 ({processed_crops}/{total_crops})",
-            )
-
     n_fuse = min(4, max(1, (os.cpu_count() or 4) // 2))
     pending_fuses: deque[tuple[str, int, Future[Any]]] = deque()
     retries_by_bucket: dict[int, list[_Retry]] = {}
@@ -335,6 +344,7 @@ def read_events(
     def _run_retries_for_bucket(retry_bw: int, retry_items: list[_Retry]) -> bool:
         if not retry_items:
             return True
+        _emit_stage3_progress(retry=True)
         if callable(iter_bucket_fn):
             r_counts = [len(item.crops) for item in retry_items]
 
@@ -521,6 +531,8 @@ def read_events(
                 if same_bw_retries:
                     if not _run_retries_for_bucket(bucket_w, same_bw_retries):
                         return []
+                    if processed_crops < total_crops:
+                        _emit_stage3_progress()
 
                 amb_items = amb_items_by_bucket.pop(bucket_w, [])
                 if amb_items:
@@ -581,6 +593,8 @@ def read_events(
             for _, _, fut in pending_fuses:
                 fut.cancel()
 
+    if on_progress:
+        on_progress(progress.FUSION_END, "阶段 3/3：核对字幕文字")
     event_texts: dict[tuple[RoiRole, int], tuple[str, float, list[ConsensusLineBox]]] = {}
     for role, events in events_by_role.items():
         for ev_idx in range(len(events)):
@@ -650,6 +664,8 @@ def read_events(
             if joined_txt:
                 event_texts[(role, ev_idx)] = (joined_txt, mean_conf, lboxes)
 
+    if on_progress and settings.enable_boundary_refine:
+        on_progress(progress.TIMING_START, "阶段 3/3：校正字幕分句与时间轴")
     # Refine any visually ambiguous transitions from bucketed GPU Rec results
     if total_amb_crops > 0 and ambiguous_boundaries:
         amb_frame_texts: dict[tuple[int, int], str] = {}
@@ -751,6 +767,8 @@ def read_events(
 
     if settings.enable_boundary_refine:
         events_by_role, event_texts = revise(events_by_role, event_texts, diagnostic)
+    if on_progress:
+        on_progress(progress.OUTPUT_START, "阶段 3/3：生成字幕结果")
     return render(
         events_by_role, event_texts, settings, meta.duration_sec, diagnostic,
         pending=pending, counts=counts,

@@ -14,7 +14,7 @@ import cv2
 import numpy as np
 
 from ..models import OcrSettings, RoiRole, VideoMeta
-from . import exposures, scan
+from . import exposures, progress, scan
 from .candidates import Layout, dialogue_rows, learn_profiles
 from .ffmpeg import stream_roi_frames_sharded
 from .observations import Reading, Sample
@@ -461,7 +461,7 @@ def scan_video(
                 continue
             yield k, t, images
 
-    def detect(frames, progress):
+    def detect(frames, callback):
         return scan.detect_samples(
             engine,
             ffmpeg_path,
@@ -474,23 +474,22 @@ def scan_video(
             span,
             hdr_lut,
             cancel_event,
-            progress,
+            callback,
             frames=frames,
             stats=stats,
             **({"trace_frame": diagnostic.includes} if hasattr(diagnostic, "includes") else {}),
             reuse=frames is primary and grid and rate in (5, 10),
         )
 
-    def primary_progress(fraction, message):
-        # Probe-triggered detections do not consume nominal timeline ticks.
-        if rate == 5 and grid:
-            scanned = stats.primary
-            if end is not None:
-                fraction = 0.46 * min(0.99, scanned / max(1, span * rate * len(pixel_rects)))
-            message = scan._format_stage1_progress_msg(
-                scanned, rate, len(pixel_rects), span, end is not None
-            )
-        on_progress(fraction, message)
+    def primary_progress(*_):
+        # Count grid positions before PTS deduplication, excluding extra probes.
+        hz = rate if grid or meta.fps <= 0 else min(rate, meta.fps)
+        scanned = stats.primary
+        fraction = min(0.99, scanned / max(1, span * hz * len(pixel_rects)))
+        on_progress(
+            progress.SCAN_END * fraction,
+            scan._format_stage1_progress_msg(scanned, hz, len(pixel_rects), span, end is not None),
+        )
 
     records = detect(primary, primary_progress if on_progress else None)
     if records is None:
@@ -501,7 +500,7 @@ def scan_video(
             + 0.5 / rate
         )
     if on_progress:
-        on_progress(0.46, "阶段1/3：检查观测冲突与换句证据")
+        on_progress(progress.SCAN_END, "阶段 1/3：分析字幕特征与换句位置")
     estimates = {}
     targets = {}
     target = int(2 * rate)
@@ -592,18 +591,23 @@ def scan_video(
         frame_bytes = sum(w * h * 3 for _, _, w, h in pixel_rects.values())
         yield from _supplement(source, targets, target, start, end, stats, stop, frame_bytes)
 
+    last_reported = -1
+
     def report(*_):
-        if on_progress:
+        nonlocal last_reported
+        if on_progress and last_reported != stats.supplemental:
             done = stats.supplemental
+            last_reported = done
             on_progress(
-                0.46 + 0.03 * done / stats.requested,
-                f"阶段1/3：按需补采 {target} fps ({done}/{stats.requested})",
+                progress.fraction(progress.SCAN_END, progress.SUPPLEMENT_END, done, stats.requested),
+                f"阶段 1/3：疑难片段补采 ({target} fps，{done}/{stats.requested})",
             )
 
     report()
     more = detect(extra, report)
     if more is None:
         return None
+    report()
     for role, added in more.items():
         if cancel_event is not None and cancel_event.is_set():
             return None

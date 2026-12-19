@@ -126,8 +126,8 @@ def test_batch_panel_and_settings_dialog(qapp: QtWidgets.QApplication, tmp_path:
     assert cfg.ocr_settings.similarity_threshold == 0.90
     dlg = SettingsDialog(cfg, active_backend="CoreML MLProgram (Apple GPU)")
     assert not hasattr(dlg, "spin_sim")
-    assert "阶段2/3" in dlg.chk_refine.text()
-    assert "阶段2/2" not in dlg.chk_refine.text()
+    assert "精修字幕起止时间与分句" in dlg.chk_refine.text()
+    assert "阶段 2" in dlg.chk_refine.toolTip() and "阶段 3" in dlg.chk_refine.toolTip()
     assert dlg.chk_filter_bg.isChecked() is True
     assert dlg.spin_threads.isEnabled() is False
     small_idx = dlg.combo_model.findData("small")
@@ -2956,10 +2956,15 @@ def test_per_video_batch_selection_and_safe_publication(qapp, tmp_path, monkeypa
         detected.append(kwargs["video_path"])
         if detected[-1] == sources[-1]:
             return AutoDetectRoiResult(False, reason="no band")
+        kwargs["on_progress"](1.0, "主字幕位置检测完成")
+        assert win.progress_bar.value() == 10
         return AutoDetectRoiResult(True, rects[2])
 
     def run(self, **kwargs):
         used.append(kwargs["rois"][RoiRole.MAIN])
+        kwargs["on_progress"](0.60, "阶段 2/3：提取高清字幕图像")
+        assert win.progress_bar.value() == (64 if len(used) == 3 else 60)
+        assert win.lbl_stage.text() == f"[队列 #{len(used)}] 阶段 2/3：提取高清字幕图像"
         return [SubtitleEntry(RoiRole.MAIN, 1, 2, "输出")]
 
     monkeypatch.setattr(worker, "detect_main_subtitle_roi", locate)

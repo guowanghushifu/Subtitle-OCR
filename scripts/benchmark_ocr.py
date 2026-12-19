@@ -83,13 +83,16 @@ def main():
     stages = {}
     last = -10
 
+    # Older checkouts use different progress weights.
+    marks = getattr(pipe, "progress_marks", (0.46, 0.5, 0.75, 1.0))
+
     def progress(p, message):
         nonlocal last
         now = perf_counter() - start
         if now - last >= 15 or p == 1:
             print(round(now, 2), round(p, 4), message, flush=True)
             last = now
-        for fraction in (0.46, 0.5, 0.75, 1.0):
+        for fraction in marks:
             if p >= fraction:
                 stages.setdefault(fraction, now)
 

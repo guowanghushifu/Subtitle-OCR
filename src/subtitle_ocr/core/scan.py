@@ -21,6 +21,7 @@ from .ffmpeg import (
 from .first_read import Line, read_stream
 from .observations import Sample, measure, recognize
 from .ocr_engine import OcrEngine
+from .progress import SCAN_END
 
 ProgressCallback = Callable[[float, str], None]
 
@@ -48,10 +49,10 @@ def _format_stage1_progress_msg(
         safe_span = max(0.0, float(span_sec))
         clamped_sec = min(safe_span, scanned_sec)
         return (
-            "阶段1/3：检测与逐行初读 "
-            f"(已扫描 {_format_progress_tc(clamped_sec)} / {_format_progress_tc(safe_span)})"
+            "阶段 1/3：检测与初步识别 "
+            f"({_format_progress_tc(clamped_sec)} / {_format_progress_tc(safe_span)})"
         )
-    return f"阶段1/3：检测与逐行初读 (已扫描 {_format_progress_tc(scanned_sec)})"
+    return f"阶段 1/3：检测与初步识别 ({_format_progress_tc(scanned_sec)})"
 
 
 class _CombinedStopEvent:
@@ -432,7 +433,7 @@ def detect_samples(
                 last_reported_done = cur_done
                 frac = min(0.99, cur_done / float(est_total))
                 on_progress(
-                    0.46 * frac,
+                    SCAN_END * frac,
                     _format_stage1_progress_msg(
                         done_items=cur_done,
                         sample_fps=eff_fps,
