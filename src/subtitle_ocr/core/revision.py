@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, replace
 from difflib import SequenceMatcher
 from itertools import groupby
 from math import inf
+from unicodedata import category
 
 import cv2
 import numpy as np
@@ -300,6 +301,48 @@ def segment_costs(events, values):
     return list(reversed(groups))
 
 
+def _complete_reading(events, values, first, last, winner):
+    """Choose an observed extension only within one verified continuous cue.
+
+    Competing extensions cannot corroborate each other. Compare support for
+    entire readings, never attach an isolated glyph or row to another cue.
+    """
+    text = values[winner][0]
+    chosen = _layout_key(text)
+    candidates = defaultdict(list)
+    for k in range(first, last):
+        other = values[k][0]
+        key = _layout_key(other)
+        if len(key) > len(chosen) and all(t in key for t in chosen):
+            candidates[key].append(k)
+        elif len(other) > len(text) and other.startswith(text) and all(
+            category(ch).startswith("P") for ch in other[len(text):]
+        ):
+            candidates[key].append(k)
+    if len(candidates) != 1:
+        return winner
+    key, ids = next(iter(candidates.items()))
+
+    def duration(k):
+        return events[k].end_sec - events[k].start_sec
+
+    selected = max(ids, key=duration)
+    if len(key) > len(chosen):
+        span = events[last - 1].end_sec - events[first].start_sec
+        if len(ids) >= 2 or sum(map(duration, ids)) >= span / 2:
+            return selected
+    else:
+        # A native punctuation reading also needs independent support
+        # from the disputed row. Use the time-cell votes, excluding copies.
+        votes = Counter(
+            t for event in events[first:last] if len(event.row_readings) == len(key)
+            for t, c in event.row_readings[-1] if c >= 0.90
+        )
+        if votes[values[selected][0].splitlines()[-1]] >= 2:
+            return selected
+    return winner
+
+
 def revise(events_by_role, texts, diagnostic=None):
     """Choose native-frame segments before applying export settings."""
     resolved, outputs = {}, {}
@@ -308,22 +351,8 @@ def revise(events_by_role, texts, diagnostic=None):
         resolved[role] = []
         for j, (first, last, winner, cost, margin) in enumerate(segment_costs(events, values)):
             a, b = events[first], events[last - 1]
-            # A missed companion is not a vote against the row. Keep
-            # the full native observation if both neighbours support
-            # the additional line across a continuous segment.
             if last - first > 1:
-                chosen = _layout_key(values[winner][0])
-                complete = [
-                    k for k in range(first, last)
-                    if len(values[k][0].splitlines()) > len(chosen)
-                    and all(t in _layout_key(values[k][0]) for t in chosen)
-                ]
-                if complete and (
-                    len(complete) >= 2 or sum(
-                        events[k].end_sec - events[k].start_sec for k in complete
-                    ) >= (b.end_sec - a.start_sec) / 2
-                ):
-                    winner = max(complete, key=lambda k: events[k].end_sec - events[k].start_sec)
+                winner = _complete_reading(events, values, first, last, winner)
             resolved[role].append(
                 replace(events[winner], event_idx=j, start_sec=a.start_sec, end_sec=b.end_sec)
             )

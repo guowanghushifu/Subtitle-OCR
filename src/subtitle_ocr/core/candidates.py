@@ -595,6 +595,21 @@ def _layer_rows(samples, layers, moving, fixed, fields, details, disputed):
         kept = []
         rejected = []
         scores = []
+        if fragments:
+            # The waiver for horizontal misalignment belongs to the group.
+            # If its neighbours fail the layer test the remaining fragment
+            # must satisfy the usual alignment test on its own.
+            eligible = [
+                row for original, row in zip(sample.readings, rows)
+                if row in fragments and row.box.angle_deg <= box_angle_limit(row.box, 12)
+                and ownership(
+                    row, layers, fragment=True, card=original in fields,
+                    moving=original in moving, motion=motion.get(original, 0.0),
+                )[1] > 0
+            ]
+            fragments = set().union(*(
+                _aligned_fragments(eligible, layer, False) for layer in layers
+            ))
         for original, row in zip(sample.readings, rows):
             index, margin, strength = ownership(
                 row,

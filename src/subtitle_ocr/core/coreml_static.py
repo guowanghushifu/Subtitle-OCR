@@ -410,8 +410,10 @@ def prepare_det_item(image_bgr: np.ndarray) -> PreparedDetItem | None:
     # Keep the exact resize and padding origin. Very wide strips otherwise
     # spend most of DB inference on unused zero padding. Preserve a guard
     # band for convolutions at the lower edge of the image.
-    if work_h * bucket_w <= 80 * work_w:
-        bucket_h = 128
+    for height in (96, 128):
+        if work_h * bucket_w <= (height - 48) * work_w:
+            bucket_h = height
+            break
     tensor_chw, new_h, new_w = preprocess_det_chw(work_img, bucket_h, bucket_w)
     return PreparedDetItem(
         work_img=work_img,

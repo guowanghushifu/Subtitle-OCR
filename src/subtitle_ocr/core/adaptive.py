@@ -194,8 +194,29 @@ def requests(base: Estimate, start: float, end: float, target: int, stats: ScanS
         # Union all sources of doubt. A local disagreement must not
         # shadow another issue at the far end of the same cue.
         flagged = set()
+        # A whole row can vanish from every initial detection. Check for a
+        # temporary drop between two multi-row cues, even when the remaining
+        # row is perfectly legible and its own path has a high margin.
+        before, after = ids[0] - 1, ids[-1] + 1
+        while (
+            state and before >= 0 and not base.path.states[before]
+            and times[ids[0]] - times[before] < 1
+        ):
+            before -= 1
+        while (
+            state and after < len(times) and not base.path.states[after]
+            and times[after] - times[ids[-1]] < 1
+        ):
+            after += 1
+        missing_row = (
+            bool(state) and before >= 0 and after < len(times)
+            and len(base.path.states[before]) > len(state)
+            and len(base.path.states[after]) > len(state)
+        )
         for i in ids:
             reasons = set()
+            if missing_row:
+                reasons.add("missing_row")
             if obs[i].key != state:
                 reasons.add("conflict")
             # A denser grid normally moves a clear transition. Spend
@@ -232,7 +253,7 @@ def requests(base: Estimate, start: float, end: float, target: int, stats: ScanS
                     4
                     if reasons & {"sparse", "rejected"}
                     else 3
-                    if reasons & {"conflict", "layer", "inferred"}
+                    if reasons & {"conflict", "layer", "inferred", "missing_row"}
                     else 2
                     if reasons - {"phase"}
                     else 1
@@ -319,8 +340,19 @@ def _supplement(
                     result.append((k, start + k / rate, selected))
             return result
 
-        span = min(rate, max(1, (64 * 1024**2) // max(frame_bytes, 1)))
-        work = iter((i, min(i + span, b)) for a, b in intervals for i in range(a, b, span))
+        # Only selected frames survive fetch(). Charge the memory budget
+        # for those frames, not for the elapsed time between them. A sparse
+        # request spanning a GOP should incur only one seek and pre-roll.
+        capacity = max(1, (64 * 1024**2) // max(frame_bytes, 1))
+        ordered = sorted(ticks)
+
+        def chunks():
+            for a, b in intervals:
+                lo, hi = bisect_left(ordered, a), bisect_left(ordered, b)
+                for i in range(lo, hi, capacity):
+                    yield ordered[i], ordered[min(i + capacity, hi) - 1] + 1
+
+        work = chunks()
         pending = deque()
         with ThreadPoolExecutor(max_workers=4, thread_name_prefix="Review") as pool:
             while cancel_event is None or not cancel_event.is_set():

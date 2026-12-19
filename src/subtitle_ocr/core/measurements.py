@@ -85,6 +85,18 @@ def box_angle_limit(feat: DetBox, base_limit: float = 7.0) -> float:
     return 20.0 if px_aspect < 1.8 else base_limit
 
 
+def _gray_percentiles(gray: np.ndarray) -> tuple[float, ...]:
+    """Linear order statistics on an 8-bit image without partitioning all pixels."""
+    if gray.size >= 2**24:  # OpenCV histogram counts are float32.
+        return tuple(map(float, np.percentile(gray, [5, 15, 50, 85, 95])))
+    cumulative = cv2.calcHist([gray], [0], None, [256], [0, 256]).ravel().cumsum()
+    ranks = (gray.size - 1) * np.array([.05, .15, .50, .85, .95])
+    lo = np.floor(ranks)
+    left = np.searchsorted(cumulative, lo, side="right")
+    right = np.searchsorted(cumulative, np.ceil(ranks), side="right")
+    return tuple(map(float, left + (right - left) * (ranks - lo)))
+
+
 def extract_box_visual_stats(
     image_bgr: np.ndarray, x1: float, y1: float, x2: float, y2: float, *, lightweight: bool = False
 ) -> BoxVisualStats:
@@ -128,9 +140,7 @@ def extract_box_visual_stats(
         )
 
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-    p05, p15_thresh, p50, p85_thresh, p95 = (
-        float(val) for val in np.percentile(gray, [5, 15, 50, 85, 95])
-    )
+    p05, p15_thresh, p50, p85_thresh, p95 = _gray_percentiles(gray)
     contrast = max(0.0, p95 - p05)
 
     # Canonical height=32 gradient makes sharpness comparable across 720p / 1080p / 4K

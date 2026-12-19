@@ -143,14 +143,15 @@ def test_parallel_review_preroll_does_not_resubmit_ticks():
     assert stats.supplemental == len(wanted)
 
 
-def test_thin_bucket_keeps_every_resized_pixel():
+@pytest.mark.parametrize("h,bucket", [(116, 96), (208, 128)])
+def test_thin_bucket_keeps_every_resized_pixel(h, bucket):
     from subtitle_ocr.core.coreml_static import preprocess_det_chw, select_det_bucket
 
-    image = np.random.default_rng(42).integers(0, 256, (116, 3280, 3), np.uint8)
+    image = np.random.default_rng(42).integers(0, 256, (h, 3280, 3), np.uint8)
     thin = prepare_det_item(image)
     height, width = select_det_bucket(thin.work_h, thin.work_w)
     reference, new_h, new_w = preprocess_det_chw(thin.work_img, height, width)
-    assert thin.bucket_h == 128 < height
+    assert thin.bucket_h == bucket < height
     assert (thin.new_h, thin.new_w) == (new_h, new_w)
     np.testing.assert_array_equal(thin.tensor_chw, reference[:, : thin.bucket_h])
     assert not reference[:, thin.bucket_h :].any()
@@ -360,7 +361,7 @@ def test_benchmark_gate_requires_both_presets_and_unrounded_medians(monkeypatch)
         compare(runs, "base", "dev")
 
 
-def test_41_confidence_is_an_export_gate_not_a_review_trigger():
+def test_confidence_is_an_export_gate_not_a_review_trigger():
     from subtitle_ocr.core.timeline import render
     from subtitle_ocr.models import OcrSettings
 
@@ -384,7 +385,7 @@ def test_41_confidence_is_an_export_gate_not_a_review_trigger():
     assert not render(events, values, settings, 4)
 
 
-def test_41_visual_tracks_require_ink_for_disagreeing_transcripts():
+def test_visual_tracks_require_ink_for_disagreeing_transcripts():
     from subtitle_ocr.core.candidates import _tracks
 
     first, flicker, changed = row("abcd"), row("abed"), row("abfd")
@@ -397,7 +398,7 @@ def test_41_visual_tracks_require_ink_for_disagreeing_transcripts():
     assert [len(track) for track in _tracks(samples)] == [1, 1, 1]
 
 
-def test_41_ctc_distinguishes_spaces_punctuation_and_ambiguous_glyphs():
+def test_ctc_distinguishes_spaces_punctuation_and_ambiguous_glyphs():
     from subtitle_ocr.core.character_evidence import measure_line
 
     vocab = ["blank", "A", "B", " ", "!"]
@@ -418,7 +419,7 @@ def test_41_ctc_distinguishes_spaces_punctuation_and_ambiguous_glyphs():
 
 
 @pytest.mark.parametrize("retry", [.68, .999])
-def test_41_same_text_recheck_neither_reduces_nor_inflates_score(retry):
+def test_same_text_recheck_neither_reduces_nor_inflates_score(retry):
     from subtitle_ocr.core.character_evidence import GlyphLibrary, LineEvidence, select_line
 
     line = LineEvidence("GO", .91, retry=[("GO", retry)] * 3)
@@ -429,7 +430,7 @@ def test_41_same_text_recheck_neither_reduces_nor_inflates_score(retry):
     assert source == "first"
 
 
-def test_41_glyphs_require_other_events_both_classes_and_a_complete_reading():
+def test_glyphs_require_other_events_both_classes_and_a_complete_reading():
     from subtitle_ocr.core.character_evidence import GlyphLibrary, Glyph, LineEvidence
 
     def record(char, ink, score=1.):
@@ -450,7 +451,7 @@ def test_41_glyphs_require_other_events_both_classes_and_a_complete_reading():
     assert lib.choose(key, record("A", a, .65), [("B", .92)]) is None
 
 
-def test_41_low_rate_alternatives_survive_extra_observations():
+def test_low_rate_alternatives_survive_extra_observations():
     from subtitle_ocr.core.timeline import infer_events, observe
 
     role = RoiRole.MAIN
@@ -461,7 +462,7 @@ def test_41_low_rate_alternatives_survive_extra_observations():
     assert events[0].row_readings[0] == [("Hi", .99)] * 3
 
 
-def test_41_high_rate_needs_support_to_replace_native_text():
+def test_high_rate_needs_support_to_replace_native_text():
     from subtitle_ocr.core.character_evidence import GlyphLibrary, LineEvidence, select_line
 
     lib = GlyphLibrary()
@@ -498,3 +499,119 @@ def test_default_pipeline_keeps_rejected_cues_for_review():
     )
     assert result == []
     assert [e.text for e in pending] == ["Hello"]
+
+
+def _first_reads(order, low=False):
+    from subtitle_ocr.core.first_read import Line, read_stream
+
+    class Engine:
+        def rec_batch_size_for_bucket(self, bucket):
+            return 8
+
+        def run_rec_texts_batch(self, inputs):
+            return [
+                ("uncertain", 0.94) if low and im[0, 0, 0] == 1 else ("Hi!", 0.99)
+                for im in inputs
+            ]
+
+    records = {}
+    frames = []
+    for role, tick, visible in order:
+        lines = []
+        if visible:
+            reading = row("")
+            records[role, tick] = reading
+            image = np.full((24, 160, 3), tick, np.uint8)
+            ink = np.zeros(image.shape[:2], np.uint8)
+            ink[3:-3, 6:-6:3] = 1
+            lines.append(Line((reading, image), 30, 12, ink))
+        frames.append((role, tick, lines))
+    stats = adaptive.ScanStats()
+    read_stream(iter(frames), Engine(), lambda: False, stats)
+    return records, stats
+
+
+def test_out_of_order_shared_reads_keep_geometry_and_cast_only_one_vote():
+    from subtitle_ocr.core.timeline import infer_events
+
+    role = RoiRole.MAIN
+    records, stats = _first_reads([(role, i, True) for i in (9, 4, 7, 1, 5, 2, 3)])
+    assert (stats.initial_reads, stats.reused, stats.rereads) == (3, 4, 0)
+    assert {i for (_, i), r in records.items() if not r.reused} == {1, 2, 4}
+    samples = [Sample(i, i / 10, [records[role, i]]) for i in range(1, 10, 2)]
+    (event,) = infer_events(role, samples, [s.readings for s in samples], 5, 0, 1)
+    assert event.timestamps == [0.1, 0.3, 0.5, 0.7, 0.9]
+    assert event.row_readings == [[("Hi!", 0.99)]]
+    assert event.readings == [("Hi!", 0.99)]
+
+
+def test_low_score_is_read_again_even_above_export_threshold():
+    role = RoiRole.MAIN
+    records, stats = _first_reads([(role, i, True) for i in (5, 3, 1)], low=True)
+    assert (stats.initial_reads, stats.reused, stats.rereads) == (3, 0, 2)
+    assert records[role, 1].text == "uncertain"
+    assert records[role, 3].text == records[role, 5].text == "Hi!"
+
+
+def test_reuse_never_crosses_a_gap_role_or_source_second():
+    role = RoiRole.MAIN
+    order = [(role, i, i != 5) for i in (3, 5, 7, 9, 11)] + [(RoiRole.TOP_NOTE, 9, True)]
+    records, stats = _first_reads(order)
+    assert stats.reused == 1 and records[role, 9].reused
+
+
+def test_matching_ink_uses_screen_coordinates_and_checks_the_outer_margin():
+    from subtitle_ocr.core.first_read import Line
+
+    ink = np.zeros((30, 720), np.uint8)
+    ink[5:25, 10:710:3] = 1
+    left = Line(None, 8, 20, ink)
+    wider = Line(None, 6, 20, np.pad(ink, ((0, 0), (2, 6))))
+    assert left.matches(wider) and wider.matches(left)
+    wider.ink[22:27, -5:-1] = 1
+    assert not left.matches(wider) and not wider.matches(left)
+    assert not Line(None, 8, 20, ink * 0).matches(Line(None, 8, 20, ink * 0))
+
+
+@pytest.mark.parametrize("other,segments", [
+    ("A・B 2", 1), ("A · B2", 1), ("A·B3", 2), ("A·B2!", 2), ("A·B\n2", 2),
+])
+def test_seams_distinguish_spacing_from_a_changed_glyph(other, segments):
+    from subtitle_ocr.core.revision import Seam
+
+    seam = Seam(0.96, 0.84, False, localized_change=True)
+    events = [SimpleNamespace(start_sec=i, end_sec=i + 1, abut_next=True, seam=seam)
+              for i in range(2)]
+    assert len(segment_costs(events, [("A·B2", .99, []), (other, .99, [])])) == segments
+
+
+def test_foreground_trim_requires_both_margins_and_agreement_across_frames():
+    from subtitle_ocr.core.revision import isolate_foreground
+    from subtitle_ocr.core.temporal_fusion import ConsensusLineBox
+
+    box = ConsensusLineBox(0, 0, 0, 0, 320, 40)
+    frame = np.zeros((40, 320, 3), np.uint8)
+    frame[14:26, 5:315:4] = 80
+    frame[4:36, 60:260:4] = 255
+    clean = isolate_foreground([frame, frame.copy()], box)
+    assert clean.isolated and 45 < clean.x1 < 60 and 256 < clean.x2 < 270
+    marked = frame.copy()
+    marked[27:33, 307:313] = 255
+    assert isolate_foreground([frame, marked], box) == box
+    assert isolate_foreground([marked, marked.copy()], box) == box
+    assert isolate_foreground([frame], box) == box
+
+
+def test_recovering_another_space_preserves_the_existing_break():
+    from subtitle_ocr.core.separators import separator_retry
+    from subtitle_ocr.core.temporal_fusion import AlignedLineViews, ConsensusLineBox
+
+    image = np.zeros((48, 250, 3), np.uint8)
+    for x in (6, 42, 92, 128, 178, 214):
+        image[8:40, x:x + 29] = 255
+    box = ConsensusLineBox(0, 0, 0, 0, 250, 48)
+    views = AlignedLineViews(box, [image.copy() for _ in range(4)], [.25] * 4, False, 1)
+    retry = separator_retry(views, "一二 三四五六")
+    assert retry and retry.expected == "一二 三四 五六"
+    assert not retry.accepts("一二三四 五六", .99, .98)
+    assert separator_retry(views, retry.expected) is None

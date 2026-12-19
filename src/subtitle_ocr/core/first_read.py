@@ -63,8 +63,8 @@ def _changed(delta, occupied, tile):
 
 
 def representatives(frames):
-    # Reorder within a bounded batch. The two phases have separate
-    # references so extra 10 Hz frames cannot replace common 5 Hz reads.
+    # A reference is fixed for the whole run. Compare against the
+    # original ink, never propagate a match through a chain of copies.
     active = {}
     for role, tick, lines in sorted(frames, key=lambda item: item[1]):
         key = role, tick % 2, tick // 10
@@ -86,8 +86,8 @@ def representatives(frames):
 def _blocks(frames):
     """Assemble common points by source second, independent of worker order.
 
-    Never substitute an intervening probe. If a variable-rate source omits
-    ticks, let old incomplete blocks fall back to independent reads.
+    Intervening probes are always read independently. Incomplete blocks
+    from variable-rate sources may still share within each contiguous run.
     """
     waiting = {}
     size = 0

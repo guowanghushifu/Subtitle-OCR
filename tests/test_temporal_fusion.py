@@ -987,3 +987,18 @@ def test_fuse_aligned_ctc_probs_majority_consensus_confidence_calibration() -> N
     )
     assert txt_min == "走"
     assert conf_min < 0.90  # No majority boost because only 2/5 views (< 50%) agree
+
+
+def test_short_stack_matches_pixelwise_sort_and_leaves_source_frames_intact():
+    from subtitle_ocr.core.temporal_fusion import _compute_temporal_median_and_spread
+
+    rng = np.random.default_rng(43)
+    for n in range(3, 13):
+        frames = rng.integers(0, 256, (n, 13, 42, 3), dtype=np.uint8)
+        original = frames.copy()
+        crops = frames[:, :, 1:-1]
+        median, spread = _compute_temporal_median_and_spread(list(crops))
+        np.testing.assert_array_equal(frames, original)
+        np.testing.assert_array_equal(median, np.median(crops, axis=0).astype(np.uint8))
+        low, high = np.percentile(crops, [20, 80], axis=0)
+        np.testing.assert_allclose(spread, np.max(high - low, axis=-1), atol=4e-5)
