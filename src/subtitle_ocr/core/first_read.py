@@ -18,6 +18,7 @@ class Line:
     x: int
     y: int
     ink: np.ndarray
+    tick: int | None = None
 
     @classmethod
     def from_crop(cls, crop, gray, x, y):
@@ -74,6 +75,7 @@ def representatives(frames):
         for line in lines:
             ref = next((r for r in available if r[0].matches(line)), None)
             if ref is None:
+                line.tick = tick
                 ref = line, []
                 yield ref
             else:
@@ -132,6 +134,7 @@ def read_stream(frames: Iterator, engine, cancelled, stats):
                 other.text = reading.text
                 other.confidence = reading.confidence
                 other.reused = True
+                other.reuse_tick = ref.tick
         recognize(retry, engine, cancelled)
         stats.initial_reads += len(primary) + len(retry)
         stats.rereads += len(retry)

@@ -55,13 +55,18 @@ def _reading(data, spatial):
 class Trace:
     """Write one sample at a time. Contains OCR text and edge masks, no raw images."""
 
-    def __init__(self, stream, settings, meta, roi):
+    def includes(self, start, end):
+        return not self.window or (start <= self.window[1] and end >= self.window[0])
+
+    def __init__(self, stream, settings, meta, roi, window=None):
+        self.window = window
         self.stream = stream
         self.write(
             "source",
             pipeline=SubtitleOcrPipeline.version,
             settings=asdict(settings),
             duration=meta.duration_sec,
+            window=window,
             fps=meta.fps,
             roi=roi.to_dict(),
         )
@@ -75,6 +80,8 @@ class Trace:
         )
 
     def __call__(self, stage, *, role, estimate=None, **fields):
+        if "start" in fields and not self.includes(fields["start"], fields["end"]):
+            return
         if estimate is not None:
             fields.update(cost=estimate.path.cost, prior_cost=estimate.path.prior_cost)
             fields["profiles"] = [
@@ -84,6 +91,8 @@ class Trace:
         if estimate is None:
             return
         for i, sample in enumerate(estimate.samples):
+            if not self.includes(sample.timestamp_sec, sample.timestamp_sec):
+                continue
             margin = estimate.path.margins[i]
             obs = estimate.observations[i]
             self.write(
@@ -101,6 +110,45 @@ class Trace:
             )
 
 
+def replay_layers(path, refit=False):
+    """Replay the final acquisition with the frozen full-source model or a local fit."""
+    from subtitle_ocr.core.candidates import Layout
+    from subtitle_ocr.core.layers import Layer
+
+    samples, expected = [], []
+    profiles = None
+    with gzip.open(path, "rt", encoding="utf8") as stream:
+        source = json.loads(next(stream))
+        for line in stream:
+            item = json.loads(line)
+            if item["role"] != RoiRole.MAIN.value:
+                continue
+            if item["stage"] == "resolved" and not refit:
+                models = []
+                for p in item["profiles"]:
+                    p["bands"] = frozenset(p["bands"])
+                    models.append(Layer(**p) if "location" in p else Layout(**p))
+                profiles = tuple(models)
+            if item["stage"] != "sample" or item["pass_name"] != "resolved":
+                continue
+            raw = item["sample"]
+            raw["readings"] = [_reading(r, True) for r in raw["readings"]]
+            if raw["screen"]:
+                raw["screen"] = np.frombuffer(b64decode(raw["screen"]), np.uint8)
+            samples.append(Sample(**raw))
+            expected.append(item["observed"])
+    if not samples:
+        raise ValueError("No resolved MAIN samples in trace window")
+    settings = OcrSettings(**source["settings"])
+    start, end = source.get("window") or (settings.start_sec, settings.end_sec or source["duration"])
+    result = estimate(samples, RoiRole.MAIN, settings, source["duration"], start, end,
+                      profiles=profiles, explain=True)
+    return {"samples": len(samples), "profiles": len(result.profiles),
+            "changes": [[sample.timestamp_sec, old, obs.text]
+                        for sample, old, obs in zip(samples, expected, result.observations)
+                        if old != obs.text]}
+
+
 def replay(path, spatial=True):
     """Compare the same 10 Hz measurements with and without extra samples."""
     samples = []
@@ -109,6 +157,8 @@ def replay(path, spatial=True):
     with gzip.open(path, "rt", encoding="utf8") as stream:
         source = json.loads(next(stream))
         settings = OcrSettings(**source["settings"])
+        if source.get("window"):
+            raise ValueError("Use --layers with a windowed trace")
         if settings.sample_fps != 10 or source["fps"] < 10:
             raise ValueError("Replay requires a full 10 Hz scan at source rate >= 10")
         for line in stream:
@@ -267,8 +317,11 @@ if __name__ == "__main__":
         "--gold", type=Path, help="Score initial and resolved states recorded in either preset."
     )
     parser.add_argument("--clip", type=int, help="Zero-based index into --gold.")
+    parser.add_argument("--layers", choices=["frozen", "refit"])
     args = parser.parse_args()
-    if args.gold:
+    if args.layers:
+        result = replay_layers(args.trace, args.layers == "refit")
+    elif args.gold:
         if args.clip is None:
             parser.error("--gold requires --clip")
         truth = json.loads(args.gold.read_text(encoding="utf8"))[args.clip]

@@ -631,7 +631,7 @@ def _layer_rows(samples, layers, moving, fixed, fields, details, disputed):
             if margin <= 0 or row.box.angle_deg > box_angle_limit(row.box, 12):
                 rejected.append((row.text, row.box.cx, row.box.cy, "layer"))
                 continue
-            kept.append(replace(row, presence=strength))
+            kept.append(replace(row, presence=strength, track=index))
         if details is not None:
             details.append({"rejected": rejected, "scores": scores})
         result.append(kept)

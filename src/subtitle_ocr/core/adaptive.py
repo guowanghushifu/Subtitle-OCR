@@ -477,6 +477,7 @@ def scan_video(
             progress,
             frames=frames,
             stats=stats,
+            **({"trace_frame": diagnostic.includes} if hasattr(diagnostic, "includes") else {}),
             reuse=frames is primary and grid and rate in (5, 10),
         )
 

@@ -134,7 +134,10 @@ def main():
         action="store_true",
         help="Learn from the whole source before scoring marked windows.",
     )
+    parser.add_argument("--trace-window", type=float, nargs=2, metavar=("START", "END"))
     args = parser.parse_args()
+    if args.trace_window and (not args.trace_dir or not 0 <= args.trace_window[0] < args.trace_window[1]):
+        parser.error("Supply --trace-dir and a nonempty --trace-window in seconds")
     if args.output and args.output.resolve() == args.gold.resolve():
         parser.error("Choose an output path separate from the annotations")
     if args.trace_dir:
@@ -210,7 +213,7 @@ def main():
                         video,
                         {RoiRole.MAIN: roi},
                         settings,
-                        diagnostic=Trace(stream, settings, meta, roi) if stream else None,
+                        diagnostic=Trace(stream, settings, meta, roi, args.trace_window) if stream else None,
                     )
                 stats = asdict(pipe.stats)
                 if args.whole:

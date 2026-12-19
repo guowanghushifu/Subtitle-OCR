@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from statistics import mean
 from unicodedata import category
@@ -38,6 +38,7 @@ class LineEvidence:
     confidence: float
     glyphs: list[Glyph] = field(default_factory=list)
     retry: list[tuple[str, float]] = field(default_factory=list)
+    masked: list[tuple[str, float]] = field(default_factory=list)
 
     @property
     def disputed(self):
@@ -55,6 +56,7 @@ class LineEvidence:
                 for g in self.disputed
             ],
             "retry": self.retry,
+            "masked": self.masked,
         }
 
     def note(self):
@@ -170,6 +172,11 @@ def select_line(line, initial, common, current, confirmed, library, key, resolve
     """Resolve competing views without counting a second scale as a new frame."""
 
     text, score = current
+    if line.masked:
+        candidate = confirmed_foreground(line.masked, current)
+        if candidate:
+            return candidate, "foreground"
+        return current, "unresolved_foreground"
     if text != line.text:
         # The spatial separator/phase check already verified a different reading.
         return current, "separator"
@@ -197,3 +204,25 @@ def select_line(line, initial, common, current, confirmed, library, key, resolve
                 return (prior[0], mean(support)), "common"
     selected = resolve(initial, text, score, confirmed)
     return selected, "first" if selected[0] == text else "initial"
+
+
+def confirmed_foreground(readings, original):
+    """Compare independent masked crops without pooling their scores with the raw read."""
+    counts = Counter(t for t, _ in readings if t)
+    if not counts:
+        return None
+    text, n = counts.most_common(1)[0]
+    if n < 2 or n * 2 <= len(readings):
+        return None
+    if text == original[0]:
+        return original
+    confidence = mean(c for t, c in readings if t == text)
+    if confidence < REVIEW_SCORE:
+        return None
+    # Never lose a separator just because the masking operation removed it.
+    def body(value):
+        return "".join(c for c in value if not c.isspace() and not category(c).startswith("P"))
+
+    if body(original[0]) == body(text) and len(text) <= len(original[0]):
+        return original
+    return text, confidence

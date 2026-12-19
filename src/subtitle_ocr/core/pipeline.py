@@ -23,7 +23,7 @@ LiveEntryCallback = Callable[[SubtitleEntry], None]
 class SubtitleOcrPipeline:
     """Extracts timed subtitles for MAIN and optional TOP_NOTE ROIs."""
 
-    version = "v4.2"
+    version = "v4.3"
 
     def __init__(self, ocr_engine: OcrEngine, ffmpeg_path: Path) -> None:
         self.ocr_engine = ocr_engine
@@ -109,10 +109,8 @@ class SubtitleOcrPipeline:
                 path=path,
                 cuts=cuts,
                 low_rows=estimate.low_rows,
+                profiles=estimate.profiles if role == RoiRole.MAIN else (),
             )
-            if len(estimate.profiles) == 1 and estimate.profiles[0].axis == "cx":
-                for event in events_by_role[role]:
-                    event.center_axis = estimate.profiles[0].anchor
             if diagnostic:
                 diagnostic(
                     "resolved",
@@ -134,6 +132,7 @@ class SubtitleOcrPipeline:
             meta=meta,
             pixel_rects=pixel_rects,
             events_by_role=events_by_role,
+            diagnostic=diagnostic,
             settings=settings,
             safe_start=safe_start,
             safe_end=safe_end,

@@ -352,6 +352,7 @@ def infer_events(
     path: list[State] | None = None,
     cuts: set[int] | None = None,
     low_rows: dict[float, Evidence] | None = None,
+    profiles=(),
 ) -> list[VisualSubtitleEvent]:
     obs = observations if observations is not None else [observe(row) for row in rows]
     if path is None:
@@ -405,8 +406,29 @@ def infer_events(
         inner = timestamps[1:-1] if len(timestamps) >= 4 else timestamps
         if len(inner) > 11:
             inner = [inner[round(i * (len(inner) - 1) / 10)] for i in range(11)]
+        from .revision import probe_internal
+
+        tracks = {}
+        for band in range(len(key)):
+            votes = Counter(
+                r.track for i in matched if band < len(obs[i].rows)
+                for r in obs[i].rows[band] if r.track is not None and not r.inferred
+            )
+            if votes:
+                track, count = votes.most_common(1)[0]
+                if count * 2 > votes.total() and track < len(profiles):
+                    tracks[band] = track
+            elif len(profiles) == 1 and len(key) == 1:
+                tracks[band] = 0
         events.append(
             VisualSubtitleEvent(
+                probes=probe_internal(samples, matched, boxes) if cuts is not None else [],
+                tracks=tracks,
+                styles={
+                    j: (profiles[k].contrast, profiles[k].location[3])
+                    for j, k in tracks.items() if getattr(profiles[k], "location", ())
+                },
+                alignment={j: (profiles[k].axis, profiles[k].anchor) for j, k in tracks.items()},
                 role=role,
                 event_idx=len(events),
                 start_sec=start if prev is None else 0.5 * (prev + samples[a].timestamp_sec),
@@ -441,6 +463,18 @@ def infer_events(
                 ],
             )
         )
+        if len(events) > 1 and not events[-2].abut_next and cuts is not None:
+            previous = events[-2]
+            # Some gaps in the chosen path contain many conflicting boxes.
+            # Require native evidence before joining across any such gap.
+            if (0 < timestamps[0] - previous.last_seen_t <= 0.6
+                    and previous.tracks == tracks and len(tracks) == 1):
+                j = a - 1
+                while j >= 0 and samples[j].timestamp_sec > previous.last_seen_t:
+                    if len(samples[j].readings) > 1:
+                        previous.check_next = True
+                        break
+                    j -= 1
     return events
 
 
@@ -531,6 +565,10 @@ def render(
                 reason = "no_readout"
             elif hi <= lo or hi - lo + 0.0001 < settings.min_duration_sec:
                 reason = "duration"
+            elif getattr(event, "ownership_note", ""):
+                reason = "ownership"
+                if pending is not None:
+                    pending.append(SubtitleEntry(role, lo, hi, text, conf, review_note=event.ownership_note))
             elif conf < settings.min_confidence:
                 reason = "confidence"
                 if pending is not None:

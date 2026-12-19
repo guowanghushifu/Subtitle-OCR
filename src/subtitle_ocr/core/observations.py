@@ -32,6 +32,8 @@ class Reading:
     alternative: Reading | None = None
     stacked: tuple[Reading, ...] = ()
     reused: bool = False
+    track: int | None = None
+    reuse_tick: int | None = None
 
 
 @dataclass(slots=True, eq=False)
@@ -43,6 +45,7 @@ class Sample:
     screen: np.ndarray | None = None
     source_pts: int | None = None
     source_sec: float | None = None
+    image_digest: str | None = None
 
 
 Crop = tuple[Reading, np.ndarray]

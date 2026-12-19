@@ -86,6 +86,7 @@ def detect_samples(
     frames: Callable[[_CombinedStopEvent], Iterator] | None = None,
     stats=None,
     reuse=False,
+    trace_frame=None,
 ) -> dict[RoiRole, list[Sample]] | None:
     cpu_cores = os.cpu_count() or 4
     n_prep = min(4, max(2, cpu_cores // 3))
@@ -354,6 +355,9 @@ def detect_samples(
                 separate_scales=role == RoiRole.MAIN and settings.filter_background_text,
                 collect_line=collect if reuse else None,
             )
+            if trace_frame and trace_frame(ts, ts):
+                from hashlib import blake2b
+                sample.image_digest = blake2b(np.ascontiguousarray(image), digest_size=12).hexdigest()
             if reuse:
                 tick = idx // 2 if settings.sample_fps == 10 else idx
                 _safe_put(crop_q, (role, tick, lines))

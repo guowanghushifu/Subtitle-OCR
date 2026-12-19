@@ -6,7 +6,7 @@ import os
 import threading
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -20,8 +20,9 @@ from .ffmpeg import (
     extract_single_frame,
     extract_window_frames,
 )
+from .foreground import separate
 from .line_layout import group_items_into_lines
-from .revision import centered_crop, isolate_foreground, measure_seam
+from .revision import check_interval, centered_crop, isolate_foreground, measure_seam
 from .temporal_fusion import (
     AlignedLineViews,
     ConsensusLineBox,
@@ -103,6 +104,7 @@ class _FetchChunk:
     end_sec: float
     keep_ranges: list[tuple[float, float]] = field(default_factory=list)
     interior_targets: list[tuple[int, float]] = field(default_factory=list)
+    checks: list[tuple[int, float, float, bool]] = field(default_factory=list)
     scroll_probes: list[tuple[int, float]] = field(default_factory=list)
     boundary_tasks: list[_BoundaryTask] = field(default_factory=list)
 
@@ -394,6 +396,13 @@ def plan_windows(
         if not settings.enable_boundary_refine:
             continue
 
+        checks = [(lo, hi, False) for lo, hi in ev.probes]
+        if ev.check_next and idx + 1 < len(events):
+            checks.append((ev.last_seen_t, events[idx+1].first_seen_t, True))
+        for lo, hi, across in checks:
+            ws = max(safe_start, lo - 1 / target_fps)
+            we = min(max_end, hi + 1 / target_fps)
+            raw_intervals.append((ws, we, ws, we, "check", (idx, lo, hi, across)))
         if not ev.abut_prev:
             raw_start = (
                 ev.prev_diff_t if ev.prev_diff_t is not None else (ev.first_seen_t - step_sec)
@@ -523,7 +532,10 @@ def plan_windows(
                 )
 
         c_idx = len(chunks)
-        if kind == "int":
+        if kind == "check":
+            cur_chunk.checks.append(payload)
+            int_chunk_sets.setdefault(payload[0], set()).add(c_idx)
+        elif kind == "int":
             ev_idx, t, maybe_probe_t = payload
             cur_chunk.interior_targets.append((ev_idx, t))
             int_chunk_sets.setdefault(ev_idx, set()).add(c_idx)
@@ -556,6 +568,7 @@ def measure_events(
     hdr_lut: np.ndarray | None,
     cancel_event: threading.Event | None,
     on_progress: ProgressCallback | None,
+    diagnostic=None,
 ) -> tuple[dict[RoiRole, dict[int, list[AlignedLineViews]]], list[AmbiguousBoundary]]:
     line_views_by_role: dict[RoiRole, dict[int, list[AlignedLineViews]]] = {
         role: {} for role in pixel_rects
@@ -618,6 +631,8 @@ def measure_events(
                 f"阶段2/3：字幕复采与时间轴精修 ({done_work}/{total_work})",
             )
 
+    trace_rows = {}
+
     def _finalize_event_task(
         crop_rect: tuple[int, int, int, int],
         roi_w: int,
@@ -626,6 +641,7 @@ def measure_events(
         need_template: bool,
         frames_for_ev: list[np.ndarray],
         scroll_probe_frames: list[tuple[float, np.ndarray]],
+        frame_times: list[float],
     ) -> tuple[Any, list[AlignedLineViews]]:
         if settings.filter_background_text and scroll_probe_frames and ev.band_boxes_per_frame:
             anchor_boxes = [b for blist in ev.band_boxes_per_frame[0].values() for b in blist]
@@ -650,6 +666,7 @@ def measure_events(
             )
             if fallback is not None:
                 frames_for_ev = [fallback]
+                frame_times = [ev.first_seen_t]
 
         if not frames_for_ev:
             return None, []
@@ -675,6 +692,7 @@ def measure_events(
                     while hi + 1 < len(scores) and scores[hi + 1] >= 0.8:
                         hi += 1
                     frames_for_ev = [img for _, img in scroll_probe_frames[lo : hi + 1]]
+                    frame_times = [t for t, _ in scroll_probe_frames[lo : hi + 1]]
                     tmpl = build_stroke_template(frames_for_ev, ev_boxes)
 
         line_boxes = compute_consensus_line_boxes(
@@ -683,10 +701,24 @@ def measure_events(
             roi_height=roi_h,
             band_polarities=ev.band_polarities,
         )
+        tracing = diagnostic and getattr(diagnostic, "includes", lambda *_: True)(
+            ev.first_seen_t, ev.last_seen_t
+        )
+        if tracing:
+            original = [asdict(box) for box in line_boxes]
         if line_boxes and frames_for_ev:
             line_boxes = refine_line_boxes_with_frames(frames_for_ev, line_boxes, max_frames=11)
-        if frames_for_ev and ev.center_axis is not None and len(line_boxes) == 1:
-            line_boxes = [centered_crop(frames_for_ev, line_boxes[0], ev.center_axis)]
+        competitors = {}
+        for i, box in enumerate(line_boxes):
+            axis = ev.alignment.get(box.band_idx)
+            if not axis or sum(b.band_idx == box.band_idx for b in line_boxes) != 1:
+                continue
+            if settings.filter_background_text and ev.role == RoiRole.MAIN:
+                alt = separate(ev, box, frames_for_ev, frame_times)
+                if alt:
+                    competitors[box.line_order] = alt
+            if axis[0] == "cx":
+                line_boxes[i] = centered_crop(frames_for_ev, box, axis[1])
         if settings.filter_background_text and ev.role == RoiRole.MAIN:
             line_boxes = [isolate_foreground(frames_for_ev, lb) for lb in line_boxes]
         views: list[AlignedLineViews] = []
@@ -695,7 +727,30 @@ def measure_events(
             if alv.views:
                 # Downscale synthesized views after cleaning so Stage 2/3 hold 7-8x fewer bytes.
                 alv.views = [downscale_crop_for_rec(v) for v in alv.views]
+                if alt := competitors.get(lb.line_order):
+                    alv.foreground = [downscale_crop_for_rec(im) for im in alt.crops]
+                    alv.foreground_box = alt.box
             views.append(alv)
+        if tracing:
+            from hashlib import blake2b
+            from .coreml_static import select_rec_width_bucket, _calc_rec_resized_w
+
+            def digest(img):
+                return blake2b(np.ascontiguousarray(img), digest_size=12).hexdigest()
+
+            # Never call the trace writer from concurrent synthesis workers.
+            trace_rows[ev.role, ev.event_idx] = dict(
+                start=ev.first_seen_t, end=ev.last_seen_t, original=original,
+                tracks=ev.tracks, alignment=ev.alignment,
+                frames=list(zip(frame_times, map(digest, frames_for_ev), strict=True)),
+                lines=[dict(
+                    foreground=asdict(v.foreground_box) if v.foreground_box else None,
+                    foreground_hashes=[digest(im) for im in v.foreground],
+                    box=asdict(v.line_box), raw_indices=v.raw_view_frame_indices,
+                    raw_offset=v.raw_view_offset, hashes=[digest(im) for im in v.views],
+                    bucket=select_rec_width_bucket(_calc_rec_resized_w(*v.views[0].shape[:2])),
+                ) for v in views if v.views],
+            )
         return tmpl, views
 
     def _resolve_boundary_task(
@@ -1005,6 +1060,9 @@ def measure_events(
                             and remaining_bt_refs.get((role, ev_idx), 0) > 0
                         ):
                             templates[(role, ev_idx)] = tmpl
+                        if diagnostic and (role, ev_idx) in trace_rows:
+                            diagnostic("views", role=role, index=ev_idx,
+                                       **trace_rows.pop((role, ev_idx)))
                         line_views_by_role[role][ev_idx] = views
                         roles_with_updates.add(role)
                         done_work += 1
@@ -1047,6 +1105,19 @@ def measure_events(
                     match_tol = max(0.10, step_sec)
 
                     touched_events: set[int] = set()
+                    for idx, lo, hi, across in ch.checks:
+                        touched_events.add(idx)
+                        ev = events[idx]
+                        fps = min(_STAGE2_MAX_FPS, meta.fps or 25)
+                        subset = [(t, f) for t, f in chunk_frames
+                                  if lo - 0.6/fps <= t <= hi + 0.6/fps]
+                        if not subset or subset[0][0] > lo + 0.6/fps or subset[-1][0] < hi - 0.6/fps:
+                            continue
+                        check = check_interval(subset, ev.band_boxes_per_frame[-1].values(), fps)
+                        if across:
+                            ev.continuous_next = check is True
+                        elif isinstance(check, tuple):
+                            ev.gaps.append(check)
                     if ch.interior_targets:
                         frame_ts_arr = (
                             np.array([fts for fts, _ in chunk_frames], dtype=np.float64)
@@ -1059,7 +1130,7 @@ def measure_events(
                                 pos = _select_nearest_frame_index(frame_ts_arr, target_t)
                                 if abs(float(frame_ts_arr[pos]) - target_t) <= match_tol:
                                     interior_buf.setdefault((role, ev_idx), []).append(
-                                        (float(target_t), chunk_frames[pos][1])
+                                        chunk_frames[pos]
                                     )
 
                     for ev_idx, probe_t in ch.scroll_probes:
@@ -1087,6 +1158,10 @@ def measure_events(
                         if rem_chunks <= 0:
                             remaining_int_chunks.pop(key, None)
                             paired_frames = interior_buf.pop(key, [])
+                            gaps = events[ev_idx].gaps
+                            if gaps:
+                                paired_frames = [(t, f) for t, f in paired_frames
+                                                 if not any(a <= t < b for a, b in gaps)]
                             paired_frames.sort(key=lambda pair: pair[0])
                             frames_for_ev = [img for _, img in paired_frames]
                             probe_frames = scroll_probe_buf.pop(key, [])
@@ -1117,6 +1192,7 @@ def measure_events(
                                 need_tmpl,
                                 frames_for_ev,
                                 probe_frames,
+                                [t for t, _ in paired_frames],
                             )
                             active_event_futs[efut] = key
                             active_event_bytes[efut] = ev_bytes

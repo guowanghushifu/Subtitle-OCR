@@ -266,9 +266,16 @@ def segment_costs(events, values):
             event = events[i]
             text, confidence, _ = values[i]
             if i < end:
-                if not event.abut_next or not text or not values[i + 1][0]:
+                if not text or not values[i + 1][0]:
                     break
-                strength = _join_support(event.seam, text, values[i + 1][0])
+                if getattr(event, "ownership_note", "") or getattr(events[i+1], "ownership_note", ""):
+                    break
+                if event.abut_next:
+                    strength = _join_support(event.seam, text, values[i + 1][0])
+                elif getattr(event, "continuous_next", False) and text == values[i+1][0]:
+                    strength = 1.0
+                else:
+                    break
                 if strength <= 0:
                     break
                 gain += strength
@@ -352,14 +359,22 @@ def revise(events_by_role, texts, diagnostic=None):
     for role, events in events_by_role.items():
         values = [texts.get((role, i), ("", 0.0, [])) for i in range(len(events))]
         resolved[role] = []
-        for j, (first, last, winner, cost, margin) in enumerate(segment_costs(events, values)):
+        for first, last, winner, cost, margin in segment_costs(events, values):
             a, b = events[first], events[last - 1]
             if last - first > 1:
                 winner = _complete_reading(events, values, first, last, winner)
-            resolved[role].append(
-                replace(events[winner], event_idx=j, start_sec=a.start_sec, end_sec=b.end_sec)
-            )
-            outputs[role, j] = values[winner]
+            gaps = sorted(g for e in events[first:last] for g in e.gaps
+                          if a.start_sec < g[0] < g[1] < b.end_sec)
+            start = a.start_sec
+            j = len(resolved[role])
+            for stop, following in [*gaps, (b.end_sec, b.end_sec)]:
+                if stop > start:
+                    idx = len(resolved[role])
+                    resolved[role].append(
+                        replace(events[winner], event_idx=idx, start_sec=start, end_sec=stop)
+                    )
+                    outputs[role, idx] = values[winner]
+                start = max(start, following)
             if diagnostic:
                 diagnostic(
                     "revision",
@@ -367,6 +382,7 @@ def revise(events_by_role, texts, diagnostic=None):
                     index=j,
                     sources=[first, last],
                     winner=winner,
+                    gaps=gaps,
                     cost=cost,
                     margin=margin,
                     start=a.start_sec,
@@ -374,3 +390,77 @@ def revise(events_by_role, texts, diagnostic=None):
                     seams=[asdict(e.seam) if e.seam else None for e in events[first:last]],
                 )
     return resolved, outputs
+
+
+def probe_internal(samples, indices, boxes):
+    """Propose an internal check at an abrupt change outside an unchanged line."""
+    if len(indices) < 4 or not boxes[0]:
+        return []
+    left, right = 1., 0.
+    for group in boxes:
+        for line in group.values():
+            for box in line:
+                left, right = min(left, box.x1), max(right, box.x2)
+    x, y = int(left * 96), int(right * 96) + 1
+    scores = []
+    for i in indices:
+        if samples[i].screen is None or samples[i].screen.size != 6912:
+            return []
+        screen = samples[i].screen.reshape(72, 96)
+        scores.append(cv2.countNonZero(screen[:, :x]) + cv2.countNonZero(screen[:, y:]))
+    peaks = []
+    for j in range(2, len(scores) - 1):
+        a, b = scores[j - 1:j + 1]
+        delta = abs(a - b)
+        noise = max(abs(scores[j-2] - a), abs(scores[j+1] - b))
+        if delta > max(24, 0.45 * max(a, b), 2 * noise):
+            lo, hi = (samples[i].timestamp_sec for i in indices[j-1:j+1])
+            if hi - lo <= 0.41:
+                peaks.append((delta, lo, hi))
+    return sorted((lo, hi) for _, lo, hi in sorted(peaks, reverse=True)[:3])
+
+
+def check_interval(frames, boxes, fps):
+    """Return positive continuity, a witnessed blank interval, or no finding.
+
+    Inspect only common, sharp endpoint strokes at their original coordinates.
+    A scene cut, a missing exposure or the disappearance of one row alone
+    cannot establish an interruption in the complete dialogue.
+    """
+    if len(frames) < 3 or not boxes or fps <= 0:
+        return None
+    times, images = zip(*frames)
+    if any(not 0 < b - a < 1.6 / fps for a, b in zip(times, times[1:])):
+        return None
+    height, width = images[0].shape[:2]
+    evidence = []
+    for band in boxes:
+        if not band:
+            return None
+        x1, x2 = round(min(b.x1 for b in band)*width), round(max(b.x2 for b in band)*width)
+        y1, y2 = round(min(b.y1 for b in band)*height), round(max(b.y2 for b in band)*height)
+        if y2 <= y1 or x2 <= x1:
+            return None
+        gradient = [
+            cv2.morphologyEx(cv2.cvtColor(im[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY),
+                             cv2.MORPH_GRADIENT, None) for im in images
+        ]
+        peak = min(g.max() for g in (gradient[0], gradient[-1]))
+        if peak < 80:
+            return None
+        first, last = (g > 0.83 * peak for g in (gradient[0], gradient[-1]))
+        common = first & last
+        n = common.sum()
+        if n < max(24, 0.5 * min(first.sum(), last.sum())):
+            return None
+        evidence.append([(g[common] > 0.55 * peak).mean() for g in gradient])
+    support = np.array(evidence)
+    if support.min() >= 0.65:
+        return True
+    absent = np.flatnonzero(support.max(axis=0) < 0.15)
+    if not len(absent) or absent[-1] - absent[0] + 1 != len(absent):
+        return None
+    lo, hi = int(absent[0]), int(absent[-1]) + 1
+    if min(support[:, lo - 1].min(), support[:, hi].min()) < 0.65:
+        return None
+    return times[lo], times[hi]

@@ -5,7 +5,7 @@ from __future__ import annotations
 import difflib
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import cv2
@@ -51,6 +51,8 @@ class AlignedLineViews:
     has_cleaned_view: bool
     raw_view_offset: int = 0
     raw_view_frame_indices: tuple[int, ...] = ()
+    foreground: list[np.ndarray] = field(default_factory=list)
+    foreground_box: ConsensusLineBox | None = None
 
 
 @dataclass(slots=True)

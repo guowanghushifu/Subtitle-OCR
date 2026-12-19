@@ -1,4 +1,4 @@
-"""V4.2 pipeline controls. No movie names, dictionaries or exported transcripts."""
+"""V4.3 pipeline controls. No movie names, dictionaries or exported transcripts."""
 
 import subprocess
 from types import SimpleNamespace
@@ -332,7 +332,7 @@ def test_benchmark_gate_requires_both_presets_and_unrounded_medians(monkeypatch)
                     "duration": 20,
                     "total_s": 100 if tag == "base" else 160,
                     "revision": tag,
-                    "pipeline": "v4.2" if tag == "dev" else None,
+                    "pipeline": "v4.3" if tag == "dev" else None,
                     "source": "one",
                     "backend": "gpu",
                     "stages": {"1.0": 1},
@@ -490,7 +490,7 @@ def test_default_pipeline_keeps_rejected_cues_for_review():
     from subtitle_ocr.core.timeline import render
     from subtitle_ocr.models import OcrSettings
 
-    assert SubtitleOcrPipeline.version == "v4.2"
+    assert SubtitleOcrPipeline.version == "v4.3"
     pending = []
     result = render(
         {RoiRole.MAIN: [SimpleNamespace(start_sec=0, end_sec=1)]},
@@ -702,3 +702,103 @@ def test_partial_glyph_edit_is_visible_against_a_stable_line():
     assert change.strict_tile > .65 and change.localized_change
     second[4:36, 3::20] = 0
     assert not seam(second).localized_change
+
+
+def test_local_overlay_needs_an_independent_moving_layout():
+    from dataclasses import replace
+
+    primary, = layers.learn_layers(source())
+    local = replace(primary, axis="x1", anchor=0.05, height=0.09, groups=3,
+                    location=(0.05, 0.15, 0.09, *primary.location[3:]))
+    samples = [Sample(i, i / 5, [
+        row(str(i), x=.15, w=.20, y=.15, h=.09),
+        row("a", x=.8), row("b", x=.9),
+    ]) for i in range(5)]
+    models = (primary, local)
+    assert layers.independent_overlays(samples, models, set(), set()) == set()
+    moving = {r for s in samples for r in s.readings[1:]}
+    assert layers.independent_overlays(samples, models, moving, set()) == {1}
+    for s in samples:
+        s.readings.append(row("companion"))
+    assert layers.independent_overlays(samples, models, moving, set()) == set()
+
+
+def test_track_axis_survives_two_profiles_and_vertical_reordering():
+    from subtitle_ocr.core.timeline import infer_events
+
+    profiles = sorted(layers.learn_layers(source(True)), key=lambda p: p.anchor)
+    upper, lower = row("test", .71, .27), row("next", .45, .71)
+    upper.track, lower.track = 1, 0
+    sample = Sample(0, .2, [lower, upper])
+    event, = infer_events(RoiRole.MAIN, [sample], [sample.readings], 5, 0, .4,
+                          profiles=profiles)
+    assert event.tracks == {0: 1, 1: 0}
+    assert event.alignment[1][1] == pytest.approx(.45)
+    assert event.alignment[0][1] == pytest.approx(.71)
+
+
+@pytest.mark.parametrize("offset", [0, 19])
+def test_foreground_requires_independent_frames_and_retains_edge_marks(offset):
+    from subtitle_ocr.core.foreground import separate
+    from subtitle_ocr.core.temporal_fusion import ConsensusLineBox
+
+    b = ConsensusLineBox(0, 0, 0, 0, 400, 50)
+    frames = [np.zeros((50, 400, 3), np.uint8) for _ in range(2)]
+    for i, frame in enumerate(frames):
+        frame[14:33, 5+i:390:4] = 80
+        frame[6:44, 110+offset:290+offset:6] = 255
+    event = SimpleNamespace(
+        styles={0: (250., .97)}, alignment={0: ("cx", (200+offset)/400)},
+        band_boxes_per_frame=[{0: [row("text").box]}],
+        row_readings=[[("bad", .95), ("text", .91)]],
+    )
+    assert separate(event, b, frames, [0, 0]) is None
+    alt = separate(event, b, frames, [0, .1])
+    assert alt and alt.box.x1 < 110 + offset and alt.box.x2 >= 286 + offset
+    assert len(alt.crops) == 2
+    for frame in frames:
+        frame[35:41, 360:366] = 255
+    assert separate(event, b, frames, [0, .1]) is None
+
+
+def test_masked_conflict_has_its_own_confidence_and_keeps_apostrophe():
+    from subtitle_ocr.core.character_evidence import confirmed_foreground
+    from subtitle_ocr.core.timeline import render
+    from subtitle_ocr.models import OcrSettings
+
+    original = ("I'll", .92)
+    assert confirmed_foreground([("Ill", .99)] * 2, original) == original
+    assert confirmed_foreground([("X", .99), ("Y", .99)], original) is None
+    assert confirmed_foreground([("X", .96)] * 2, ("left X", .999)) == ("X", .96)
+    pending = []
+    ev = SimpleNamespace(start_sec=0, end_sec=1, ownership_note="check track")
+    entries = render({RoiRole.MAIN: [ev]}, {(RoiRole.MAIN, 0): ("X", .99, [])},
+                     OcrSettings(), 1, pending=pending)
+    assert entries == [] and pending[0].review_note == "check track"
+
+
+def test_native_gap_needs_every_row_to_disappear_and_dense_coverage():
+    from subtitle_ocr.core.revision import check_interval
+
+    bands = [[row("line", y=y, h=.45, w=.9).box] for y in (.25, .75)]
+    image = np.zeros((80, 240, 3), np.uint8)
+    image[:, 20:200:6] = 255
+    empty = np.zeros_like(image)
+    single = image.copy()
+    single[:40] = 0
+    def measure(middle, end=.08):
+        return check_interval([(0., image), (.04, middle), (end, image)], bands, 25)
+    assert measure(empty) == (.04, .08)
+    assert measure(single) is None
+    assert measure(image) is True
+    assert measure(image, .2) is None
+
+
+def test_repeated_text_requires_continuity_to_bridge_a_missing_box():
+    events = [SimpleNamespace(start_sec=i, end_sec=i+.8, abut_next=False,
+                              continuous_next=True) for i in range(2)]
+    values = [("same", .96, [])] * 2
+    assert len(segment_costs(events, values)) == 1
+    assert len(segment_costs(events, [values[0], ("diff", .98, [])])) == 2
+    events[0].continuous_next = False
+    assert len(segment_costs(events, values)) == 2

@@ -43,7 +43,15 @@ class VisualSubtitleEvent:
     readings: list[tuple[str, float]] = field(default_factory=list)
     row_readings: list[list[tuple[str, float]]] = field(default_factory=list)
     seam: Seam | None = None
-    center_axis: float | None = None
+    # Indices refer to the frozen per-source model, never the vertical sort order.
+    tracks: dict[int, int] = field(default_factory=dict)
+    alignment: dict[int, tuple[str, float]] = field(default_factory=dict)
+    styles: dict[int, tuple[float, float]] = field(default_factory=dict)
+    probes: list[tuple[float, float]] = field(default_factory=list)
+    gaps: list[tuple[float, float]] = field(default_factory=list)
+    check_next: bool = False
+    continuous_next: bool = False
+    ownership_note: str = ""
     common_readings: list[list[tuple[str, float]]] = field(default_factory=list)
     review_note: str = ""
     presence: float = 1.0

@@ -118,7 +118,7 @@ def _predict(layers, test, n):
 
 def learn_layers(samples: list[Sample]) -> tuple[Layout, ...]:
     samples = resolve_baselines(samples)
-    _, fixed = _motion(samples)
+    moving, fixed = _motion(samples)
     excluded = card_tracks(samples)
     tracks = []
     for track in _tracks(samples):
@@ -191,7 +191,44 @@ def learn_layers(samples: list[Sample]) -> tuple[Layout, ...]:
         if layer.groups < 3 or len(gains) < 2 or sum(g > 0 for g in gains) < 2 or sum(gains) <= 0:
             continue
         chosen.append(replace(layer, gain=sum(gains) / len(gains)))
-    return tuple(chosen)
+    overlays = independent_overlays(samples, chosen, moving, excluded)
+    return tuple(p for i, p in enumerate(chosen) if i not in overlays)
+
+
+def independent_overlays(samples, layers, moving, fields):
+    """Look for a locally confined style embedded in a separate moving layout.
+
+    Learn on public exposures only. A second dialogue position or a companion
+    baseline should survive even when some of its frames contain credits.
+    """
+    if len(layers) < 2 or layers[0].groups < 3:
+        return set()
+    primary = layers[0]
+    excluded = set()
+    for index, model in enumerate(layers[1:], 1):
+        if model.groups * 3 >= primary.groups:
+            continue
+        # A same-style position change is not evidence of an unrelated layer.
+        if abs(model.height - primary.height) <= 3 * primary.scale[2]:
+            continue
+        support, context, paired = set(), set(), set()
+        for sample in samples:
+            for row in sample.readings:
+                if model.distance(row) > 3 * model.scale[0] or model.residual(row) > 15:
+                    continue
+                # Correlated copies of a label may not outweigh distinct lines.
+                key = normalize_for_compare(row.text)
+                if not key:
+                    continue
+                support.add(key)
+                other = [r for r in sample.readings if r is not row]
+                if any(primary.residual(r) < 10 for r in other):
+                    paired.add(key)
+                if sum(r in moving or r in fields for r in other) >= 2:
+                    context.add(key)
+        if len(support) >= 3 and len(context) * 2 > len(support) and len(paired) * 2 < len(support):
+            excluded.add(index)
+    return excluded
 
 
 def _sparse_layouts(samples, fixed):

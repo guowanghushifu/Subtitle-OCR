@@ -192,7 +192,9 @@ def read_events(
                 record = measure_line(txt, conf, fused_2d, character, alv)
                 detail = separator_retry(alv, txt)
                 retry_info = None
-                if detail:
+                if alv.foreground:
+                    retry_info = _Retry(role, ev_idx, alv, txt, conf, None, alv.foreground)
+                elif detail:
                     retry_info = _Retry(role, ev_idx, alv, txt, conf, detail, detail.crops)
                 elif alv.views and (
                     suspected := detect_ctc_narrow_punct_squeeze(fused_2d, character)
@@ -293,6 +295,9 @@ def read_events(
                 )[0]
                 checks.append((candidate, quality))
                 votes.append(candidate == item.text and quality >= settings.min_confidence)
+            if item.line.foreground_box is not None:
+                record.masked.extend(checks)
+                return
             if len(votes) >= 2 and sum(votes) > len(votes)/2:
                 confirmed.setdefault((item.role, item.event), set()).add(item.line.line_box.band_idx)
             record.retry.extend(checks)
@@ -597,6 +602,8 @@ def read_events(
                         records[j], initial, common, (line, lconfs[j]), j in checked,
                         library, (role, j), resolve=transcript,
                     )
+                    if source == "unresolved_foreground":
+                        event.ownership_note = "前景复读存在分歧，请核对归属"
                     if source == "scale_conflict":
                         notes.append(f"缩放复读存在分歧，另一读法为「{records[j].retry[0][0]}」")
                     sources.append(source)

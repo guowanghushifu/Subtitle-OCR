@@ -298,7 +298,7 @@ class SubtitleTableWidget(QtWidgets.QWidget):
 
         header.addWidget(self.lbl_count, stretch=1)
         self.btn_review = QtWidgets.QPushButton()
-        self.btn_review.setToolTip("查看低于导出阈值的候选，勾选后可手动加入字幕")
+        self.btn_review.setToolTip("核对低分或字幕归属存疑的条目，勾选后可手动加入字幕")
         self.btn_review.hide()
         self.btn_review.clicked.connect(self._review_dialog)
         header.addWidget(self.btn_review)
@@ -646,7 +646,7 @@ class SubtitleTableWidget(QtWidgets.QWidget):
 
     def _review_dialog(self) -> None:
         dialog = QtWidgets.QDialog(self)
-        dialog.setWindowTitle("低于导出阈值的候选")
+        dialog.setWindowTitle("待核对的字幕候选")
         dialog.resize(560, 340)
         layout = QtWidgets.QVBoxLayout(dialog)
         layout.addWidget(QtWidgets.QLabel("点击跳帧核对。勾选并加入后，这些条目才会参与导出。"))
