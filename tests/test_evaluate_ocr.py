@@ -54,3 +54,55 @@ def test_unique_content_excludes_duplicates_and_keeps_real_repetitions(monkeypat
     matches, _ = evaluate(truth, results, 30)
     assert all(m["exact"] for m in matches)
     assert content_metrics(truth, results, matches)["unique_exact"] == 2
+
+
+@pytest.mark.parametrize(
+    "hz,source_fps,clock,expected",
+    [
+        (5, 25, "grid", [1, 3, 5, 7]),
+        (10, 25, "grid", [2, 6]),
+        (10, 8, "packet_pts:v0:1/1000:0", [2, 6]),
+        (5, 8, "grid", list(range(8))),
+    ],
+)
+def test_replay_refits_only_the_production_layout_samples(
+    tmp_path, monkeypatch, hz, source_fps, clock, expected
+):
+    import gzip
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+    from scripts.replay_ocr import Trace, replay_layers
+    from subtitle_ocr.core import candidates
+    from subtitle_ocr.models import NormalizedRect, OcrSettings, RoiRole
+
+    trace = tmp_path / "trace.jsonl.gz"
+    with gzip.open(trace, "wt", encoding="utf8") as stream:
+        writer = Trace(
+            stream,
+            OcrSettings(sample_fps=hz),
+            SimpleNamespace(duration_sec=1, fps=source_fps),
+            NormalizedRect(0, 0, 1, 1),
+        )
+        writer.write("initial", role=RoiRole.MAIN, time_source=clock)
+        writer.write("resolved", role=RoiRole.MAIN, profiles=[])
+        for i in range(8):
+            writer.write(
+                "sample",
+                role=RoiRole.MAIN,
+                pass_name="resolved",
+                sample=dict(frame_idx=i, timestamp_sec=i / (2 * hz), readings=[], screen=None),
+                observed="",
+            )
+    fitted = []
+
+    def record_fit(samples):
+        fitted.append([s.frame_idx for s in samples])
+        return ()
+
+    monkeypatch.setattr(candidates, "learn_profiles", record_fit)
+    frozen = replay_layers(trace)
+    assert not fitted
+    assert frozen == replay_layers(trace, refit=True)
+    assert frozen["samples"] == 8 and not frozen["changes"]
+    assert fitted == [expected]

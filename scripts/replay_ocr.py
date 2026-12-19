@@ -112,17 +112,20 @@ class Trace:
 
 def replay_layers(path, refit=False):
     """Replay the final acquisition with the frozen full-source model or a local fit."""
-    from subtitle_ocr.core.candidates import Layout
+    from subtitle_ocr.core.candidates import Layout, learn_profiles
     from subtitle_ocr.core.layers import Layer
 
     samples, expected = [], []
     profiles = None
     with gzip.open(path, "rt", encoding="utf8") as stream:
         source = json.loads(next(stream))
+        grid = source["fps"] >= 10
         for line in stream:
             item = json.loads(line)
             if item["role"] != RoiRole.MAIN.value:
                 continue
+            if item["stage"] == "initial":
+                grid |= item.get("time_source", "").startswith("packet_pts:")
             if item["stage"] == "resolved" and not refit:
                 models = []
                 for p in item["profiles"]:
@@ -140,6 +143,14 @@ def replay_layers(path, refit=False):
     if not samples:
         raise ValueError("No resolved MAIN samples in trace window")
     settings = OcrSettings(**source["settings"])
+    if refit and settings.filter_background_text:
+        # Match scan_video: ambiguous intervals receive extra measurements
+        # but must not get extra weight when learning the subtitle layout.
+        anchors = samples
+        if grid and settings.sample_fps in (5, 10):
+            stride = 2 if settings.sample_fps == 5 else 4
+            anchors = [s for s in samples if s.frame_idx % stride == stride // 2]
+        profiles = learn_profiles(anchors)
     start, end = source.get("window") or (settings.start_sec, settings.end_sec or source["duration"])
     result = estimate(samples, RoiRole.MAIN, settings, source["duration"], start, end,
                       profiles=profiles, explain=True)
