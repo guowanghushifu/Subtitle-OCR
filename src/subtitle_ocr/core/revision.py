@@ -82,9 +82,12 @@ def measure_seam(frames, boxes, left_scores, right_scores):
             # Subtract common scene noise, retain an isolated glyph change.
             typical = float(np.median(strict))
             deviation = float(np.median(np.abs(np.asarray(strict) - typical)))
-            # A statistical outlier can still be almost identical. Require
-            # actual loss of strokes as well as an unusual local change.
-            localized |= min(strict) < 0.65 and typical - min(strict) > max(0.12, 5 * deviation)
+            # A changed stroke may occupy only a fraction of a tile. Scale
+            # the required loss by the other tiles' mismatch, so a stable
+            # line can reveal a smaller edit than a noisy background can.
+            loss = 1.0 - min(strict)
+            noise = 1.0 - typical
+            localized |= loss - noise > max(0.12, 5 * deviation) and loss > min(0.35, 5 * noise)
     if not scores:
         return None
     return Seam(overlap, float(min(scores)), False, bool(localized), float(min(strict_scores)))

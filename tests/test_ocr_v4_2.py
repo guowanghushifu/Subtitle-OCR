@@ -683,3 +683,22 @@ def test_rejected_neighbour_cannot_lend_alignment_to_a_lonely_fragment():
     # A misoriented neighbour cannot support the combined horizontal extent.
     left.box.angle_deg = 45
     assert dialogue_rows(samples, role, 5, True, 20, profiles=(profile,)) == [[]]
+
+
+def test_partial_glyph_edit_is_visible_against_a_stable_line():
+    # One changed stroke accounts for much less than a whole character.
+    # Comparable loss spread over the entire screen is scene noise.
+    first = np.zeros((40, 400, 3), np.uint8)
+    first[4:36, 3::5] = 255
+    box = SimpleNamespace(x1=0, x2=400, y1=0, y2=40)
+    scores = np.ones(2)
+
+    def seam(second):
+        return measure_seam([(0, first), (.04, second)], [box], scores, scores)
+
+    second = first.copy()
+    second[4:36, 103] = 0
+    change = seam(second)
+    assert change.strict_tile > .65 and change.localized_change
+    second[4:36, 3::20] = 0
+    assert not seam(second).localized_change
