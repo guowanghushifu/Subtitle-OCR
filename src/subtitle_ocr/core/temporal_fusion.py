@@ -38,6 +38,7 @@ class ConsensusLineBox:
     x2: int
     y2: int
     polarity: str = "light"
+    isolated: bool = False
 
 
 @dataclass(slots=True)
@@ -536,8 +537,17 @@ def _compute_temporal_median_and_spread(
         ).astype(np.float32, copy=False)
         return med, spread
 
-    stack = np.stack(crops, axis=0)
-    sorted_stack = np.sort(stack, axis=0)
+    # Odd-even transposition sorts a short stack of full images with
+    # contiguous SIMD operations, instead of sorting a strided array for
+    # every pixel and channel. Never write through a source frame.
+    if k <= 11:
+        sorted_stack = crops.copy()
+        for phase in range(k):
+            for i in range(phase % 2, k - 1, 2):
+                a, b = sorted_stack[i:i + 2]
+                sorted_stack[i], sorted_stack[i + 1] = cv2.min(a, b), cv2.max(a, b)
+    else:
+        sorted_stack = np.sort(np.stack(crops), axis=0)
     if (k % 2) == 1:
         med_crop = sorted_stack[k // 2].copy()
     else:
@@ -560,7 +570,8 @@ def _compute_temporal_median_and_spread(
 
     p80 = _sorted_linear_pct(80.0)
     p20 = _sorted_linear_pct(20.0)
-    spread = np.max(p80 - p20, axis=-1).astype(np.float32, copy=False)
+    b, g, r = cv2.split(p80 - p20)
+    spread = cv2.max(cv2.max(b, g), r)
     return med_crop, spread
 
 

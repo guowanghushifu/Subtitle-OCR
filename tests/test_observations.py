@@ -1,4 +1,4 @@
-"""Contracts for the observation, sequence, and readout layers of V4.1."""
+"""Contracts for the observation, sequence, and readout layers of V4.2."""
 
 import subprocess
 
@@ -815,7 +815,8 @@ def test_low_rate_source_does_not_multiply_exposures(monkeypatch, tmp_path, hz):
         for i in range(6):
             yield i, i / rate, {role: None}
 
-    def detect(*args, frames):
+    def detect(*args, frames, stats, reuse):
+        assert not reuse
         return {role: [Sample(i, t, []) for i, t, _ in frames(None)]}
 
     monkeypatch.setattr(adaptive, "stream_roi_frames_sharded", frames)

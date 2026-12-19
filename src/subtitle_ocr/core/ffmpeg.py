@@ -1102,6 +1102,28 @@ def _extract_window_frames_once(
         if not merged_ranges:
             return []
 
+    # Select on the uniform fps grid *before* scaling. Keep the source
+    # indices because the raw pipe carries no timestamps. Passthrough
+    # prevents FFmpeg from synthesizing copies in the skipped intervals.
+    indices = None
+    select = ""
+    if merged_ranges and len(merged_ranges) <= 128:
+        origin = start_grid_idx if start_grid_idx is not None else safe_start * target_fps
+        ranges = []
+        for a, b in merged_ranges:
+            lo = max(0, math.ceil((a - 1e-9) * target_fps - origin))
+            hi = min(math.ceil(duration * target_fps), math.floor((b + 1e-9) * target_fps - origin))
+            if hi >= lo:
+                if ranges and lo <= ranges[-1][1] + 1:
+                    ranges[-1] = (ranges[-1][0], max(ranges[-1][1], hi))
+                else:
+                    ranges.append((lo, hi))
+        if not ranges:
+            return []
+        indices = (i for lo, hi in ranges for i in range(lo, hi + 1))
+        expr = "+".join(f"between(n,{lo},{hi})" for lo, hi in ranges)
+        select = f"trim=end_frame={ranges[-1][1] + 1},select='{expr}',"
+
     x, y, w, h = crop_rect
     cmd = [
         str(ffmpeg_path),
@@ -1117,7 +1139,9 @@ def _extract_window_frames_once(
         "-t",
         f"{duration:.6f}",
         "-vf",
-        f"fps={target_fps:.12g}:start_time=0,{_crop_bgr(x, y, w, h)}",
+        f"fps={target_fps:.12g}:start_time=0,{select}{_crop_bgr(x, y, w, h)}",
+        "-fps_mode",
+        "passthrough",
         "-an",
         "-sn",
         "-dn",
@@ -1133,6 +1157,10 @@ def _extract_window_frames_once(
     range_idx = 0
     stream = _decoded_frames(cmd, frame_bytes, max(frame_bytes * 4, 256 * 1024), cancel_event)
     for idx, raw in enumerate(stream):
+        if indices is not None:
+            idx = next(indices, None)
+            if idx is None:
+                raise RuntimeError("FFmpeg 返回帧数超过所选范围")
         ts = (
             (start_grid_idx + idx) / target_fps
             if start_grid_idx is not None

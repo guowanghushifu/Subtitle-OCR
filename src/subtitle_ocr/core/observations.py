@@ -16,6 +16,7 @@ from .coreml_static import (
 )
 from .measurements import DetBox, build_det_box, extract_box_visual_stats
 from .ocr_engine import OcrEngine
+from .sampling import thumbnail
 
 
 @dataclass(slots=True, eq=False)
@@ -30,6 +31,7 @@ class Reading:
     # Mutually exclusive segmentations of the same image, never two votes.
     alternative: Reading | None = None
     stacked: tuple[Reading, ...] = ()
+    reused: bool = False
 
 
 @dataclass(slots=True, eq=False)
@@ -134,13 +136,14 @@ def measure(
     enqueue: Callable[[Crop], bool],
     *,
     separate_scales: bool = False,
+    collect_line=None,
 ) -> Sample:
     h, w = image.shape[:2]
     readings = []
     # Register features in ROI coordinates. Separate detections remain
     # separate until their motion and screen alignment have been evaluated.
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    small = cv2.resize(gray, (768, 72), interpolation=cv2.INTER_AREA)
+    small = thumbnail(gray, (768, 72))
     edges = cv2.Canny(small, 75, 180)
 
     def submit(box: DetBox) -> Reading | None:
@@ -154,7 +157,10 @@ def measure(
         )
         pixels = (iy + round(72 * box.y1)) * 768 + ix + round(768 * box.x1)
         reading = Reading(box, edges=pixels.astype(np.uint16))
-        if not enqueue((reading, downscale_crop_for_rec(image[top:bottom, left:right]))):
+        crop = reading, downscale_crop_for_rec(image[top:bottom, left:right])
+        if collect_line is not None:
+            collect_line(crop, gray[top:bottom, left:right], left, top)
+        elif not enqueue(crop):
             return None
         return reading
 

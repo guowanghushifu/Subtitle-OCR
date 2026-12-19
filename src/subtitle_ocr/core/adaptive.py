@@ -18,6 +18,7 @@ from . import exposures, scan
 from .candidates import Layout, dialogue_rows, learn_profiles
 from .ffmpeg import stream_roi_frames_sharded
 from .observations import Reading, Sample
+from .sampling import thumbnail
 from .timeline import Evidence, PathEstimate, State, complete_rows, solve
 
 Frames = dict[RoiRole, np.ndarray]
@@ -40,6 +41,9 @@ class Estimate:
 
 @dataclass(slots=True)
 class ScanStats:
+    initial_reads: int = 0
+    reused: int = 0
+    rereads: int = 0
     primary: int = 0
     probes: int = 0
     transient: int = 0
@@ -57,17 +61,19 @@ class ScanStats:
 
 
 def _strokes(frame: np.ndarray) -> np.ndarray:
-    thumb = cv2.resize(frame, (384, 48), interpolation=cv2.INTER_AREA)
-    gray = cv2.cvtColor(thumb, cv2.COLOR_BGR2GRAY)
+    gray = thumbnail(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (384, 48))
     return cv2.morphologyEx(gray, cv2.MORPH_GRADIENT, None)
 
 
 def _transient(left: np.ndarray, middle: np.ndarray, right: np.ndarray) -> bool:
     # Look for a localized strip of new (or missing) strokes. Movement that
     # affects most of the picture raises the noise floor of the same frame.
-    upper = np.maximum(left, right)
+    # Allow a one-pixel displacement of a background edge. For a
+    # disappearance search for the *old* strokes in the middle frame,
+    # rather than eroding the references (which would erase fine text).
+    upper = cv2.dilate(np.maximum(left, right), None)
     lower = np.minimum(left, right)
-    residual = cv2.add(cv2.subtract(middle, upper), cv2.subtract(lower, middle))
+    residual = cv2.add(cv2.subtract(middle, upper), cv2.subtract(lower, cv2.dilate(middle, None)))
     energy = cv2.blur(residual, (12, 6))
     # Estimate the noise floor robustly. A high-contrast caption can
     # raise mean + 5*std above the full 8-bit range all by itself.
@@ -438,6 +444,8 @@ def scan_video(
             cancel_event,
             progress,
             frames=frames,
+            stats=stats,
+            reuse=frames is primary and grid and rate in (5, 10),
         )
 
     def primary_progress(fraction, message):

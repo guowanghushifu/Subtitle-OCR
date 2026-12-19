@@ -62,7 +62,7 @@ def _terminal_dots(mask: np.ndarray) -> int:
     return count if count >= 3 else 0
 
 
-def _han_gap(mask: np.ndarray, n: int) -> tuple[int, int] | None:
+def _han_gap(mask: np.ndarray, n: int, known: tuple[int, ...] = ()) -> tuple[int, int] | None:
     """Find a single extra advance in an otherwise monospaced Han line.
 
     Both a larger gap and a step in the centres are necessary. Narrow glyphs
@@ -88,10 +88,16 @@ def _han_gap(mask: np.ndarray, n: int) -> tuple[int, int] | None:
     if widths.min() < 0.5 * pitch or widths.max() > 1.08 * pitch:
         return None
     advances = np.diff((left + right) / 2)
-    j = int(np.argmax(advances))
-    others = np.delete(advances, j)
+    # A line can already contain valid breaks. Exclude these from the
+    # ordinary advance estimate and preserve them in the retry target.
+    remaining = np.delete(np.arange(n - 1), known)
+    if len(remaining) < 3:
+        return None
+    j = int(remaining[np.argmax(advances[remaining])])
+    ordinary = remaining[remaining != j]
+    others = advances[ordinary]
     step = float(np.median(others))
-    ordinary_gap = float(np.median(np.delete(gaps[cuts], j)))
+    ordinary_gap = float(np.median(gaps[cuts][ordinary]))
     gap = gaps[cuts[j]]
     # Estimate the normal pitch without including the proposed separator.
     if not 1.12 * step <= advances[j] <= 1.65 * step:
@@ -115,21 +121,24 @@ def separator_retry(line: AlignedLineViews, text: str) -> SeparatorRetry | None:
     if suffix:
         counts = Counter(_terminal_dots(_foreground(im, dark)) for im in raw)
         count, support = counts.most_common(1)[0]
-        if not count or support <= len(raw) / 2 or count <= len(suffix.group()):
+        if not count or support <= len(raw) / 2 or count <= len(suffix.group().replace("…", "...")):
             return None
         return SeparatorRetry(
             text[: suffix.start()] + "." * count,
             [cv2.resize(im, None, fx=1.4, fy=1, interpolation=cv2.INTER_CUBIC) for im in line.views],
         )
-    if not re.fullmatch(r"[\u4e00-\u9fff]{4,}", text):
+    if not re.fullmatch(r"[\u4e00-\u9fff](?: ?[\u4e00-\u9fff]){3,}", text):
         return None
     # Fit the full grid on the temporal median. A foreign stroke under an
     # unrelated character on a raw frame must not veto a clean local gap.
     reference = line.views[max(0, line.raw_view_offset - 1)]
-    proposal = _han_gap(_foreground(reference, dark), len(text))
+    positions = [i for i, ch in enumerate(text) if ch != " "]
+    known = tuple(j for j, i in enumerate(positions[:-1]) if text[i + 1] == " ")
+    proposal = _han_gap(_foreground(reference, dark), len(positions), known)
     if proposal is None:
         return None
-    index, x = proposal
+    gap, x = proposal
+    index = positions[gap]
     h, w = reference.shape[:2]
     radius = max(1, round(w / len(text) * 0.10))
     clear = 0

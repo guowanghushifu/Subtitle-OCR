@@ -589,6 +589,10 @@ def read_events(
                 for j, line in enumerate(lines):
                     initial = event.row_readings[j]
                     common = event.common_readings[j] if j < len(event.common_readings) else []
+                    if lboxes[j].isolated:
+                        # A read spanning the rejected margins is not a
+                        # competing transcription of the same pixels.
+                        initial, common = [], []
                     choice, source = select_line(
                         records[j], initial, common, (line, lconfs[j]), j in checked,
                         library, (role, j), resolve=transcript,
@@ -684,6 +688,9 @@ def read_events(
                         continue
                     ev_l.end_sec = min(meta.duration_sec, b_ts) if meta.duration_sec > 0.0 else b_ts
             elif amb.mode == "switch" and amb.left_idx is not None and amb.right_idx is not None:
+                seam = events[amb.left_idx].seam
+                if seam is not None and seam.blank:
+                    continue
                 rep_l = event_texts.get((amb.role, amb.left_idx), ("", 0.0, []))[0]
                 rep_r = event_texts.get((amb.role, amb.right_idx), ("", 0.0, []))[0]
                 if not rep_l or not rep_r:

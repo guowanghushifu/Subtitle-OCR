@@ -1,4 +1,4 @@
-"""V4.1 pipeline controls. No movie names, dictionaries or exported transcripts."""
+"""V4.2 pipeline controls. No movie names, dictionaries or exported transcripts."""
 
 import subprocess
 from types import SimpleNamespace
@@ -331,7 +331,7 @@ def test_benchmark_gate_requires_both_presets_and_unrounded_medians(monkeypatch)
                     "duration": 20,
                     "total_s": 100 if tag == "base" else 160,
                     "revision": tag,
-                    "pipeline": "v4.1" if tag == "dev" else None,
+                    "pipeline": "v4.2" if tag == "dev" else None,
                     "source": "one",
                     "backend": "gpu",
                     "stages": {"1.0": 1},
@@ -489,7 +489,7 @@ def test_default_pipeline_keeps_rejected_cues_for_review():
     from subtitle_ocr.core.timeline import render
     from subtitle_ocr.models import OcrSettings
 
-    assert SubtitleOcrPipeline.version == "v4.1"
+    assert SubtitleOcrPipeline.version == "v4.2"
     pending = []
     result = render(
         {RoiRole.MAIN: [SimpleNamespace(start_sec=0, end_sec=1)]},

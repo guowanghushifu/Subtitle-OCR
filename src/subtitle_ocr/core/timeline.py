@@ -392,12 +392,12 @@ def infer_events(
             low = (low_rows or {}).get(samples[i].timestamp_sec)
             if low is not None and low.key == key and len(low.rows) == len(key):
                 for j, (text, band) in enumerate(zip(low.text.splitlines(), low.rows)):
-                    if band and not any(r.inferred for r in band):
+                    if band and not any(r.inferred or r.reused for r in band):
                         common[j].setdefault((cell, text), []).append(mean(r.confidence for r in band))
             if len(obs[i].key) != len(key) or len(obs[i].rows) != len(key):
                 continue
             for j, (text, band) in enumerate(zip(obs[i].text.splitlines(), obs[i].rows)):
-                if any(r.inferred for r in band):
+                if any(r.inferred or r.reused for r in band):
                     continue
                 votes = independent[j]
                 quality = mean(r.confidence for r in band)
@@ -437,7 +437,7 @@ def infer_events(
                 readings=[
                     (obs[i].text, obs[i].confidence)
                     for i in ids
-                    if obs[i].text and not any(r.inferred for band in obs[i].rows for r in band)
+                    if obs[i].text and not any(r.inferred or r.reused for band in obs[i].rows for r in band)
                 ],
             )
         )
@@ -473,6 +473,12 @@ def transcript(
         # Native readout is the designated quality measurement. Agreement
         # with initial crops is not another chance to pass the user gate.
         return best, confidence
+    if fused and confidence >= 0.85 and (
+        fused.startswith(best + " ") or fused.endswith(" " + best)
+    ):
+        # A repeated tight crop cannot corroborate the absence of a
+        # separate word outside its field of view.
+        return fused, confidence
     if verified and fused:
         # Compare independent acquisition methods, not the number of
         # adjacent frames obtained with an identical initial crop.

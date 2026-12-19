@@ -21,7 +21,7 @@ from .ffmpeg import (
     extract_window_frames,
 )
 from .line_layout import group_items_into_lines
-from .revision import centered_crop, measure_seam
+from .revision import centered_crop, isolate_foreground, measure_seam
 from .temporal_fusion import (
     AlignedLineViews,
     ConsensusLineBox,
@@ -687,6 +687,8 @@ def measure_events(
             line_boxes = refine_line_boxes_with_frames(frames_for_ev, line_boxes, max_frames=11)
         if frames_for_ev and ev.center_axis is not None and len(line_boxes) == 1:
             line_boxes = [centered_crop(frames_for_ev, line_boxes[0], ev.center_axis)]
+        if settings.filter_background_text and ev.role == RoiRole.MAIN:
+            line_boxes = [isolate_foreground(frames_for_ev, lb) for lb in line_boxes]
         views: list[AlignedLineViews] = []
         for lb in line_boxes:
             alv = synthesize_aligned_line_views(frames_for_ev, lb, max_frames=11)

@@ -22,6 +22,7 @@ class Seam:
     weakest_tile: float
     blank: bool
     localized_change: bool = False
+    strict_tile: float = 0.0
 
 
 def measure_seam(frames, boxes, left_scores, right_scores):
@@ -45,6 +46,7 @@ def measure_seam(frames, boxes, left_scores, right_scores):
         return None
     overlap = min(float(left_scores[last]), float(right_scores[first]))
     scores = []
+    strict_scores = []
     localized = False
     for box in boxes:
         h = box.y2 - box.y1
@@ -74,14 +76,23 @@ def measure_seam(frames, boxes, left_scores, right_scores):
             if total >= 0.055 * h * step:
                 scores.append(common[part].sum() / total)
                 strict.append(2 * np.count_nonzero(a[part] & b[part]) / total)
+        strict_scores.extend(strict)
         if len(strict) >= 3:
             # Subtract common scene noise, retain an isolated glyph change.
             typical = float(np.median(strict))
             deviation = float(np.median(np.abs(np.asarray(strict) - typical)))
-            localized |= typical - min(strict) > max(0.12, 5 * deviation)
+            # A statistical outlier can still be almost identical. Require
+            # actual loss of strokes as well as an unusual local change.
+            localized |= min(strict) < 0.65 and typical - min(strict) > max(0.12, 5 * deviation)
     if not scores:
         return None
-    return Seam(overlap, float(min(scores)), False, bool(localized))
+    return Seam(overlap, float(min(scores)), False, bool(localized), float(min(strict_scores)))
+
+
+def _layout_key(text):
+    # Spacing and glyph encodings may vary across OCR crops of one image.
+    # Keep all punctuation, case, words and row boundaries for timing.
+    return tuple(s.replace(" ", "").replace("・", "·") for s in text.splitlines())
 
 
 def propose_cuts(samples, evidence, path):
@@ -109,13 +120,13 @@ def propose_cuts(samples, evidence, path):
         if not key:
             continue
         ids = list(group)
-        for text, part in groupby(ids, key=lambda i: evidence[i].text):
+        for text, part in groupby(ids, key=lambda i: _layout_key(evidence[i].text)):
             run = list(part)
             i = run[0]
             if not text or len(run) < 2 or evidence[i].confidence < 0.85:
                 continue
             neighbour = i - 1 if i > ids[0] else run[-1] + 1
-            if neighbour > ids[-1] or evidence[neighbour].text == text:
+            if neighbour > ids[-1] or _layout_key(evidence[neighbour].text) == text:
                 continue
             # A split needs a change on the disputed row. An unrelated
             # companion, a missing row or a synthetic extension cannot
@@ -132,7 +143,9 @@ def propose_cuts(samples, evidence, path):
                 current.text.splitlines(), other.text.splitlines(), current.rows, other.rows
             )
             for x, y, left_row, right_row in pairs:
-                if x == y or any(r.inferred for r in left_row + right_row):
+                if _layout_key(x) == _layout_key(y) or any(
+                    r.inferred for r in left_row + right_row
+                ):
                     continue
                 left_ink, right_ink = _row_edges(left_row), _row_edges(right_row)
                 if left_ink is None or right_ink is None or min(len(left_ink), len(right_ink)) < 12:
@@ -145,6 +158,42 @@ def propose_cuts(samples, evidence, path):
                     states[j] = evidence[j].key
                 break
     return states, cuts
+
+
+def isolate_foreground(frames, box):
+    """Check for a centered, crisp foreground printed over weaker side text.
+
+    A trim requires both margins, a wide stroke field and agreement on
+    both ends across independent frames. Preserve one-sided punctuation.
+    """
+    height, width = box.y2 - box.y1, box.x2 - box.x1
+    if len(frames) < 2 or height < 16 or width < 4 * height:
+        return box
+    bounds = []
+    for frame in (frames[0], frames[-1]):
+        roi = frame[box.y1:box.y2, box.x1:box.x2]
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        grad = cv2.morphologyEx(gray, cv2.MORPH_GRADIENT, None)
+        peak = float(np.percentile(grad, 98))
+        if peak < 80:
+            return box
+        ink = grad >= peak * 0.72
+        cols = np.flatnonzero(ink.any(axis=0))
+        if not len(cols) or np.ptp(np.flatnonzero(ink.any(axis=1))) < 0.55 * height:
+            return box
+        left, right = int(cols[0]), int(cols[-1]) + 1
+        if min(left, width - right) < 0.38 * height or right - left < 2 * height:
+            return box
+        if abs(left - (width - right)) > height * 0.6:
+            return box
+        bounds.append((left, right))
+    if max(abs(a - b) for a, b in zip(*bounds)) > 0.12 * height:
+        return box
+    pad = max(3, round(0.08 * height))
+    return replace(
+        box, x1=box.x1 + min(a for a, _ in bounds) - pad,
+        x2=box.x1 + max(b for _, b in bounds) + pad, isolated=True,
+    )
 
 
 def centered_crop(frames, box, axis):
@@ -182,7 +231,11 @@ def _join_support(seam: Seam | None, left, right):
     if seam is None or seam.blank:
         return -inf
     if left == right:
-        return (seam.continuity - 0.55) + 0.25 * (seam.weakest_tile - 0.35)
+        # Two native readouts of the same text without an intervening
+        # blank can straddle a cut in the background.
+        return seam.continuity - 0.35
+    if _layout_key(left) == _layout_key(right):
+        return min(seam.continuity - 0.5, seam.weakest_tile - 0.45)
     if seam.localized_change:
         return -inf
     # Divergent readouts need positive evidence even at the disputed glyph.
@@ -255,6 +308,22 @@ def revise(events_by_role, texts, diagnostic=None):
         resolved[role] = []
         for j, (first, last, winner, cost, margin) in enumerate(segment_costs(events, values)):
             a, b = events[first], events[last - 1]
+            # A missed companion is not a vote against the row. Keep
+            # the full native observation if both neighbours support
+            # the additional line across a continuous segment.
+            if last - first > 1:
+                chosen = _layout_key(values[winner][0])
+                complete = [
+                    k for k in range(first, last)
+                    if len(values[k][0].splitlines()) > len(chosen)
+                    and all(t in _layout_key(values[k][0]) for t in chosen)
+                ]
+                if complete and (
+                    len(complete) >= 2 or sum(
+                        events[k].end_sec - events[k].start_sec for k in complete
+                    ) >= (b.end_sec - a.start_sec) / 2
+                ):
+                    winner = max(complete, key=lambda k: events[k].end_sec - events[k].start_sec)
             resolved[role].append(
                 replace(events[winner], event_idx=j, start_sec=a.start_sec, end_sec=b.end_sec)
             )

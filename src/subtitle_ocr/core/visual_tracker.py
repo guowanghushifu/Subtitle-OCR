@@ -11,6 +11,7 @@ import numpy as np
 
 from ..models import RoiRole
 from .measurements import DetBox
+from .sampling import thumbnail
 
 if TYPE_CHECKING:
     from .revision import Seam
@@ -74,8 +75,9 @@ def _resize_gray(gray_f: np.ndarray, height: int, width: int) -> np.ndarray:
     sh, sw = gray_f.shape[:2]
     if sh == height and sw == width:
         return gray_f
-    interp = cv2.INTER_AREA if (sh >= height and sw >= width) else cv2.INTER_LINEAR
-    return cv2.resize(gray_f, (width, height), interpolation=interp)
+    if sh >= height and sw >= width:
+        return thumbnail(gray_f, (width, height))
+    return cv2.resize(gray_f, (width, height))
 
 
 def _union_bbox(boxes: list[DetBox]) -> tuple[float, float, float, float]:

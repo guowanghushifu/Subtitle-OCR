@@ -23,7 +23,7 @@ LiveEntryCallback = Callable[[SubtitleEntry], None]
 class SubtitleOcrPipeline:
     """Extracts timed subtitles for MAIN and optional TOP_NOTE ROIs."""
 
-    version = "v4.1"
+    version = "v4.2"
 
     def __init__(self, ocr_engine: OcrEngine, ffmpeg_path: Path) -> None:
         self.ocr_engine = ocr_engine

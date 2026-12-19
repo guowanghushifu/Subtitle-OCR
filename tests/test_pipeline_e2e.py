@@ -1,4 +1,4 @@
-"""End-to-end 3-stage V4.1 pipeline tests on generated videos (CN/EN/JP, dual-ROI, filtering)."""
+"""End-to-end 3-stage V4.2 pipeline tests on generated videos (CN/EN/JP, dual-ROI, filtering)."""
 
 from __future__ import annotations
 

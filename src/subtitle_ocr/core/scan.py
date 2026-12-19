@@ -18,7 +18,8 @@ from .coreml_static import (
 from .ffmpeg import (
     stream_roi_frames_sharded,
 )
-from .observations import Crop, Sample, measure, recognize
+from .first_read import Line, read_stream
+from .observations import Sample, measure, recognize
 from .ocr_engine import OcrEngine
 
 ProgressCallback = Callable[[float, str], None]
@@ -83,6 +84,8 @@ def detect_samples(
     on_progress: ProgressCallback | None,
     *,
     frames: Callable[[_CombinedStopEvent], Iterator] | None = None,
+    stats=None,
+    reuse=False,
 ) -> dict[RoiRole, list[Sample]] | None:
     cpu_cores = os.cpu_count() or 4
     n_prep = min(4, max(2, cpu_cores // 3))
@@ -311,19 +314,24 @@ def detect_samples(
 
     # Crops own their pixel buffers. Backpressure limits GPU work in
     # flight and avoids spooling hours of private subtitle imagery to disk.
-    crop_q: queue.Queue[Crop | None] = queue.Queue(maxsize=128)
+    crop_q: queue.Queue = queue.Queue(maxsize=64)
     post_left = n_post
 
-    def _crops() -> Iterator[Crop]:
+    def _crops() -> Iterator:
         while True:
             ok, item = _safe_get(crop_q)
             if not ok or item is None:
                 return
+            if not reuse and stats is not None:
+                stats.initial_reads += 1
             yield item
 
     def _read_worker() -> None:
         try:
-            recognize(_crops(), engine, _should_stop)
+            if reuse:
+                read_stream(_crops(), engine, _should_stop, stats)
+            else:
+                recognize(_crops(), engine, _should_stop)
         except BaseException as exc:
             _record_error(exc)
 
@@ -331,6 +339,11 @@ def detect_samples(
         nonlocal post_left
 
         def record(idx, ts, role, image, detection):
+            lines = []
+
+            def collect(*args):
+                lines.append(Line.from_crop(*args))
+
             sample = measure(
                 idx,
                 ts,
@@ -339,7 +352,11 @@ def detect_samples(
                 detection.visuals,
                 lambda crop: _safe_put(crop_q, crop),
                 separate_scales=role == RoiRole.MAIN and settings.filter_background_text,
+                collect_line=collect if reuse else None,
             )
+            if reuse:
+                tick = idx // 2 if settings.sample_fps == 10 else idx
+                _safe_put(crop_q, (role, tick, lines))
             _append_record(role, sample)
 
         try:
