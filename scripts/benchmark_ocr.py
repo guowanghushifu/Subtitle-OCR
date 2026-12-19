@@ -2,7 +2,6 @@
 
 import argparse
 import json
-import os
 import resource
 import subprocess
 from dataclasses import asdict
@@ -27,7 +26,10 @@ def main():
     parser.add_argument("video", type=Path)
     parser.add_argument("hz", type=int, choices=[5, 10])
     parser.add_argument("output", type=Path)
+    parser.add_argument("--min-confidence", type=float, default=0.90)
     args = parser.parse_args()
+    if not 0 <= args.min_confidence <= 1:
+        parser.error("--min-confidence must be in [0, 1]")
     if args.output.exists():
         parser.error("Choose a new output file for each run")
     root = Path(subtitle_ocr.__file__).resolve().parents[2]
@@ -36,7 +38,7 @@ def main():
     settings = OcrSettings(
         sample_fps=args.hz,
         min_duration_sec=0.2,
-        min_confidence=0.95,
+        min_confidence=args.min_confidence,
         use_gpu=True,
         filter_background_text=True,
         enable_boundary_refine=True,
@@ -122,7 +124,7 @@ def main():
         "peak_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
         "hardware_requests": len(modes),
         "videotoolbox_preflight": True,
-        "pipeline": os.environ.get("SUBTITLE_OCR_PIPELINE"),
+        "pipeline": getattr(pipe, "version", None),
         "revision": revision,
         "source": args.video.name,
         "duration": meta.duration_sec,
@@ -137,6 +139,14 @@ def main():
         "stats": asdict(pipe.stats) if hasattr(pipe, "stats") else {},
     }
     print(report, flush=True)
+    report["review"] = [
+        [e.start_sec, e.end_sec, e.text, e.confidence, e.review_note]
+        for e in entries if getattr(e, "review_note", "")
+    ]
+    report["pending"] = [
+        [e.start_sec, e.end_sec, e.text, e.confidence]
+        for e in getattr(pipe, "pending_review", [])
+    ]
     report["entries"] = [[e.start_sec, e.end_sec, e.text] for e in entries]
     args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf8")
 

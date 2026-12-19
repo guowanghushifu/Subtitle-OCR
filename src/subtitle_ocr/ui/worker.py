@@ -26,7 +26,7 @@ def _release_idle_sessions(engine: object | None) -> None:
 
 
 class SingleOcrWorker(QtCore.QThread):
-    """Runs three-stage V3 SubtitleOcrPipeline on a single video off the UI thread."""
+    """Run a single video and keep rejected readings separate from export."""
 
     engineReady = QtCore.Signal(str, str)  # (model_display_name, active_backend)
     progressChanged = QtCore.Signal(float, str)
@@ -46,6 +46,7 @@ class SingleOcrWorker(QtCore.QThread):
         super().__init__(parent)
         self.video_path = video_path
         self.rois = dict(rois)
+        self.pending_review = []
         self.settings = settings
         self.ffmpeg_path = ffmpeg_path
         self.engine_provider = engine_provider
@@ -90,6 +91,7 @@ class SingleOcrWorker(QtCore.QThread):
             active_backend = engine.active_backend
             _release_idle_sessions(engine)
             sessions_released = True
+            self.pending_review = getattr(pipeline, "pending_review", [])
             self.finishedEntries.emit(entries, active_backend)
         except Exception as exc:
             _release_idle_sessions(engine)

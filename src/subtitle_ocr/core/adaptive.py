@@ -16,7 +16,6 @@ import numpy as np
 from ..models import OcrSettings, RoiRole, VideoMeta
 from . import exposures, scan
 from .candidates import Layout, dialogue_rows, learn_profiles
-from .experiment import v4_enabled
 from .ffmpeg import stream_roi_frames_sharded
 from .observations import Reading, Sample
 from .timeline import Evidence, PathEstimate, State, complete_rows, solve
@@ -35,6 +34,8 @@ class Estimate:
     details: list[dict] | None = None
     profiles: tuple[Layout, ...] = ()
     disputed: set[int] = field(default_factory=set)
+    # Preserve low-rate readings before denser sampling changes the selected rows.
+    low_rows: dict[float, Evidence] | None = None
 
 
 @dataclass(slots=True)
@@ -52,6 +53,7 @@ class ScanStats:
     deferred: int = 0
     ambiguous_layers: int = 0
     reasons: dict[str, int] = field(default_factory=dict)
+    decisions: dict[str, int] = field(default_factory=dict)
 
 
 def _strokes(frame: np.ndarray) -> np.ndarray:
@@ -148,11 +150,7 @@ def estimate(
     # Extra observations are selected *because* they are atypical.
     # Never let this biased population re-fit an established source prior.
     if profiles is None:
-        profiles = (
-            learn_profiles(samples)
-            if (role == RoiRole.MAIN or v4_enabled()) and settings.filter_background_text
-            else ()
-        )
+        profiles = learn_profiles(samples) if settings.filter_background_text else ()
     details = [] if explain else None
     disputed = set()
     rows = dialogue_rows(
@@ -169,16 +167,21 @@ def estimate(
     times = [s.timestamp_sec for s in samples]
     prior = _project(previous, times) if previous and previous.samples else None
     path = solve(observations, times, start, end, prior)
-    return Estimate(samples, rows, observations, path, prior, details, profiles, disputed)
+    result = Estimate(samples, rows, observations, path, prior, details, profiles, disputed)
+    if previous and settings.sample_fps == 10:
+        result.low_rows = previous.low_rows if previous.low_rows is not None else {
+            s.timestamp_sec: obs
+            for s, obs, state in zip(previous.samples, previous.observations, previous.path.states)
+            if obs.key and obs.key == state
+        }
+    return result
 
 
 def requests(base: Estimate, start: float, end: float, target: int, stats: ScanStats) -> set[int]:
     """Return missing grid points around conflicting runs, bounded by stable evidence."""
     times = [s.timestamp_sec for s in base.samples]
     known = {round((t - start) * target) for t in times}
-    wanted = set()
     priorities = {}
-    v4 = v4_enabled()
     obs = base.observations
     for state, group in groupby(range(len(times)), key=base.path.states.__getitem__):
         ids = list(group)
@@ -195,8 +198,7 @@ def requests(base: Estimate, start: float, end: float, target: int, stats: ScanS
                 base.prior
                 and base.prior[i] != state
                 and (
-                    not v4
-                    or obs[i].key != state
+                    obs[i].key != state
                     or base.path.margins[i] < 0.055
                     or (state and len(ids) <= 2)
                 )
@@ -210,62 +212,53 @@ def requests(base: Estimate, start: float, end: float, target: int, stats: ScanS
                 reasons.add("sparse")
             if state and obs[i].confidence < 0.85:
                 reasons.add("weak")
-            if v4 and state and obs[i].confidence < 0.97 and obs[ids[0]].text != obs[i].text:
-                reasons.add("spelling")
-            if v4 and i in base.disputed:
+            if i in base.disputed:
                 reasons.add("layer")
             if (
-                v4
-                and not state
+                not state
                 and any(r.confidence >= 0.90 and r.presence >= 0.55 for r in base.rows[i])
             ):
                 reasons.add("rejected")
             if reasons:
                 flagged.update(reasons)
                 tick = round((times[i] - start) * target)
-                radius = round(target * 0.4)
-                if v4:
-                    priority = (
-                        4
-                        if reasons & {"sparse", "rejected"}
-                        else 3
-                        if reasons & {"conflict", "layer", "inferred"}
-                        else 2
-                        if reasons - {"phase"}
-                        else 1
-                    )
-                    for k in (tick - 1, tick + 1):
-                        if k >= 0 and k not in known and start + k / target < end - 1e-8:
-                            priorities[k] = max(priorities.get(k, 0), priority)
-                else:
-                    wanted.update(range(max(0, tick - radius), tick + radius + 1))
+                priority = (
+                    4
+                    if reasons & {"sparse", "rejected"}
+                    else 3
+                    if reasons & {"conflict", "layer", "inferred"}
+                    else 2
+                    if reasons - {"phase"}
+                    else 1
+                )
+                for k in (tick - 1, tick + 1):
+                    if k >= 0 and k not in known and start + k / target < end - 1e-8:
+                        priorities[k] = max(priorities.get(k, 0), priority)
         for reason in sorted(flagged):
             stats.reasons[reason] = stats.reasons.get(reason, 0) + 1
-    if v4:
-        # Cap extra full detections per minute. Resolve spatial/CTC disputes
-        # separately using the native-rate frames already read by stage 2.
-        budget = max(12, round((end - start) * 0.22))
-        # Favour neighbouring requests and distribute ties over the whole
-        # source. A noisy opening must not starve late short events.
-        blocks = {}
-        for k in sorted(priorities):
-            key = (
-                priorities[k],
-                int(k - 2 in priorities) + int(k + 2 in priorities),
-                k // (60 * target),
-            )
-            blocks.setdefault(key, []).append(k)
-        ranked = [
-            k
-            for _, _, _, k in sorted(
-                (-priority, -near, order, k)
-                for (priority, near, _), ticks in blocks.items()
-                for order, k in enumerate(ticks)
-            )
-        ]
-        stats.deferred += max(0, len(ranked) - budget)
-        return set(ranked[:budget])
-    return {k for k in wanted - known if start + k / target < end - 1e-8}
+    # Cap extra full detections per minute. Resolve spatial/CTC disputes
+    # separately using the native-rate frames already read by stage 2.
+    budget = max(12, round((end - start) * 0.22))
+    # Favour neighbouring requests and distribute ties over the whole
+    # source. A noisy opening must not starve late short events.
+    blocks = {}
+    for k in sorted(priorities):
+        key = (
+            priorities[k],
+            int(k - 2 in priorities) + int(k + 2 in priorities),
+            k // (60 * target),
+        )
+        blocks.setdefault(key, []).append(k)
+    ranked = [
+        k
+        for _, _, _, k in sorted(
+            (-priority, -near, order, k)
+            for (priority, near, _), ticks in blocks.items()
+            for order, k in enumerate(ticks)
+        )
+    ]
+    stats.deferred += max(0, len(ranked) - budget)
+    return set(ranked[:budget])
 
 
 def _intervals(ticks: set[int], rate: int) -> list[tuple[int, int]]:
@@ -298,7 +291,7 @@ def _supplement(
         cost = sum(b - a + 2.5 * rate for a, b in intervals)
         if cost >= last - first + 2.5 * rate:
             intervals = [(first, last)]
-    if v4_enabled() and len(intervals) > 4:
+    if len(intervals) > 4:
         # Short seeks used to serialize decoder startup and leave the GPU
         # idle. Bound both pending intervals and the number of retained images.
         stride = rate // 5
@@ -371,13 +364,8 @@ def scan_video(
 ) -> dict[RoiRole, Estimate] | None:
     rate = settings.sample_fps
     span = end - start if end is not None else 1.0
-    v4 = v4_enabled()
     partial = end if end is not None and end < meta.duration_sec else None
-    index = (
-        exposures.index_video(video_path, ffmpeg_path, cancel_event, start=start, end=partial)
-        if v4
-        else None
-    )
+    index = exposures.index_video(video_path, ffmpeg_path, cancel_event, start=start, end=partial)
     redundant = exposures.redundant_ticks(index, start, end) if rate in (5, 10) else set()
     if index:
         stats.time_source = f"packet_pts:v{index.stream}:{index.time_base}:{index.origin}"
@@ -414,7 +402,7 @@ def scan_video(
         if rate == 5 and grid:
             yield from probe_intervals(stream(stop, 10, start, end, False), stats)
             return
-        if rate == 10 and grid and (diagnostic or v4):
+        if rate == 10 and grid:
             # Simulate the adaptive 5 Hz acquisition without a second decode.
             source = probe_intervals(stream(stop, 10, start, end, False), ScanStats(), mark)
         else:
@@ -482,7 +470,7 @@ def scan_video(
         samples.sort(key=lambda s: s.timestamp_sec)
         common = None
         profiles = None
-        if v4 and grid and rate in (5, 10):
+        if grid and rate in (5, 10):
             # Retain the public 5 Hz exposure when a VFR hold hits both phases.
             stride = 2 if rate == 5 else 4
             anchors = [s for s in samples if s.frame_idx % stride == stride // 2]
@@ -517,12 +505,8 @@ def scan_video(
                             profiles=profiles,
                         )
                     )
-        elif rate == 10 and grid:
-            subset = [s for s in samples if s.frame_idx % 4 == 2]
-            if subset:
-                common = estimate(subset, role, settings, meta.duration_sec, start, end)
-        elif rate == 5 and grid and role == RoiRole.MAIN and settings.filter_background_text:
-            profiles = learn_profiles([s for s in samples if s.frame_idx % 2])
+                    # This is the final simulated 5 fps path, including supplemental points.
+                    common.low_rows = None
         base = estimate(
             samples,
             role,

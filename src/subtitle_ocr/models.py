@@ -214,6 +214,7 @@ class SubtitleEntry:
     text: str
     confidence: float | None = None
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
+    review_note: str = ""
 
 
 class BatchItemStatus(str, Enum):

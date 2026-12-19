@@ -17,7 +17,6 @@ import numpy as np
 
 from ..models import NormalizedRect, RoiRole, VideoMeta
 from .coreml_static import PreparedDetItem, decode_ctc_with_spaces
-from .experiment import v4_enabled
 from .ffmpeg import (
     build_hdr_to_sdr_lut,
     extract_fast_keyframe_crop,
@@ -1166,7 +1165,7 @@ def detect_main_subtitle_roi(
                     valid_texts.append(txt)
                     valid_times.append(ts)
 
-        if v4_enabled() and _is_counter(valid_texts, valid_times):
+        if _is_counter(valid_texts, valid_times):
             return False, valid_texts
         if len(valid_texts) < 2:
             return False, valid_texts
@@ -1242,7 +1241,7 @@ def detect_main_subtitle_roi(
     if cancel_event is not None and cancel_event.is_set():
         return AutoDetectRoiResult(detected=False, reason="已取消")
 
-    if v4_enabled() and _needs_full_search(result, all_boxes):
+    if _needs_full_search(result, all_boxes):
         # Do not mix coordinates of cropped and full-height detection images.
         # Manual ROIs never pass through this function.
         times, _, _ = plan_sample_timestamps(meta.duration_sec, target_samples=24)

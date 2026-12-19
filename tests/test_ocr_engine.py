@@ -157,7 +157,7 @@ def _render_jp_line(txt: str, width: int = 1024, height: int = 120) -> np.ndarra
     return np.asarray(pil)[:, :, ::-1].copy()
 
 
-def test_v3_cpu_engine_detect_raw_prob_fusion_and_japanese() -> None:
+def test_cpu_engine_detect_raw_prob_fusion_and_japanese() -> None:
     engine = OcrEngine(use_gpu=False, model_variant="medium", cpu_threads=2)
     assert not engine.supports_async_gpu_pipeline
     assert engine.det_gpu_workers == 1
@@ -234,7 +234,7 @@ def test_v3_cpu_engine_detect_raw_prob_fusion_and_japanese() -> None:
                 assert ch_txt == expected
 
 
-def test_v3_cpu_decoupled_det_methods_thread_safe_and_fallback_mask(
+def test_cpu_decoupled_det_methods_thread_safe_and_fallback_mask(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     engine = OcrEngine(use_gpu=False, model_variant="small", cpu_threads=2)
@@ -269,7 +269,7 @@ def test_v3_cpu_decoupled_det_methods_thread_safe_and_fallback_mask(
     assert int(fallback_det.prob_map_u8.max()) == 255
 
 
-def test_v3_gpu_configured_engine_interface() -> None:
+def test_gpu_configured_engine_interface() -> None:
     engine = OcrEngine(use_gpu=True, model_variant="small")
     assert engine.supports_async_gpu_pipeline == (engine._static_coreml is not None)
     expected_workers = engine._static_coreml.num_gpu_workers if engine._static_coreml else 1

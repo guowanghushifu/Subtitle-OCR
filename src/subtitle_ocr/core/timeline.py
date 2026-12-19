@@ -11,7 +11,6 @@ from statistics import mean
 import numpy as np
 
 from ..models import OcrSettings, RoiRole, SubtitleEntry
-from .experiment import v4_enabled
 from .line_layout import group_items_into_lines, join_same_line_segments
 from .measurements import detect_polarity
 from .observations import Reading, Sample
@@ -190,8 +189,7 @@ def complete_rows(samples: list[Sample], rows: list[list[Reading]]) -> list[Evid
     """
     raw = [observe(row) for row in rows]
     result = raw.copy()
-    if v4_enabled():
-        _extend_visible_rows(samples, raw, result)
+    _extend_visible_rows(samples, raw, result)
     support = [0.0] * len(rows)
     for i, ref in enumerate(raw):
         if len(ref.rows) < 2 or len(ref.rows) != len(ref.key):
@@ -353,6 +351,7 @@ def infer_events(
     observations: list[Evidence] | None = None,
     path: list[State] | None = None,
     cuts: set[int] | None = None,
+    low_rows: dict[float, Evidence] | None = None,
 ) -> list[VisualSubtitleEvent]:
     obs = observations if observations is not None else [observe(row) for row in rows]
     if path is None:
@@ -387,8 +386,14 @@ def infer_events(
         # Repeated crops in one original 200 ms cell do not buy votes.
         # Aggregate conflicting alternatives separately per row and cell.
         independent = [{} for _ in key]
+        common = [{} for _ in key]
         for i in ids:
             cell = int((samples[i].timestamp_sec - start) * 5 + 1e-7)
+            low = (low_rows or {}).get(samples[i].timestamp_sec)
+            if low is not None and low.key == key and len(low.rows) == len(key):
+                for j, (text, band) in enumerate(zip(low.text.splitlines(), low.rows)):
+                    if band and not any(r.inferred for r in band):
+                        common[j].setdefault((cell, text), []).append(mean(r.confidence for r in band))
             if len(obs[i].key) != len(key) or len(obs[i].rows) != len(key):
                 continue
             for j, (text, band) in enumerate(zip(obs[i].text.splitlines(), obs[i].rows)):
@@ -396,10 +401,7 @@ def infer_events(
                     continue
                 votes = independent[j]
                 quality = mean(r.confidence for r in band)
-                if v4_enabled():
-                    votes.setdefault((cell, text), []).append(quality)
-                else:
-                    votes[cell, text] = max(votes.get((cell, text), 0), quality)
+                votes.setdefault((cell, text), []).append(quality)
         inner = timestamps[1:-1] if len(timestamps) >= 4 else timestamps
         if len(inner) > 11:
             inner = [inner[round(i * (len(inner) - 1) / 10)] for i in range(11)]
@@ -420,9 +422,14 @@ def infer_events(
                 band_boxes_per_frame=boxes,
                 band_polarities=pols,
                 interior_timestamps=inner,
+                presence=mean(obs[i].presence for i in matched),
+                common_readings=[
+                    [(text, mean(values)) for (_, text), values in votes.items()]
+                    for votes in common
+                ] if low_rows else [],
                 row_readings=[
                     [
-                        (text, mean(score) if isinstance(score, list) else score)
+                        (text, mean(score))
                         for (_, text), score in votes.items()
                     ]
                     for votes in independent
@@ -465,7 +472,7 @@ def transcript(
     if best == fused:
         # Native readout is the designated quality measurement. Agreement
         # with initial crops is not another chance to pass the user gate.
-        return best, confidence if v4_enabled() else max(confidence, mean(scores))
+        return best, confidence
     if verified and fused:
         # Compare independent acquisition methods, not the number of
         # adjacent frames obtained with an identical initial crop.
@@ -494,6 +501,9 @@ def render(
     settings: OcrSettings,
     duration: float,
     diagnostic=None,
+    *,
+    pending=None,
+    counts=None,
 ) -> list[SubtitleEntry]:
     """No text comparisons are allowed after path inference."""
 
@@ -513,12 +523,20 @@ def render(
             reason = "accepted"
             if not text:
                 reason = "no_readout"
-            elif conf < settings.min_confidence:
-                reason = "confidence"
             elif hi <= lo or hi - lo + 0.0001 < settings.min_duration_sec:
                 reason = "duration"
+            elif conf < settings.min_confidence:
+                reason = "confidence"
+                if pending is not None:
+                    pending.append(SubtitleEntry(
+                        role, lo, hi, text, conf,
+                        review_note=getattr(event, "review_note", "") or "低于导出阈值，请核对",
+                    ))
             else:
-                entries.append(SubtitleEntry(role, lo, hi, text, conf))
+                entries.append(SubtitleEntry(role, lo, hi, text, conf,
+                                             review_note=getattr(event, "review_note", "")))
+            if counts is not None:
+                counts[reason] = counts.get(reason, 0) + 1
             if diagnostic:
                 diagnostic(
                     "decision",
@@ -529,6 +547,7 @@ def render(
                     text=text,
                     confidence=conf,
                     reason=reason,
+                    review=getattr(event, "review_note", ""),
                 )
         by_role[role] = entries
     return merge_role_entries(by_role)

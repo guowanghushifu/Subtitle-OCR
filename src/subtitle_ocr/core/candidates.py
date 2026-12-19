@@ -10,7 +10,6 @@ from statistics import median
 import numpy as np
 
 from ..models import RoiRole
-from .experiment import v4_enabled
 from .line_layout import connected_fragments
 from .measurements import box_angle_limit
 from .observations import Reading, Sample
@@ -39,39 +38,52 @@ def _translation(a: float, b: float) -> float:
     return min(abs(a), abs(b)) if a * b > 0 else 0.0
 
 
+def _same_ink(left: Reading, right: Reading) -> bool:
+    """Bridge a transcription flicker only on well registered, unchanged ink."""
+    a, b = left.edges, right.edges
+    if a is None or b is None or min(a.size, b.size) < 24:
+        return False
+    if min(a.size, b.size) < 0.8 * max(a.size, b.size):
+        return False
+    shared = np.intersect1d(a, b, assume_unique=True)
+    return shared.size >= 0.80 * max(a.size, b.size)
+
+
 def _tracks(samples: list[Sample]):
-    """Associate equal strings one-to-one, nearest screen location first."""
-    active: dict[str, list[list[tuple[float, Reading]]]] = defaultdict(list)
+    active = []
     for sample in samples:
-        groups: dict[str, list[Reading]] = defaultdict(list)
-        for r in sample.readings:
-            if r.text:
-                groups[r.text].append(r)
         t = sample.timestamp_sec
-        for key, rows in groups.items():
-            tracks = []
-            for track in active[key]:
-                if 0 < t - track[-1][0] <= 0.41:
-                    tracks.append(track)
-                else:
-                    yield track
-            pairs = []
-            for i, track in enumerate(tracks):
-                a = track[-1][1].box
-                for j, r in enumerate(rows):
-                    dx = abs(a.cx - r.box.cx)
-                    dy = abs(a.cy - r.box.cy) / max(a.bh, r.box.bh)
-                    if dx < 0.25 and dy < 2:
-                        pairs.append((dx + dy / 10, i, j))
-            used = set()
-            for _, i, j in sorted(pairs):
-                if j not in used and tracks[i][-1][0] != t:
-                    tracks[i].append((t, rows[j]))
-                    used.add(j)
-            tracks.extend([[(t, r)] for j, r in enumerate(rows) if j not in used])
-            active[key] = tracks
-    for tracks in active.values():
-        yield from tracks
+        live = []
+        for track in active:
+            if 0 < t - track[-1][0] <= 0.41:
+                live.append(track)
+            else:
+                yield track
+        active = live
+        rows = [r for r in sample.readings if r.text]
+        pairs = []
+        for i, track in enumerate(active):
+            prev = track[-1][1]
+            a = prev.box
+            for j, row in enumerate(rows):
+                b = row.box
+                h = max(a.bh, b.bh)
+                dx, dy = abs(a.cx - b.cx), abs(a.cy - b.cy) / max(h, 1e-6)
+                if dx >= 0.25 or dy >= 2:
+                    continue
+                if prev.text != row.text:
+                    if dx > 0.015 or dy > 0.15 or abs(a.bh - b.bh) > 0.2 * h:
+                        continue
+                    if not _same_ink(prev, row):
+                        continue
+                pairs.append((dx + dy / 10, i, j))
+        used = set()
+        for _, i, j in sorted(pairs):
+            if j not in used and active[i][-1][0] != t:
+                active[i].append((t, rows[j]))
+                used.add(j)
+        active.extend([[(t, r)] for j, r in enumerate(rows) if j not in used])
+    yield from active
 
 
 def _motion(samples: list[Sample]) -> tuple[set[Reading], set[Reading]]:
@@ -201,32 +213,6 @@ def _credit_fields(rows: list[Reading]) -> set[Reading]:
                 )
         pairs.append((b.cx, last.box.cx, b.cy, peers))
     return fields
-
-
-def _credits(samples: list[Sample]) -> set[Reading]:
-    """Carry table evidence across partial detections of the same card."""
-    marked = set()
-    near = []
-    for s in samples:
-        if not s.readings:
-            continue
-        fields = _credit_fields(s.readings)
-        marked.update(fields)
-        near.append((s, fields))
-    for i, (s, _) in enumerate(near):
-        adjacent = [
-            q
-            for other, labels in near[max(0, i - 6) : i + 7]
-            if abs(other.timestamp_sec - s.timestamp_sec) <= 0.31
-            for q in labels
-        ]
-        for r in s.readings:
-            if any(
-                abs(r.box.cx - q.box.cx) < 0.04 and abs(r.box.cy - q.box.cy) < 0.6 * q.box.bh
-                for q in adjacent
-            ):
-                marked.add(r)
-    return marked
 
 
 def _persistent_core(
@@ -446,14 +432,9 @@ def _layouts(samples: list[Sample], fixed: set[Reading]) -> list[Layout]:
 
 def learn_profiles(samples: list[Sample]) -> tuple[Layout, ...]:
     """Only use the uniformly sampled population for the source prior."""
-    if v4_enabled():
-        from .layers import learn_layers
+    from .layers import learn_layers
 
-        return learn_layers(samples)
-    resolved = resolve_baselines(samples)
-    _, fixed = _motion(resolved)
-    fixed.difference_update(_credits(resolved))
-    return tuple(_layouts(resolved, fixed))
+    return learn_layers(samples)
 
 
 def dialogue_rows(
@@ -470,36 +451,28 @@ def dialogue_rows(
     samples = resolve_baselines(samples)
     if not enabled:
         return [s.readings for s in samples]
-    v4 = v4_enabled()
-    if v4:
-        from .layers import Layer, card_tracks
+    from .layers import Layer, card_tracks
 
-        if profiles is None:
-            profiles = learn_profiles(samples)
-        if profiles and isinstance(profiles[0], Layer):
-            moving, fixed = _motion(samples)
-            fields = card_tracks(samples) if role == RoiRole.MAIN else set()
-            return _layer_rows(samples, profiles, moving, fixed, fields, details, disputed)
+    if profiles is None:
+        profiles = learn_profiles(samples)
     moving, fixed = _motion(samples)
-    fields = set()
-    if role == RoiRole.MAIN:
-        fields = card_tracks(samples) if v4 else _credits(samples)
-        if v4 and profiles and fields:
-            # Even on a short extract, an independently learned axis and
-            # baseline can explain a foreground row against a card.
-            fields = {
-                r
-                for r in fields
-                if not any(
-                    p.in_band(r) and p.distance(r) <= 0.035 and 0.65 <= r.box.bh / p.height <= 1.55
-                    for p in profiles
-                )
-            }
+    fields = card_tracks(samples) if role == RoiRole.MAIN else set()
+    if profiles and isinstance(profiles[0], Layer):
+        return _layer_rows(samples, profiles, moving, fixed, fields, details, disputed)
+    if profiles and fields:
+        # Even on a short extract, an independently learned axis and
+        # baseline can explain a foreground row against a card.
+        fields = {
+            r
+            for r in fields
+            if not any(
+                p.in_band(r) and p.distance(r) <= 0.035 and 0.65 <= r.box.bh / p.height <= 1.55
+                for p in profiles
+            )
+        }
     excluded = moving | fields
     fixed.difference_update(excluded)
-    layouts = profiles if profiles is not None else _layouts(samples, fixed)
-    if role != RoiRole.MAIN:
-        layouts = ()
+    layouts = profiles if role == RoiRole.MAIN else ()
     primary = layouts[0] if layouts else None
     layout = primary
     compact = (

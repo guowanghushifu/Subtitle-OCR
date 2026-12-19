@@ -11,8 +11,8 @@ def compare_once(baseline, candidate):
     for key in ("source", "duration", "settings", "backend"):
         if baseline[key] != candidate[key]:
             raise ValueError(f"Inconsistent {key}")
-    if baseline["pipeline"] is not None or candidate["pipeline"] != "v4":
-        raise ValueError("Supply main first, then V4")
+    if baseline["pipeline"] is not None or candidate["pipeline"] != "v4.1":
+        raise ValueError("Supply main first, then V4.1")
     settings = baseline["settings"]
     if settings["start_sec"] != 0 or settings["end_sec"] is not None:
         raise ValueError("A full-source measurement is required")
@@ -30,7 +30,7 @@ def compare_once(baseline, candidate):
         settings["sample_fps"]: {
             "runs_per_version": 1,
             "main_s": baseline["total_s"],
-            "v4_s": candidate["total_s"],
+            "v41_s": candidate["total_s"],
             "delta_s": delta,
             "passed": delta <= 60,
         }
@@ -66,8 +66,8 @@ def compare(runs, baseline, candidate):
             raise ValueError("Incomplete full-source run")
         if run["revision"].startswith(baseline) and run["pipeline"] is None:
             key = "main"
-        elif run["revision"].startswith(candidate) and run["pipeline"] == "v4":
-            key = "v4"
+        elif run["revision"].startswith(candidate) and run["pipeline"] == "v4.1":
+            key = "v4.1"
         else:
             raise ValueError("Unexpected revision or pipeline")
         groups[hz].append((key, run))
@@ -83,7 +83,7 @@ def compare(runs, baseline, candidate):
         ):
             raise ValueError(f"Expected three paired runs with alternating order for {hz} fps")
         timing = {"order": order}
-        for engine in ("main", "v4"):
+        for engine in ("main", "v4.1"):
             reports = [run for key, run in pairs if key == engine]
             times = [run["total_s"] for run in reports]
             timing[engine] = {
@@ -96,7 +96,7 @@ def compare(runs, baseline, candidate):
                 "counts": [run["count"] for run in reports],
                 "repeatable_text": len({tuple(x[2] for x in r["entries"]) for r in reports}) == 1,
             }
-        timing["delta_s"] = timing["v4"]["median_s"] - timing["main"]["median_s"]
+        timing["delta_s"] = timing["v4.1"]["median_s"] - timing["main"]["median_s"]
         timing["passed"] = timing["delta_s"] <= 60
         result[hz] = timing
     return result
@@ -108,7 +108,7 @@ def main():
     parser.add_argument("--baseline", required=True)
     parser.add_argument("--candidate", required=True)
     parser.add_argument(
-        "--once", action="store_true", help="One main report followed by one V4 report"
+        "--once", action="store_true", help="One main report followed by one V4.1 report"
     )
     args = parser.parse_args()
     runs = [json.loads(path.read_text(encoding="utf8")) for path in args.reports]

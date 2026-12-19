@@ -101,7 +101,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument(
-        "--gold", type=Path, default=Path(__file__).resolve().parents[1] / "tests/ocr_v3_gold.json"
+        "--gold", type=Path, default=Path(__file__).resolve().parents[1] / "tests/ocr_gold.json"
     )
     parser.add_argument("--output", type=Path)
     parser.add_argument("--clips", type=int, nargs="+")

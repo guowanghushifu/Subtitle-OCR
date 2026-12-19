@@ -1,4 +1,4 @@
-"""Contracts for the observation, sequence, and readout layers of V3."""
+"""Contracts for the observation, sequence, and readout layers of V4.1."""
 
 import subprocess
 

@@ -289,13 +289,13 @@ class MainWindow(QtWidgets.QMainWindow):
         quick_layout.addWidget(self.combo_quick_model)
 
         quick_layout.addSpacing(10)
-        quick_layout.addWidget(QtWidgets.QLabel("置信度≥(低于丢弃):"))
+        quick_layout.addWidget(QtWidgets.QLabel("置信度≥"))
         self.spin_quick_conf = QtWidgets.QSpinBox()
         self.spin_quick_conf.setRange(0, 100)
         self.spin_quick_conf.setSingleStep(1)
         self.spin_quick_conf.setSuffix("%")
         self.spin_quick_conf.setFixedWidth(84)
-        self.spin_quick_conf.setToolTip("识别置信度低于该阈值的结果将被直接丢弃")
+        self.spin_quick_conf.setToolTip("低于该阈值的结果默认不导出")
         quick_layout.addWidget(self.spin_quick_conf)
         self.act_quick_ocr = tb.addWidget(quick_ocr_widget)
 
@@ -472,6 +472,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.subtitle_table.exportRequested.connect(self.export_current_srt)
         self.subtitle_table.entriesChanged.connect(self._on_entries_count_changed)
         self.subtitle_table.entryEdited.connect(self._on_subtitle_entry_edited)
+        self.subtitle_table.candidatesRestored.connect(self._on_candidates_restored)
 
         self.batch_panel.set_initial_dir_provider(self._video_dialog_initial_dir)
         self.batch_panel.directorySelected.connect(lambda d: self._remember_video_dir(Path(d)))
@@ -843,6 +844,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.act_export.setEnabled(count > 0)
         self._sync_player_subtitles()
 
+    def _on_candidates_restored(self) -> None:
+        if not self.player_widget.has_completed_subtitles():
+            self.player_widget.set_completed_subtitles(self.subtitle_table.entries())
+
     def _on_subtitle_entry_edited(self, row: int) -> None:
         del row
         self._sync_player_subtitles()
@@ -1094,6 +1099,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._on_engine_ready(self._current_model_label(), active_backend)
         self._last_imported_srt_path = None
         self.subtitle_table.set_entries(entries)
+        self.subtitle_table.set_pending_review(getattr(self.sender(), "pending_review", ()))
         self.player_widget.set_completed_subtitles(entries)
         self.statusBar().showMessage(
             _append_elapsed_text(f"识别完成：共提取 {len(entries)} 条字幕", started_at)

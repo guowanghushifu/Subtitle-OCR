@@ -63,25 +63,6 @@ class DetBox:
     visual: BoxVisualStats
 
 
-@dataclass(slots=True)
-class BoxFeature:
-    """Normalized geometry, orientation, OCR output, and visual descriptors for one box."""
-
-    box: np.ndarray
-    text: str
-    confidence: float
-    x1: float
-    y1: float
-    x2: float
-    y2: float
-    cx: float
-    cy: float
-    bh: float
-    bw: float
-    angle_deg: float
-    visual: BoxVisualStats
-
-
 def detect_polarity(med_p05: float, med_p50: float, med_p95: float) -> str:
     """Classify dark-text-on-bright-backdrop vs light-text cues."""
     if (
@@ -93,7 +74,7 @@ def detect_polarity(med_p05: float, med_p50: float, med_p95: float) -> str:
     return "light"
 
 
-def box_angle_limit(feat: BoxFeature | DetBox, base_limit: float = 7.0) -> float:
+def box_angle_limit(feat: DetBox, base_limit: float = 7.0) -> float:
     """Relax rotation angle check for 1-2 char near-square boxes prone to DBNet box jitter."""
     if feat.angle_deg <= base_limit:
         return base_limit
@@ -101,11 +82,7 @@ def box_angle_limit(feat: BoxFeature | DetBox, base_limit: float = 7.0) -> float
     pw = float(np.max(pts[:, 0]) - np.min(pts[:, 0]))
     ph = float(np.max(pts[:, 1]) - np.min(pts[:, 1]))
     px_aspect = pw / max(1.0, ph)
-    if px_aspect < 1.8:
-        text = getattr(feat, "text", None)
-        if text is None or len(str(text).strip()) <= 2:
-            return 20.0
-    return base_limit
+    return 20.0 if px_aspect < 1.8 else base_limit
 
 
 def extract_box_visual_stats(
@@ -174,7 +151,7 @@ def extract_box_visual_stats(
 
     if lightweight:
         # The dialogue decoder uses registered edges. Only ROI discovery
-        # and legacy callers need the box-relative hash and colour samples.
+        # needs the box-relative hash and colour samples.
         return BoxVisualStats(
             p95,
             p05,
@@ -313,75 +290,3 @@ def build_det_box(
         angle_deg=angle,
         visual=visual,
     )
-
-
-def build_box_feature(
-    box: np.ndarray,
-    text: str,
-    confidence: float,
-    roi_width: int,
-    roi_height: int,
-    visual: BoxVisualStats,
-) -> BoxFeature | None:
-    """Create a normalized ``BoxFeature`` from coordinates and precomputed ``visual``."""
-    cleaned = str(text).strip()
-    if not cleaned:
-        return None
-    geom = _normalize_box_geom(box, roi_width, roi_height)
-    if geom is None:
-        return None
-    pts, nx1, ny1, nx2, ny2, cx, cy, bh, bw, angle = geom
-    return BoxFeature(
-        box=pts,
-        text=cleaned,
-        confidence=float(confidence),
-        x1=nx1,
-        y1=ny1,
-        x2=nx2,
-        y2=ny2,
-        cx=cx,
-        cy=cy,
-        bh=bh,
-        bw=bw,
-        angle_deg=angle,
-        visual=visual,
-    )
-
-
-def extract_box_features(
-    image_bgr: np.ndarray,
-    boxes: np.ndarray | list[np.ndarray],
-    texts: tuple[str, ...] | list[str],
-    scores: tuple[float, ...] | list[float],
-    min_confidence: float,
-) -> list[BoxFeature]:
-    """Compute ``BoxFeature`` entries from a cropped ROI frame and raw OCR boxes."""
-    if image_bgr is None or image_bgr.size == 0 or boxes is None:
-        return []
-
-    roi_h, roi_w = image_bgr.shape[:2]
-    features: list[BoxFeature] = []
-    for box, txt, score in zip(boxes, texts, scores):
-        cleaned = str(txt).strip()
-        conf = float(score)
-        if not cleaned or conf < min_confidence:
-            continue
-        pts = np.asarray(box, dtype=np.float32)
-        if pts.ndim != 2 or pts.shape[0] < 4:
-            continue
-        px1 = float(np.min(pts[:, 0]))
-        px2 = float(np.max(pts[:, 0]))
-        py1 = float(np.min(pts[:, 1]))
-        py2 = float(np.max(pts[:, 1]))
-        visual = extract_box_visual_stats(image_bgr, px1, py1, px2, py2)
-        feat = build_box_feature(
-            box=pts,
-            text=cleaned,
-            confidence=conf,
-            roi_width=roi_w,
-            roi_height=roi_h,
-            visual=visual,
-        )
-        if feat is not None:
-            features.append(feat)
-    return features

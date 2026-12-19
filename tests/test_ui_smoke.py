@@ -122,7 +122,7 @@ def test_batch_panel_and_settings_dialog(qapp: QtWidgets.QApplication, tmp_path:
     assert __version__ == APP_VERSION
     assert parse_semver(APP_VERSION) is not None
     assert cfg.ocr_settings.model_variant == "medium"
-    assert cfg.ocr_settings.min_confidence == 0.95
+    assert cfg.ocr_settings.min_confidence == 0.90
     assert cfg.ocr_settings.similarity_threshold == 0.90
     dlg = SettingsDialog(cfg, active_backend="CoreML MLProgram (Apple GPU)")
     assert not hasattr(dlg, "spin_sim")
@@ -147,7 +147,7 @@ def test_batch_panel_and_settings_dialog(qapp: QtWidgets.QApplication, tmp_path:
     assert isinstance(dlg.spin_conf, QtWidgets.QSpinBox)
     assert (dlg.spin_conf.minimum(), dlg.spin_conf.maximum()) == (0, 100)
     assert dlg.spin_conf.suffix() == "%"
-    assert dlg.spin_conf.value() == 95
+    assert dlg.spin_conf.value() == 90
     dlg.spin_conf.setValue(85)
     dlg.chk_filter_bg.setChecked(False)
     updated = dlg.result_config()
@@ -171,7 +171,7 @@ def test_main_window_offscreen_instantiation(
     assert win.windowTitle() == f"SubtitleOCR v{APP_VERSION}"
     assert RoiRole.MAIN in win.player_widget.rois()
     assert win.config.ocr_settings.model_variant == "medium"
-    assert win.config.ocr_settings.min_confidence == 0.95
+    assert win.config.ocr_settings.min_confidence == 0.90
     assert win.config.ocr_settings.similarity_threshold == 0.90
     assert win.toolbar.isAncestorOf(win.combo_quick_model)
     assert win.toolbar.isAncestorOf(win.spin_quick_conf)
@@ -186,7 +186,7 @@ def test_main_window_offscreen_instantiation(
     assert isinstance(win.spin_quick_conf, QtWidgets.QSpinBox)
     assert (win.spin_quick_conf.minimum(), win.spin_quick_conf.maximum()) == (0, 100)
     assert win.spin_quick_conf.suffix() == "%"
-    assert win.spin_quick_conf.value() == 95
+    assert win.spin_quick_conf.value() == 90
 
     small_idx = win.combo_quick_model.findData("small")
     assert small_idx >= 0
@@ -268,7 +268,7 @@ def test_config_v2_to_v4_migration() -> None:
     )
     assert migrated_v2.config_version == 6
     assert migrated_v2.ocr_settings.model_variant == "medium"
-    assert migrated_v2.ocr_settings.min_confidence == 0.95
+    assert migrated_v2.ocr_settings.min_confidence == 0.90
     assert migrated_v2.ocr_settings.similarity_threshold == 0.90
 
     custom_v2 = AppConfig.from_dict(
@@ -1925,8 +1925,8 @@ def test_main_window_splitter_symmetry_and_test_frame_percent_text(
         if mode == "dark":
             win._on_test_frame_completed({RoiRole.MAIN: ("", 0.0)}, "CPU")
             assert len(info_messages) == 1
-            assert "95%" in info_messages[0]
-            assert "0.95" not in info_messages[0]
+            assert "90%" in info_messages[0]
+            assert "0.90" not in info_messages[0]
 
         win.close()
 
@@ -2551,6 +2551,7 @@ def test_worker_cleanup_and_post_ocr_session_release(
 
         def run(self, **kwargs: object) -> list[SubtitleEntry]:
             del kwargs
+            self.pending_review = [SubtitleEntry(RoiRole.MAIN, 3., 4., "candidate", .81)]
             release_snapshots.append(len(engine.release_calls))
             return [SubtitleEntry(RoiRole.MAIN, 1.0, 2.0, "字幕", 0.99)]
 
@@ -2580,6 +2581,7 @@ def test_worker_cleanup_and_post_ocr_session_release(
     )
     single_w.run()
     assert release_snapshots == [0]
+    assert single_w.pending_review[0].text == "candidate"
     assert engine.release_calls == [(0, 0)]
 
     # 2) SingleOcrWorker releases cached sessions once when pre-cancelled
@@ -2614,6 +2616,9 @@ def test_worker_cleanup_and_post_ocr_session_release(
     assert release_snapshots == [0, 0]
     assert engine.release_calls == [(0, 0)]
     assert (tmp_path / "v1.srt").exists() and (tmp_path / "v2.srt").exists()
+
+    assert "candidate" not in (tmp_path / "v1.srt").read_text()
+    assert "candidate" not in (tmp_path / "v2.srt").read_text()
 
     # 4) FrameTestWorker clears frame_bgr reference and does NOT release sessions
     engine.release_calls.clear()
@@ -2659,6 +2664,8 @@ def test_worker_cleanup_and_post_ocr_session_release(
         time.sleep(0.01)
     qapp.processEvents()
     assert win._single_worker is None
+    assert not win.subtitle_table.btn_review.isHidden()
+    assert win.subtitle_table.entries()[0].text == "字幕"
     assert engine.release_calls == [(0, 0)]
 
     # Changing quick model releases idle engine sessions
@@ -3012,7 +3019,7 @@ def test_config_damage_is_local(tmp_path):
     recovered = AppConfig.from_dict(raw)
     assert recovered.get_video_rois(path) == cfg.get_video_rois(path)
     assert recovered.ocr_settings.sample_fps == 10 and not recovered.ocr_settings.use_gpu
-    assert recovered.ocr_settings.min_confidence == 0.95
+    assert recovered.ocr_settings.min_confidence == 0.90
 
 
 def test_concurrent_batch_writes_never_replace_subtitles(tmp_path):
@@ -3052,3 +3059,32 @@ def test_close_defers_until_worker_stops(qapp, tmp_path, monkeypatch):
     assert cancelled and pending
     win._single_worker = None
     assert pending[-1]() is True
+
+
+def test_candidate_restore_is_explicit_and_resets_with_new_results(qapp, monkeypatch):
+    from subtitle_ocr.core.srt import entries_to_srt
+
+    table = SubtitleTableWidget()
+    main = SubtitleEntry(RoiRole.MAIN, 2, 3, "accepted", .99, review_note="A / B")
+    earlier = SubtitleEntry(RoiRole.MAIN, 0, 1, "earlier", .8, review_note="check")
+    later = SubtitleEntry(RoiRole.MAIN, 4, 5, "later", .85)
+    table.set_entries([main])
+    table.set_pending_review([later, earlier])
+    assert not table.btn_review.isHidden()
+    assert table.table.item(0, table.COL_CONF).toolTip() == "A / B"
+    assert "earlier" not in entries_to_srt(table.entries())
+    assert "A / B" not in entries_to_srt(table.entries())
+
+    def choose_first(dialog):
+        rows = dialog.findChild(QtWidgets.QListWidget)
+        rows.item(0).setCheckState(QtCore.Qt.CheckState.Checked)
+        return QtWidgets.QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(QtWidgets.QDialog, "exec", choose_first)
+    table.btn_review.click()
+    assert [e.text for e in table.entries()] == ["earlier", "accepted"]
+    assert "later" not in entries_to_srt(table.entries())
+    assert "earlier" in entries_to_srt(table.entries())
+    table.set_entries([main])
+    assert table.btn_review.isHidden()
+    table.close()

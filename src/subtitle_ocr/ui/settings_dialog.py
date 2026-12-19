@@ -143,9 +143,9 @@ class SettingsDialog(QtWidgets.QDialog):
         self.spin_conf.setSingleStep(1)
         self.spin_conf.setSuffix("%")
         self.spin_conf.setToolTip(
-            "根据多帧识别结果确定台词，最终置信度低于该阈值的条目会被过滤。"
+            "根据多帧识别结果确定台词，低于该阈值的条目默认不导出。"
         )
-        form.addRow("置信度阈值（低于丢弃）：", self.spin_conf)
+        form.addRow("导出置信度阈值", self.spin_conf)
 
         self.spin_min_dur = QtWidgets.QDoubleSpinBox()
         self.spin_min_dur.setRange(0.10, 2.00)

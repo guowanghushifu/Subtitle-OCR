@@ -22,13 +22,10 @@ from rapidocr.ch_ppocr_det.utils import DBPostProcess
 from rapidocr.ch_ppocr_rec.utils import CTCLabelDecode
 from rapidocr.utils.process_img import get_rotate_crop_image
 
-from .experiment import v4_enabled
-from .measurements import (
-    BoxFeature,
-    BoxVisualStats,
-    build_box_feature,
-    extract_box_visual_stats,
-)
+from .measurements import BoxVisualStats, extract_box_visual_stats
+
+# Cache schema is independent of the subtitle pipeline. Keep compiled models reusable.
+_MODEL_CACHE_SCHEMA = "v2"
 
 DET_BUCKETS: tuple[tuple[int, int], ...] = ((160, 960), (256, 960), (512, 960))
 DET_BATCH_BY_BUCKET: dict[tuple[int, int], int] = {
@@ -81,7 +78,6 @@ class _RecCropItem:
     mapped_box: np.ndarray
     tensor_chw: np.ndarray
     resized_w: int
-    visual: BoxVisualStats
 
 
 @dataclass(slots=True)
@@ -89,7 +85,6 @@ class DetStageOutput:
     """Detection boxes and cropped recognition tensors grouped by static width bucket."""
 
     num_frames: int
-    frame_shapes: list[tuple[int, int]] = field(default_factory=list)
     rec_batches_by_bucket: dict[int, list[_RecCropItem]] = field(default_factory=dict)
 
 
@@ -415,7 +410,7 @@ def prepare_det_item(image_bgr: np.ndarray) -> PreparedDetItem | None:
     # Keep the exact resize and padding origin. Very wide strips otherwise
     # spend most of DB inference on unused zero padding. Preserve a guard
     # band for convolutions at the lower edge of the image.
-    if v4_enabled() and work_h * bucket_w <= 56 * work_w:
+    if work_h * bucket_w <= 56 * work_w:
         bucket_h = 128
     tensor_chw, new_h, new_w = preprocess_det_chw(work_img, bucket_h, bucket_w)
     return PreparedDetItem(
@@ -708,7 +703,7 @@ class StaticCoreMLRunner:
                     self.det_path,
                     self._det_shape_template,
                     (bs, 3, bucket_h, bucket_w),
-                    f"v2_{self.model_variant}_det_b{bs}_{bucket_h}x{bucket_w}",
+                    f"{_MODEL_CACHE_SCHEMA}_{self.model_variant}_det_b{bs}_{bucket_h}x{bucket_w}",
                 )
                 lock = threading.Lock()
                 self._det_sessions[key] = sess
@@ -748,7 +743,7 @@ class StaticCoreMLRunner:
                 self.rec_path,
                 self._rec_shape_template,
                 (bs, 3, REC_IMG_HEIGHT, bucket_w),
-                f"v2_{self.model_variant}_rec_b{bs}_{REC_IMG_HEIGHT}x{bucket_w}",
+                f"{_MODEL_CACHE_SCHEMA}_{self.model_variant}_rec_b{bs}_{REC_IMG_HEIGHT}x{bucket_w}",
             )
             lock = threading.Lock()
             self._rec_sessions[key] = sess
@@ -1080,10 +1075,7 @@ class StaticCoreMLRunner:
         self, bucket_h: int, bucket_w: int, items: list[PreparedDetItem]
     ) -> DetStageOutput:
         """Run batched detection + DBPostProcess + crop preprocessing for items sharing a bucket."""
-        det_out = DetStageOutput(
-            num_frames=len(items),
-            frame_shapes=[(item.ori_h, item.ori_w) for item in items],
-        )
+        det_out = DetStageOutput(num_frames=len(items))
         if not items:
             return det_out
 
@@ -1109,9 +1101,6 @@ class StaticCoreMLRunner:
                 if raw_boxes is None or len(raw_boxes) == 0:
                     continue
 
-                ori_view = item.work_img[
-                    item.pad_top : item.pad_top + item.ori_h, : item.ori_w
-                ]
                 sorted_boxes = TextDetector.sorted_boxes(raw_boxes)
                 for box_idx, box in enumerate(sorted_boxes):
                     crop = get_rotate_crop_image(item.work_img, box.astype(np.float32))
@@ -1131,12 +1120,6 @@ class StaticCoreMLRunner:
                     mapped_box[:, 0] = np.clip(mapped_box[:, 0], 0.0, float(item.ori_w))
                     mapped_box[:, 1] = np.clip(mapped_box[:, 1], 0.0, float(item.ori_h))
 
-                    bx1 = float(np.min(mapped_box[:, 0]))
-                    bx2 = float(np.max(mapped_box[:, 0]))
-                    by1 = float(np.min(mapped_box[:, 1]))
-                    by2 = float(np.max(mapped_box[:, 1]))
-                    visual = extract_box_visual_stats(ori_view, bx1, by1, bx2, by2)
-
                     det_out.rec_batches_by_bucket.setdefault(rec_bucket_w, []).append(
                         _RecCropItem(
                             frame_idx=frame_idx,
@@ -1144,7 +1127,6 @@ class StaticCoreMLRunner:
                             mapped_box=mapped_box,
                             tensor_chw=rec_chw,
                             resized_w=actual_rw,
-                            visual=visual,
                         )
                     )
 
@@ -1152,12 +1134,12 @@ class StaticCoreMLRunner:
 
     def _run_rec_stage_hits(
         self, det_out: DetStageOutput
-    ) -> list[list[tuple[int, np.ndarray, str, float, BoxVisualStats]]]:
+    ) -> list[list[tuple[int, np.ndarray, str, float]]]:
         n = det_out.num_frames
         if n <= 0:
             return []
 
-        per_frame_hits: list[list[tuple[int, np.ndarray, str, float, BoxVisualStats]]] = [
+        per_frame_hits: list[list[tuple[int, np.ndarray, str, float]]] = [
             [] for _ in range(n)
         ]
         chars = self._ctc_decode.character
@@ -1193,7 +1175,7 @@ class StaticCoreMLRunner:
                     if not clean_txt:
                         continue
                     per_frame_hits[citem.frame_idx].append(
-                        (citem.box_idx, citem.mapped_box, clean_txt, float(score), citem.visual)
+                        (citem.box_idx, citem.mapped_box, clean_txt, float(score))
                     )
 
         for hits in per_frame_hits:
@@ -1215,38 +1197,6 @@ class StaticCoreMLRunner:
             scores = tuple(h[3] for h in hits)
             results.append((boxes_stack, txts, scores))
         return results
-
-    def run_rec_stage_with_features(
-        self, det_out: DetStageOutput, min_confidence: float = 0.0
-    ) -> list[list[BoxFeature]]:
-        """Run batched recognition and build lightweight ``BoxFeature`` lists per frame."""
-        per_frame_hits = self._run_rec_stage_hits(det_out)
-        out: list[list[BoxFeature]] = []
-        for idx, hits in enumerate(per_frame_hits):
-            if not hits:
-                out.append([])
-                continue
-            ori_h, ori_w = (
-                det_out.frame_shapes[idx]
-                if idx < len(det_out.frame_shapes)
-                else (100, 100)
-            )
-            feats: list[BoxFeature] = []
-            for _, mapped_box, txt, conf, visual in hits:
-                if conf < min_confidence:
-                    continue
-                feat = build_box_feature(
-                    box=mapped_box,
-                    text=txt,
-                    confidence=conf,
-                    roi_width=ori_w,
-                    roi_height=ori_h,
-                    visual=visual,
-                )
-                if feat is not None:
-                    feats.append(feat)
-            out.append(feats)
-        return out
 
     def run_batch(
         self, images_bgr: list[np.ndarray]
@@ -1271,30 +1221,6 @@ class StaticCoreMLRunner:
             rec_res = self.run_rec_stage(det_out)
             for orig_idx, res in zip(orig_indices, rec_res):
                 results[orig_idx] = res
-
-        return results
-
-    def run_batch_features(
-        self, images_bgr: list[np.ndarray], min_confidence: float = 0.0
-    ) -> list[list[BoxFeature]]:
-        """Detect, recognize, and return ``BoxFeature`` lists per BGR frame in batch."""
-        if not images_bgr:
-            return []
-
-        results: list[list[BoxFeature]] = [[] for _ in images_bgr]
-        by_bucket: dict[tuple[int, int], list[tuple[int, PreparedDetItem]]] = {}
-        for idx, img in enumerate(images_bgr):
-            item = self.prepare_det_item(img)
-            if item is not None:
-                by_bucket.setdefault((item.bucket_h, item.bucket_w), []).append((idx, item))
-
-        for (bh, bw), entries in by_bucket.items():
-            orig_indices = [idx for idx, _ in entries]
-            det_items = [item for _, item in entries]
-            det_out = self.run_det_stage(bh, bw, det_items)
-            feat_res = self.run_rec_stage_with_features(det_out, min_confidence=min_confidence)
-            for orig_idx, feats in zip(orig_indices, feat_res):
-                results[orig_idx] = feats
 
         return results
 

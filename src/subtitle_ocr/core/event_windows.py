@@ -16,7 +16,6 @@ from ..models import OcrSettings, RoiRole, VideoMeta
 from .coreml_static import (
     downscale_crop_for_rec,
 )
-from .experiment import v4_enabled
 from .ffmpeg import (
     extract_single_frame,
     extract_window_frames,
@@ -788,12 +787,11 @@ def measure_events(
                     for fi, fts in enumerate(ts_list)
                 )
             )
-            if v4_enabled():
-                seam = measure_seam(sub_frames, _merge_switch_line_boxes(l_boxes, r_boxes),
-                                    s_left, s_right)
-                if seam is not None and has_blank_gap:
-                    seam = replace(seam, blank=True)
-                events_by_role[role][eff_left].seam = seam
+            seam = measure_seam(sub_frames, _merge_switch_line_boxes(l_boxes, r_boxes),
+                                s_left, s_right)
+            if seam is not None and has_blank_gap:
+                seam = replace(seam, blank=True)
+            events_by_role[role][eff_left].seam = seam
             if has_blank_gap:
                 if dis_ts >= left_first_seen_t - 0.04:
                     new_left_end = min(max_end, dis_ts)

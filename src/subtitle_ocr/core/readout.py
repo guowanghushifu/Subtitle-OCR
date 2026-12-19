@@ -14,6 +14,7 @@ import cv2
 import numpy as np
 
 from ..models import OcrSettings, RoiRole, SubtitleEntry, VideoMeta
+from .character_evidence import REVIEW_SCORE, GlyphLibrary, LineEvidence, measure_line, select_line
 from .coreml_static import (
     REC_WIDTH_BUCKETS,
     _calc_rec_resized_w,
@@ -21,7 +22,6 @@ from .coreml_static import (
     select_rec_width_bucket,
 )
 from .event_windows import AmbiguousBoundary
-from .experiment import v4_enabled
 from .line_layout import render_lines
 from .ocr_engine import OcrEngine
 from .revision import revise
@@ -59,7 +59,7 @@ class _Retry:
     position: int = -1
 
 
-_FusedLine = tuple[RoiRole, int, ConsensusLineBox, str, float, _Retry | None]
+_FusedLine = tuple[RoiRole, int, ConsensusLineBox, str, float, _Retry | None, LineEvidence]
 
 
 def _predict_crop_rec_bucket(crop: np.ndarray | None) -> int:
@@ -98,6 +98,8 @@ def read_events(
     cancel_event: threading.Event | None,
     on_progress: ProgressCallback | None,
     diagnostic=None,
+    pending=None,
+    counts=None,
 ) -> list[SubtitleEntry]:
     if on_progress:
         on_progress(0.75, "阶段3/3：去背景融合识别...")
@@ -113,8 +115,14 @@ def read_events(
     total_amb_crops = sum(len(fc) for amb in ambiguous_boundaries for fc in amb.crops_per_frame)
     total_crops = total_event_crops + total_amb_crops
     if total_crops == 0:
-        return render(events_by_role, {}, settings, meta.duration_sec, diagnostic)
+        return render(
+            events_by_role, {}, settings, meta.duration_sec, diagnostic,
+            pending=pending, counts=counts,
+        )
 
+    review_score = max(REVIEW_SCORE, settings.min_confidence)
+    evidence: dict[tuple[RoiRole, int, int], LineEvidence] = {}
+    library = GlyphLibrary()
     character = engine.character_list
     processed_crops = 0
     decoded_lines: dict[tuple[RoiRole, int], list[tuple[ConsensusLineBox, str, float]]] = {}
@@ -181,6 +189,7 @@ def read_events(
                     character,
                     has_cleaned_view=alv.has_cleaned_view,
                 )
+                record = measure_line(txt, conf, fused_2d, character, alv)
                 detail = separator_retry(alv, txt)
                 retry_info = None
                 if detail:
@@ -203,8 +212,10 @@ def read_events(
                     event = events_by_role[role][ev_idx]
                     band = alv.line_box.band_idx
                     lines = [text.splitlines() for text, _ in event.readings]
-                    if any(band < len(parts) and parts[band] != txt for parts in lines) or (
-                        v4_enabled() and conf < settings.min_confidence
+                    if (
+                        conf < review_score
+                        or record.disputed
+                        or any(band < len(parts) and parts[band] != txt for parts in lines)
                     ):
                         raw = alv.views[alv.raw_view_offset:]
                         crops = [
@@ -214,7 +225,7 @@ def read_events(
                         retry_info = _Retry(role, ev_idx, alv, txt, conf, None, crops)
             finally:
                 alv.views.clear()
-            out_lines.append((role, ev_idx, alv.line_box, txt, conf, retry_info))
+            out_lines.append((role, ev_idx, alv.line_box, txt, conf, retry_info, record))
         return out_lines
 
     def _decode_amb_subbatch(
@@ -246,7 +257,12 @@ def read_events(
         kind, n_crops, fut = pending_fuses.popleft()
         res = fut.result()
         if kind == "event":
-            for role, ev_idx, lbox, txt, conf, retry_info in res:
+            for role, ev_idx, lbox, txt, conf, retry_info, record in res:
+                evidence[role, ev_idx, lbox.line_order] = record
+                event = events_by_role[role][ev_idx]
+                band = lbox.band_idx
+                if 0 <= band < len(event.row_readings):
+                    library.learn((role, band), record, event.row_readings[band])
                 line_list = decoded_lines.setdefault((role, ev_idx), [])
                 line_pos = len(line_list)
                 line_list.append((lbox, txt, conf))
@@ -265,6 +281,7 @@ def read_events(
     bs_fn = getattr(engine, "rec_batch_size_for_bucket", None)
 
     def _apply_retry_result(item: _Retry, probs: list[Any]) -> None:
+        record = evidence[item.role, item.event, item.line.line_box.line_order]
         if item.hypothesis is None:
             # A correlated burst only verifies stability. Never add its
             # members to the primary vote count.
@@ -277,32 +294,20 @@ def read_events(
                 checks.append((candidate, quality))
                 votes.append(candidate == item.text and quality >= settings.min_confidence)
             if len(votes) >= 2 and sum(votes) > len(votes)/2:
-                confirmed.setdefault((item.role, item.event), set()).add(item.line.line_box.line_order)
-            if v4_enabled() and item.confidence < settings.min_confidence and len(checks) >= 2:
-                # A second, independent scale can supply an alternative full
-                # line. Use the mean over the whole retry, never its maximum.
-                candidate = checks[0][0]
-                if candidate and all(t == candidate for t, _ in checks):
-                    avg = sum(c for _, c in checks) / len(checks)
-                    key = (item.role, item.event)
-                    band = item.line.line_box.band_idx
-                    initial = events_by_role[item.role][item.event].row_readings
-                    if candidate == item.text or (
-                        0 <= band < len(initial) and any(t == candidate for t, _ in initial[band])
-                    ):
-                        decoded_lines[key][item.position] = (item.line.line_box, candidate, avg)
-                        confirmed.setdefault(key, set()).add(item.line.line_box.band_idx)
+                confirmed.setdefault((item.role, item.event), set()).add(item.line.line_box.band_idx)
+            record.retry.extend(checks)
             return
         text, conf, fused = fuse_aligned_ctc_probs_with_diagnostics(
             probs, item.line.weights, character, has_cleaned_view=item.line.has_cleaned_view
         )
+        record.retry.append((text, conf))
         if isinstance(item.hypothesis, SeparatorRetry):
             accept = item.hypothesis.accepts(text, conf, item.confidence)
         else:
             accept = should_accept_phase_shifted_result(
                 item.text, item.confidence, text, conf, fused, character, item.hypothesis
             )
-        if accept:
+        if accept and text != item.text:
             decoded_lines[item.role, item.event][item.position] = (item.line.line_box, text, conf)
 
     def _run_retries_for_bucket(retry_bw: int, retry_items: list[_Retry]) -> bool:
@@ -568,10 +573,10 @@ def read_events(
             lconfs = [p[2] for p in parts]
             joined_txt, mean_conf = _join_line_boxes_and_texts(lboxes, ltexts, lconfs)
             event = events[ev_idx]
-            if diagnostic:
-                diagnostic("readout", role=role, index=ev_idx, start=event.start_sec, end=event.end_sec,
-                           fused=joined_txt, confidence=mean_conf, initial=event.row_readings,
-                           verified=sorted(confirmed.get((role, ev_idx), ())))
+            raw_fusion = joined_txt, mean_conf
+            records = [evidence[role, ev_idx, box.line_order] for box in lboxes]
+            notes = [r.note() for r in records if r.disputed]
+            sources = []
             lines = joined_txt.splitlines()
             if (
                 len(lines) == len(parts) == len(event.row_readings)
@@ -580,14 +585,35 @@ def read_events(
                 # Only recombine rows that were observed together in this
                 # event. A partial observation cannot shift row indices.
                 checked = confirmed.get((role, ev_idx), set())
-                selected = [
-                    transcript(event.row_readings[j], line, lconfs[j], j in checked)
-                    for j, line in enumerate(lines)
-                ]
+                selected = []
+                for j, line in enumerate(lines):
+                    initial = event.row_readings[j]
+                    common = event.common_readings[j] if j < len(event.common_readings) else []
+                    choice, source = select_line(
+                        records[j], initial, common, (line, lconfs[j]), j in checked,
+                        library, (role, j), resolve=transcript,
+                    )
+                    if source == "scale_conflict":
+                        notes.append(f"缩放复读存在分歧，另一读法为「{records[j].retry[0][0]}」")
+                    sources.append(source)
+                    selected.append(choice)
                 joined_txt = "\n".join(t for t, _ in selected)
                 mean_conf = sum(c for _, c in selected) / len(selected)
             else:
                 joined_txt, mean_conf = transcript(event.readings, joined_txt, mean_conf)
+            if mean_conf < REVIEW_SCORE:
+                notes.append("文字置信度低于 95%")
+            event.review_note = "，".join(dict.fromkeys(notes))
+            if diagnostic:
+                diagnostic(
+                    "readout", role=role, index=ev_idx, start=event.start_sec, end=event.end_sec,
+                    fused=raw_fusion[0], confidence=raw_fusion[1], initial=event.row_readings,
+                    common=getattr(event, "common_readings", []),
+                    presence=getattr(event, "presence", None),
+                    verified=sorted(confirmed.get((role, ev_idx), ())),
+                    evidence=[r.summary() for r in records],
+                    selected=joined_txt, score=mean_conf, sources=sources,
+                )
             if joined_txt:
                 event_texts[(role, ev_idx)] = (joined_txt, mean_conf, lboxes)
 
@@ -687,6 +713,9 @@ def read_events(
                     ev_l.end_sec = b_ts
                     ev_r.start_sec = b_ts
 
-    if v4_enabled() and settings.enable_boundary_refine:
+    if settings.enable_boundary_refine:
         events_by_role, event_texts = revise(events_by_role, event_texts, diagnostic)
-    return render(events_by_role, event_texts, settings, meta.duration_sec, diagnostic)
+    return render(
+        events_by_role, event_texts, settings, meta.duration_sec, diagnostic,
+        pending=pending, counts=counts,
+    )

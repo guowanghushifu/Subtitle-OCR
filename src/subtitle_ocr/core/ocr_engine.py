@@ -43,12 +43,7 @@ from .coreml_static import (
 from .coreml_static import postprocess_det_map as _postprocess_det_map
 from .coreml_static import prepare_det_item as _prepare_det_item
 from .line_layout import render_lines
-from .measurements import (
-    BoxFeature,
-    BoxVisualStats,
-    extract_box_features,
-    extract_box_visual_stats,
-)
+from .measurements import BoxVisualStats, extract_box_visual_stats
 
 _logger = logging.getLogger(__name__)
 
@@ -709,42 +704,3 @@ class OcrEngine:
             return results
 
         return [self.recognize(img, min_confidence=min_confidence) for img in images_bgr]
-
-    def recognize_boxes(
-        self, image_bgr: np.ndarray, min_confidence: float = DEFAULT_MIN_CONFIDENCE
-    ) -> list[BoxFeature]:
-        """Run OCR on one BGR ROI crop and return normalized ``BoxFeature`` objects."""
-        if image_bgr is None or image_bgr.size == 0:
-            return []
-
-        if self._static_coreml is not None:
-            return self._static_coreml.run_batch_features(
-                [image_bgr], min_confidence=min_confidence
-            )[0]
-
-        boxes, txts, scores = self._recognize_via_rapidocr_raw(image_bgr)
-        if boxes is None or not txts or not scores:
-            return []
-        return extract_box_features(
-            image_bgr=image_bgr,
-            boxes=boxes,
-            texts=txts,
-            scores=scores,
-            min_confidence=min_confidence,
-        )
-
-    def recognize_boxes_batch(
-        self, images_bgr: list[np.ndarray], min_confidence: float = DEFAULT_MIN_CONFIDENCE
-    ) -> list[list[BoxFeature]]:
-        """Run OCR across a batch of BGR ROI crops and return ``BoxFeature`` lists."""
-        if not images_bgr:
-            return []
-
-        if self._static_coreml is not None:
-            return self._static_coreml.run_batch_features(
-                images_bgr, min_confidence=min_confidence
-            )
-
-        return [
-            self.recognize_boxes(img, min_confidence=min_confidence) for img in images_bgr
-        ]

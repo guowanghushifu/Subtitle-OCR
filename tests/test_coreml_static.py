@@ -219,7 +219,7 @@ def _render_jp_subtitle_line(text: str, width: int = 1024, height: int = 120) ->
     return np.asarray(pil)[:, :, ::-1].copy()
 
 
-def test_v2_adaptive_buckets_dual_workers_and_cache_tags(
+def test_adaptive_buckets_dual_workers_and_cache_tags(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     assert DET_BATCH_BY_BUCKET == {(160, 960): 16, (256, 960): 16, (512, 960): 8}
@@ -469,7 +469,7 @@ def test_run_rec_probs_batch_parity_and_multibatch_workers() -> None:
     chars = runner.character_list
     assert len(chars) > 10000
 
-    # Render frames and extract tight detected line crops via V2 DetPostResult
+    # Render frames and extract tight detected line crops via DetPostResult
     # across multiple width buckets & batches to verify exact parity with runner.run
     frames = [
         _render_jp_subtitle_line("減塩しょうゆ", width=640),

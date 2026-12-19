@@ -11,9 +11,9 @@ from pathlib import Path
 import numpy as np
 
 from subtitle_ocr.core.adaptive import ScanStats, estimate, requests
-from subtitle_ocr.core.experiment import v4_enabled
 from subtitle_ocr.core.measurements import BoxVisualStats, DetBox
 from subtitle_ocr.core.observations import Reading, Sample
+from subtitle_ocr.core.pipeline import SubtitleOcrPipeline
 from subtitle_ocr.core.revision import propose_cuts
 from subtitle_ocr.core.text_merger import normalize_for_compare
 from subtitle_ocr.core.timeline import infer_events
@@ -59,7 +59,7 @@ class Trace:
         self.stream = stream
         self.write(
             "source",
-            pipeline="v4" if v4_enabled() else "v3",
+            pipeline=SubtitleOcrPipeline.version,
             settings=asdict(settings),
             duration=meta.duration_sec,
             fps=meta.fps,
@@ -162,7 +162,7 @@ def replay(path, spatial=True):
             first,
             first.profiles,
         )
-    full = run(samples, 10, adaptive, common.profiles) if v4_enabled() else run(samples, 10, common)
+    full = run(samples, 10, adaptive, common.profiles)
     paths = {}
     for name, result in (
         ("common", common),
@@ -171,7 +171,7 @@ def replay(path, spatial=True):
         ("full", full),
     ):
         states, cuts = result.path.states, set()
-        if v4_enabled() and settings.enable_boundary_refine:
+        if settings.enable_boundary_refine:
             states, cuts = propose_cuts(result.samples, result.observations, states)
         events = infer_events(
             role,

@@ -1,4 +1,4 @@
-"""End-to-end 3-stage V3 pipeline tests on generated videos (CN/EN/JP, dual-ROI, filtering)."""
+"""End-to-end 3-stage V4.1 pipeline tests on generated videos (CN/EN/JP, dual-ROI, filtering)."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ from generate_sample_video import (  # noqa: E402
 )
 
 
-def test_full_v3_pipeline_bilingual_and_top_note(tmp_path: Path) -> None:
+def test_full_pipeline_bilingual_and_top_note(tmp_path: Path) -> None:
     ff = find_ffmpeg()
     assert ff is not None
 
@@ -741,7 +741,7 @@ def test_merge_switch_line_boxes_keeps_separate_single_line_boxes() -> None:
     assert disjoint[0].y2 == 48 and disjoint[1].y1 == 70
 
 
-def test_v3_pipeline_cpu_fallback_e2e(tmp_path: Path) -> None:
+def test_pipeline_cpu_fallback_e2e(tmp_path: Path) -> None:
     import subprocess
 
     ff = find_ffmpeg()
@@ -753,7 +753,7 @@ def test_v3_pipeline_cpu_fallback_e2e(tmp_path: Path) -> None:
         if Path(font_path).exists()
         else ImageFont.load_default()
     )
-    mp4_path = tmp_path / "cpu_v2_e2e.mp4"
+    mp4_path = tmp_path / "cpu_e2e.mp4"
     width, height, fps, total_sec = 1280, 720, 25, 2.0
     cmd = [
         str(ff),
@@ -1058,7 +1058,7 @@ def test_format_stage1_progress_msg_variants() -> None:
     )
 
 
-def test_v3_stage1_progress_monotonic_under_out_of_order_shards(monkeypatch) -> None:
+def test_stage1_progress_monotonic_under_out_of_order_shards(monkeypatch) -> None:
     import threading
 
     from subtitle_ocr.models import VideoMeta
@@ -2383,7 +2383,3 @@ def test_stage2_10fps_tighter_boundary_windows_and_stationary_scroll_probe_gatin
 
     probe_evs = {ev_idx for ch in chunks_10 for ev_idx, _ in ch.scroll_probes}
     assert probe_evs == {1, 2}
-
-
-
-

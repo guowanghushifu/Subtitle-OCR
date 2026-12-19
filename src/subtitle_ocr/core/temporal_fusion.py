@@ -6,38 +6,13 @@ import difflib
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any
 
 import cv2
 import numpy as np
 
 from .coreml_static import REC_IMG_HEIGHT, _is_cjk_or_kana, decode_ctc_with_spaces
 from .line_layout import group_items_into_lines
-from .text_merger import normalize_for_compare
-
-
-class DetBoxLike(Protocol):
-    """Structural protocol matching ``DetBox`` / ``BoxFeature`` geometry fields."""
-
-    box: np.ndarray
-    x1: float
-    y1: float
-    x2: float
-    y2: float
-    cx: float
-    cy: float
-    bh: float
-    bw: float
-
-
-class RecProbOutputLike(Protocol):
-    """Structural protocol matching ``RecProbOutput`` fields."""
-
-    probs: np.ndarray
-    valid_steps: int
-    resized_w: int
-    bucket_w: int
-
 
 _MAX_HORIZ_CLUSTER_GAP_NORM = 0.08
 _MAX_TRACK_ASSOCIATE_GAP_NORM = 0.06
@@ -1290,16 +1265,6 @@ def _weighted_decode_with_probs(
     return txt, float(conf), fused_2d
 
 
-def _weighted_decode(
-    probs_list: list[np.ndarray],
-    valid_steps_list: list[int],
-    weights: list[float],
-    character: list[str],
-) -> tuple[str, float]:
-    txt, conf, _ = _weighted_decode_with_probs(probs_list, valid_steps_list, weights, character)
-    return txt, conf
-
-
 def fuse_aligned_ctc_probs_with_diagnostics(
     prob_outputs: list[Any],
     weights: list[float],
@@ -1515,47 +1480,4 @@ def should_accept_phase_shifted_result(
         ]
         if not matching_peaks or max(matching_peaks) < min_inserted_prob:
             return False
-    return True
-
-
-def detect_raw_view_text_conflict(
-    prob_outputs: list[Any],
-    raw_view_offset: int,
-    raw_view_frame_indices: tuple[int, ...],
-    character: list[str],
-    min_conf: float = 0.90,
-) -> bool:
-    """Return True when chronologically ordered stratified raw views hold >=2 high-conf distinct texts."""
-    raw_outputs = prob_outputs[max(0, int(raw_view_offset)) :]
-    if len(raw_outputs) < 2:
-        return False
-
-    kept: list[tuple[int, str]] = []
-    for pos, out in enumerate(raw_outputs):
-        p2d = _extract_probs_2d(out)
-        vt = max(1, min(int(out.valid_steps), p2d.shape[0]))
-        txt, conf = decode_ctc_with_spaces(p2d[:vt][np.newaxis, ...], [vt], character)[0]
-        if float(conf) < float(min_conf):
-            continue
-        norm = normalize_for_compare(txt, fold_cjk_variants=True)
-        if not norm:
-            continue
-        chrono_idx = (
-            int(raw_view_frame_indices[pos])
-            if pos < len(raw_view_frame_indices)
-            else pos
-        )
-        kept.append((chrono_idx, norm))
-
-    if len(kept) < 2:
-        return False
-
-    kept.sort(key=lambda item: item[0])
-    if len({norm for _, norm in kept}) <= 1:
-        return False
-
-    # Ignore transient mid-event corruption/occlusion when early and late endpoints agree
-    if len(kept) == 3 and kept[0][1] == kept[2][1]:
-        return False
-
     return True

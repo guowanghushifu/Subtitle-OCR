@@ -15,7 +15,6 @@ from subtitle_ocr.core.temporal_fusion import (
     _pad_and_clamp_box,
     compute_consensus_line_boxes,
     detect_ctc_narrow_punct_squeeze,
-    detect_raw_view_text_conflict,
     fuse_aligned_ctc_probs,
     refine_line_boxes_with_frames,
     shift_rec_crop_half_stride,
@@ -499,7 +498,7 @@ def test_ctc_timestep_jitter_alignment_and_anchor_selection() -> None:
     assert txt_d == "三天前"
 
 
-def test_stratified_raw_view_selection_and_conflict_detection() -> None:
+def test_stratified_raw_view_selection() -> None:
     line_box = ConsensusLineBox(band_idx=0, line_order=0, x1=0, y1=0, x2=120, y2=40)
     # 11 static frames -> stratified indices cover [0, best_mid in 1..9, 10]
     frames_11: list[np.ndarray] = []
@@ -516,41 +515,6 @@ def test_stratified_raw_view_selection_and_conflict_detection() -> None:
     assert 0 in covered
     assert 10 in covered
     assert any(1 <= i <= 9 for i in covered)
-
-    # Conflict detector tests
-    chars = ["blank", "我", "七", "十", "一", "五", "减", "減", " "]
-    c2i = {c: i for i, c in enumerate(chars)}
-    p_71 = _FakeRecProbOutput(
-        _build_sparse_ctc_probs(c2i, len(chars), {2: "我", 5: "七", 8: "十", 11: "一"}, 14, peak_prob=0.99),
-        14, 100, 192,
-    )
-    p_75 = _FakeRecProbOutput(
-        _build_sparse_ctc_probs(c2i, len(chars), {2: "我", 5: "七", 8: "十", 11: "五"}, 14, peak_prob=0.99),
-        14, 100, 192,
-    )
-    p_var = _FakeRecProbOutput(
-        _build_sparse_ctc_probs(c2i, len(chars), {2: "我", 5: "七", 8: "十", 11: "减"}, 14, peak_prob=0.99),
-        14, 100, 192,
-    )
-    p_var_trad = _FakeRecProbOutput(
-        _build_sparse_ctc_probs(c2i, len(chars), {2: "我", 5: "七", 8: "十", 11: "減"}, 14, peak_prob=0.99),
-        14, 100, 192,
-    )
-    p_low = _FakeRecProbOutput(
-        _build_sparse_ctc_probs(c2i, len(chars), {2: "我", 5: "七", 8: "十", 11: "五"}, 14, peak_prob=0.70),
-        14, 100, 192,
-    )
-
-    # 1) Early vs late genuine switch -> True (even when unordered by quality weight)
-    assert detect_raw_view_text_conflict([p_75, p_75, p_75, p_71, p_71], 2, (9, 0, 5), chars) is True
-    # 2) Identical raw views -> False
-    assert detect_raw_view_text_conflict([p_75, p_75, p_71, p_71, p_71], 2, (9, 0, 5), chars) is False
-    # 3) Transient middle glitch (A, B, A chronologically) -> False
-    assert detect_raw_view_text_conflict([p_71, p_71, p_71, p_75, p_71], 2, (0, 5, 10), chars) is False
-    # 4) Low confidence (< 0.90) differing view ignored -> False
-    assert detect_raw_view_text_conflict([p_71, p_71, p_71, p_low, p_71], 2, (0, 10, 5), chars) is False
-    # 5) CJK variant difference (减 vs 減) folds equal -> False
-    assert detect_raw_view_text_conflict([p_var, p_var, p_var, p_var_trad], 2, (0, 10), chars) is False
 
 
 def test_compute_consensus_line_boxes_dedups_cross_band_and_same_band_overlaps() -> None:

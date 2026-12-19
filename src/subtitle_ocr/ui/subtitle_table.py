@@ -248,6 +248,7 @@ class SubtitleTableWidget(QtWidgets.QWidget):
     exportRequested = QtCore.Signal()
     entriesChanged = QtCore.Signal(int)
     entryEdited = QtCore.Signal(int)
+    candidatesRestored = QtCore.Signal()
 
     COL_INDEX = 0
     COL_ROLE = 1
@@ -263,6 +264,7 @@ class SubtitleTableWidget(QtWidgets.QWidget):
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
         self._entries: list[SubtitleEntry] = []
+        self._pending: list[SubtitleEntry] = []
         self._populating = False
         self._active_playback_rows: tuple[int, ...] = ()
         self._index_digits = 3
@@ -295,6 +297,11 @@ class SubtitleTableWidget(QtWidgets.QWidget):
         self.btn_export.setEnabled(False)
 
         header.addWidget(self.lbl_count, stretch=1)
+        self.btn_review = QtWidgets.QPushButton()
+        self.btn_review.setToolTip("查看低于导出阈值的候选，勾选后可手动加入字幕")
+        self.btn_review.hide()
+        self.btn_review.clicked.connect(self._review_dialog)
+        header.addWidget(self.btn_review)
         header.addWidget(self.btn_delete)
         header.addWidget(self.btn_import)
         header.addWidget(self.btn_export)
@@ -531,10 +538,10 @@ class SubtitleTableWidget(QtWidgets.QWidget):
         row_items = (idx_item, role_item, start_item, end_item, text_item, conf_item)
         if entry.confidence is None:
             conf_item.setToolTip("导入字幕无置信度信息")
-        elif entry.confidence < LOW_CONFIDENCE_HIGHLIGHT_THRESHOLD:
+        elif entry.review_note or entry.confidence < LOW_CONFIDENCE_HIGHLIGHT_THRESHOLD:
             for it in row_items:
                 it.setBackground(self._low_conf_brush)
-            conf_item.setToolTip("低置信度条目，建议点击跳转核对")
+            conf_item.setToolTip(entry.review_note or "低置信度条目，建议点击跳转核对")
 
         for col, it in enumerate(row_items):
             self.table.setItem(row, col, it)
@@ -551,7 +558,9 @@ class SubtitleTableWidget(QtWidgets.QWidget):
     def _default_row_brush(self, row: int) -> QtGui.QBrush:
         if 0 <= row < len(self._entries):
             conf = self._entries[row].confidence
-            if conf is not None and conf < LOW_CONFIDENCE_HIGHLIGHT_THRESHOLD:
+            if self._entries[row].review_note or (
+                conf is not None and conf < LOW_CONFIDENCE_HIGHLIGHT_THRESHOLD
+            ):
                 return self._low_conf_brush
         return QtGui.QBrush()
 
@@ -630,11 +639,61 @@ class SubtitleTableWidget(QtWidgets.QWidget):
     def set_import_enabled(self, enabled: bool) -> None:
         self.btn_import.setEnabled(bool(enabled))
 
+    def set_pending_review(self, entries: Sequence[SubtitleEntry]) -> None:
+        self._pending = sorted(entries, key=lambda e: e.start_sec)
+        self.btn_review.setText(f"待核对 ({len(self._pending)})")
+        self.btn_review.setVisible(bool(self._pending))
+
+    def _review_dialog(self) -> None:
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle("低于导出阈值的候选")
+        dialog.resize(560, 340)
+        layout = QtWidgets.QVBoxLayout(dialog)
+        layout.addWidget(QtWidgets.QLabel("点击跳帧核对。勾选并加入后，这些条目才会参与导出。"))
+        rows = QtWidgets.QListWidget()
+        layout.addWidget(rows)
+        for entry in self._pending:
+            text = entry.text.replace("\n", " / ")
+            item = QtWidgets.QListWidgetItem(
+                f"{format_srt_timestamp(entry.start_sec)}　{entry.role.label}　"
+                f"{entry.confidence:.1%}　{text}", rows
+            )
+            item.setToolTip(entry.review_note)
+            item.setCheckState(QtCore.Qt.CheckState.Unchecked)
+        def seek(item):
+            entry = self._pending[rows.row(item)]
+            self.seekRequested.emit((entry.start_sec + entry.end_sec) / 2)
+        rows.itemClicked.connect(seek)
+        buttons = QtWidgets.QDialogButtonBox()
+        buttons.addButton("加入选中字幕", QtWidgets.QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.addButton("取消", QtWidgets.QDialogButtonBox.ButtonRole.RejectRole)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted:
+            selected = {
+                i for i in range(rows.count())
+                if rows.item(i).checkState() == QtCore.Qt.CheckState.Checked
+            }
+            self._restore_candidates(selected)
+        dialog.deleteLater()
+
+    def _restore_candidates(self, selected: set[int]) -> None:
+        if not selected:
+            return
+        self._entries.extend(e for i, e in enumerate(self._pending) if i in selected)
+        self._entries.sort(key=lambda e: (e.start_sec, e.end_sec, e.role.value))
+        self.set_pending_review([e for i, e in enumerate(self._pending) if i not in selected])
+        self._refresh_table()
+        self.candidatesRestored.emit()
+
     def clear(self) -> None:
+        self.set_pending_review([])
         self._entries.clear()
         self._refresh_table()
 
     def set_entries(self, entries: list[SubtitleEntry]) -> None:
+        self.set_pending_review([])
         self._entries = list(entries)
         self._refresh_table()
 

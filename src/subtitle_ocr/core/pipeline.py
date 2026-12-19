@@ -9,7 +9,6 @@ from pathlib import Path
 
 from ..models import NormalizedRect, OcrSettings, RoiRole, SubtitleEntry
 from . import adaptive, event_windows, readout
-from .experiment import v4_enabled
 from .ffmpeg import (
     build_hdr_to_sdr_lut,
     probe_video,
@@ -24,10 +23,13 @@ LiveEntryCallback = Callable[[SubtitleEntry], None]
 class SubtitleOcrPipeline:
     """Extracts timed subtitles for MAIN and optional TOP_NOTE ROIs."""
 
+    version = "v4.1"
+
     def __init__(self, ocr_engine: OcrEngine, ffmpeg_path: Path) -> None:
         self.ocr_engine = ocr_engine
         self.ffmpeg_path = ffmpeg_path
         self.stats = adaptive.ScanStats()
+        self.pending_review: list[SubtitleEntry] = []
 
     def run(
         self,
@@ -41,6 +43,7 @@ class SubtitleOcrPipeline:
         diagnostic: Callable[..., None] | None = None,
     ) -> list[SubtitleEntry]:
         self.stats = adaptive.ScanStats()
+        self.pending_review = []
         if RoiRole.MAIN not in rois:
             raise ValueError("必须设置主字幕框（MAIN ROI）")
 
@@ -91,7 +94,7 @@ class SubtitleOcrPipeline:
                 )
             cuts = None
             path = estimate.path.states
-            if v4_enabled() and settings.enable_boundary_refine:
+            if settings.enable_boundary_refine:
                 from .revision import propose_cuts
 
                 path, cuts = propose_cuts(samples, estimate.observations, path)
@@ -105,8 +108,9 @@ class SubtitleOcrPipeline:
                 observations=estimate.observations,
                 path=path,
                 cuts=cuts,
+                low_rows=estimate.low_rows,
             )
-            if v4_enabled() and len(estimate.profiles) == 1 and estimate.profiles[0].axis == "cx":
+            if len(estimate.profiles) == 1 and estimate.profiles[0].axis == "cx":
                 for event in events_by_role[role]:
                     event.center_axis = estimate.profiles[0].anchor
             if diagnostic:
@@ -148,6 +152,8 @@ class SubtitleOcrPipeline:
             line_views_by_role=line_views_by_role,
             ambiguous_boundaries=ambiguous_boundaries,
             diagnostic=diagnostic,
+            pending=self.pending_review,
+            counts=self.stats.decisions,
             settings=settings,
             cancel_event=cancel_event,
             on_progress=on_progress,

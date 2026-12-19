@@ -1,4 +1,4 @@
-"""Opposing V4 controls. No movie names, dictionaries or exported transcripts."""
+"""V4.1 pipeline controls. No movie names, dictionaries or exported transcripts."""
 
 import subprocess
 from types import SimpleNamespace
@@ -15,11 +15,6 @@ from subtitle_ocr.core.observations import Reading, Sample
 from subtitle_ocr.core.revision import measure_seam, segment_costs
 from subtitle_ocr.core.timeline import complete_rows
 from subtitle_ocr.models import RoiRole
-
-
-@pytest.fixture(autouse=True)
-def experiment(monkeypatch):
-    monkeypatch.setenv("SUBTITLE_OCR_PIPELINE", "v4")
 
 
 def row(label, x=0.45, y=0.5, w=0.22, h=0.2):
@@ -148,15 +143,17 @@ def test_parallel_review_preroll_does_not_resubmit_ticks():
     assert stats.supplemental == len(wanted)
 
 
-def test_thin_bucket_keeps_every_resized_pixel(monkeypatch):
+def test_thin_bucket_keeps_every_resized_pixel():
+    from subtitle_ocr.core.coreml_static import preprocess_det_chw, select_det_bucket
+
     image = np.random.default_rng(42).integers(0, 256, (116, 3280, 3), np.uint8)
     thin = prepare_det_item(image)
-    monkeypatch.delenv("SUBTITLE_OCR_PIPELINE")
-    ref = prepare_det_item(image)
-    assert thin.bucket_h < ref.bucket_h
-    assert thin.new_h == ref.new_h and thin.new_w == ref.new_w
-    np.testing.assert_array_equal(thin.tensor_chw, ref.tensor_chw[:, : thin.bucket_h])
-    assert not ref.tensor_chw[:, thin.bucket_h :].any()
+    height, width = select_det_bucket(thin.work_h, thin.work_w)
+    reference, new_h, new_w = preprocess_det_chw(thin.work_img, height, width)
+    assert thin.bucket_h == 128 < height
+    assert (thin.new_h, thin.new_w) == (new_h, new_w)
+    np.testing.assert_array_equal(thin.tensor_chw, reference[:, : thin.bucket_h])
+    assert not reference[:, thin.bucket_h :].any()
 
 
 def test_grid_pts_matches_displayed_pixels_at_held_vfr_ticks(tmp_path):
@@ -334,7 +331,7 @@ def test_benchmark_gate_requires_both_presets_and_unrounded_medians(monkeypatch)
                     "duration": 20,
                     "total_s": 100 if tag == "base" else 160,
                     "revision": tag,
-                    "pipeline": "v4" if tag == "dev" else None,
+                    "pipeline": "v4.1" if tag == "dev" else None,
                     "source": "one",
                     "backend": "gpu",
                     "stages": {"1.0": 1},
@@ -361,3 +358,143 @@ def test_benchmark_gate_requires_both_presets_and_unrounded_medians(monkeypatch)
     runs[-1]["settings"]["start_sec"] = 10
     with pytest.raises(ValueError, match="settings"):
         compare(runs, "base", "dev")
+
+
+def test_41_confidence_is_an_export_gate_not_a_review_trigger():
+    from subtitle_ocr.core.timeline import render
+    from subtitle_ocr.models import OcrSettings
+
+    role = RoiRole.MAIN
+    settings = OcrSettings()
+    assert settings.min_confidence == 0.90
+    assert OcrSettings.from_persisted_dict({"min_confidence": .95}).min_confidence == .95
+    events = {role: [
+        SimpleNamespace(start_sec=i, end_sec=i + d, review_note="check")
+        for i, d in enumerate((.5, .5, .03, .5))
+    ]}
+    values = {(role, i): (t, c, []) for i, (t, c) in enumerate(
+        [("A", .9), ("B", .899), ("C", .1), ("", .99)]
+    )}
+    pending, counts = [], {}
+    entries = render(events, values, settings, 4, pending=pending, counts=counts)
+    assert [(e.text, e.review_note) for e in entries] == [("A", "check")]
+    assert [e.text for e in pending] == ["B"]
+    assert counts == {"confidence": 1, "accepted": 1, "duration": 1, "no_readout": 1}
+    settings.min_confidence = .95
+    assert not render(events, values, settings, 4)
+
+
+def test_41_visual_tracks_require_ink_for_disagreeing_transcripts():
+    from subtitle_ocr.core.candidates import _tracks
+
+    first, flicker, changed = row("abcd"), row("abed"), row("abfd")
+    first.edges = np.arange(100)
+    flicker.edges = np.arange(5, 105)
+    changed.edges = np.arange(80, 180)
+    samples = [Sample(i, .2*i, [r]) for i, r in enumerate((first, flicker, changed))]
+    assert [len(track) for track in _tracks(samples)] == [2, 1]
+    flicker.edges = None
+    assert [len(track) for track in _tracks(samples)] == [1, 1, 1]
+
+
+def test_41_ctc_distinguishes_spaces_punctuation_and_ambiguous_glyphs():
+    from subtitle_ocr.core.character_evidence import measure_line
+
+    vocab = ["blank", "A", "B", " ", "!"]
+    matrix = np.array([
+        [0, .55, .45, 0, 0], [0, .8, .2, 0, 0], [.3, 0, 0, .7, 0],
+        [0, 0, 1, 0, 0], [.2, 0, 0, 0, .8],
+    ])
+    view = SimpleNamespace(views=[np.zeros((30, 100), np.uint8)], raw_view_offset=0)
+    result = measure_line("A B!", .76, matrix, vocab, view)
+    assert result.summary()["mean"] == {"body": .775, "space": .7, "punctuation": .8}
+    assert result.disputed[0].other == "B"
+    assert "A / B" in result.note() and "空格" in result.note() and "标点" in result.note()
+    assert result.confidence == .76
+    # A recovered space in a CTC blank has no emitted token of its own.
+    matrix[2] = [1, 0, 0, 0, 0]
+    result = measure_line("A B!", .76, matrix, vocab, view)
+    assert [g.position for g in result.glyphs] == [0, 2, 3]
+
+
+@pytest.mark.parametrize("retry", [.68, .999])
+def test_41_same_text_recheck_neither_reduces_nor_inflates_score(retry):
+    from subtitle_ocr.core.character_evidence import GlyphLibrary, LineEvidence, select_line
+
+    line = LineEvidence("GO", .91, retry=[("GO", retry)] * 3)
+    selected, source = select_line(
+        line, [("GO", .98)] * 4, [], ("GO", .91), True, GlyphLibrary(), ("main", 0)
+    )
+    assert selected == ("GO", .91)
+    assert source == "first"
+
+
+def test_41_glyphs_require_other_events_both_classes_and_a_complete_reading():
+    from subtitle_ocr.core.character_evidence import GlyphLibrary, Glyph, LineEvidence
+
+    def record(char, ink, score=1.):
+        return LineEvidence(char, score, [Glyph(0, 0, char, score, "B", 1-score, ink)])
+
+    key = ("main", 0)
+    lib = GlyphLibrary()
+    a, b = np.eye(2)
+    refs = [record("A", a), record("B", b), record("A", a), record("B", b)]
+    target = record("A", b, .65)
+    for r in refs[:3]:
+        lib.learn(key, r, [(r.text, 1.)] * 3)
+    assert lib.choose(key, target, [("B", .92)]) is None
+    lib.learn(key, refs[3], [("B", 1.)] * 2)
+    assert lib.choose(key, target, []) is None
+    assert lib.choose(("top", 0), target, [("B", .92)]) is None
+    assert lib.choose(key, target, [("B", .92)]) == ("B", .92)
+    assert lib.choose(key, record("A", a, .65), [("B", .92)]) is None
+
+
+def test_41_low_rate_alternatives_survive_extra_observations():
+    from subtitle_ocr.core.timeline import infer_events, observe
+
+    role = RoiRole.MAIN
+    samples = [Sample(i, i / 10, [row("Hi")]) for i in range(6)]
+    common = {s.timestamp_sec: observe([row("Hi!")]) for s in samples[1::2]}
+    events = infer_events(role, samples, [s.readings for s in samples], 10, 0, .6, low_rows=common)
+    assert events[0].common_readings[0] == [("Hi!", .99)] * 3
+    assert events[0].row_readings[0] == [("Hi", .99)] * 3
+
+
+def test_41_high_rate_needs_support_to_replace_native_text():
+    from subtitle_ocr.core.character_evidence import GlyphLibrary, LineEvidence, select_line
+
+    lib = GlyphLibrary()
+    primary = ("Well", .91)
+    alternative = ("We'll", .98)
+    evidence = LineEvidence(*primary)
+    # A conflicting scale alone cannot replace even a lower scoring line.
+    evidence.retry = [alternative, alternative]
+    assert select_line(evidence, [primary], [], primary, False, lib, 0)[0] == primary
+    assert select_line(evidence, [primary, alternative], [], primary, False, lib, 0) == (
+        primary, "scale_conflict"
+    )
+    assert select_line(evidence, [alternative] * 2, [], primary, False, lib, 0) == (
+        alternative, "scale"
+    )
+    evidence.retry = [primary, alternative]
+    chosen, source = select_line(
+        evidence, [primary, primary, alternative], [alternative] * 2, primary, False, lib, 0
+    )
+    assert chosen == alternative and source == "common"
+
+
+def test_default_pipeline_keeps_rejected_cues_for_review():
+    from subtitle_ocr.core.pipeline import SubtitleOcrPipeline
+    from subtitle_ocr.core.timeline import render
+    from subtitle_ocr.models import OcrSettings
+
+    assert SubtitleOcrPipeline.version == "v4.1"
+    pending = []
+    result = render(
+        {RoiRole.MAIN: [SimpleNamespace(start_sec=0, end_sec=1)]},
+        {(RoiRole.MAIN, 0): ("Hello", .8, [])},
+        OcrSettings(), 1, pending=pending,
+    )
+    assert result == []
+    assert [e.text for e in pending] == ["Hello"]
