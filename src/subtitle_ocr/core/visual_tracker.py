@@ -51,6 +51,7 @@ class VisualSubtitleEvent:
     gaps: list[tuple[float, float]] = field(default_factory=list)
     check_next: bool = False
     continuous_next: bool = False
+    disputed_bands: set[int] = field(default_factory=set)
     ownership_note: str = ""
     common_readings: list[list[tuple[str, float]]] = field(default_factory=list)
     review_note: str = ""

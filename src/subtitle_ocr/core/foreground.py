@@ -62,7 +62,7 @@ def separate(event, box, frames, times):
             and all(b.visual.contrast < 0.85 * contrast for b in boxes)
             and all(mask.mean() < 0.006 for mask in ink)
         ):
-            event.ownership_note = "文字倾斜且缺少本轨的稳定描边，请核对归属"
+            event.disputed_bands.add(band)
         return None
     cols = np.flatnonzero(stable.sum(axis=0) >= 2)
     if not len(cols) or np.ptp(np.flatnonzero(stable.any(axis=1))) < 0.48 * h:

@@ -671,6 +671,7 @@ def test_complete_reading_never_combines_conflicting_rows_or_invents_punctuation
     assert choose("OK?", "OK", "OK!") == "OK"
     events[0].row_readings = events[2].row_readings = [[]]
     assert choose("OK?", "OK", "OK") == "OK"
+    assert choose("OK?", "OK", "OK?") == "OK?"
 
 
 def test_rejected_neighbour_cannot_lend_alignment_to_a_lonely_fragment():
@@ -802,3 +803,39 @@ def test_repeated_text_requires_continuity_to_bridge_a_missing_box():
     assert len(segment_costs(events, [values[0], ("diff", .98, [])])) == 2
     events[0].continuous_next = False
     assert len(segment_costs(events, values)) == 2
+
+
+def test_weak_or_transient_edge_does_not_establish_a_glyph_change():
+    first = np.zeros((40, 400, 3), np.uint8)
+    first[4:36, 3::5] = 255
+    box = SimpleNamespace(x1=0, x2=400, y1=0, y2=40)
+    scores = np.ones(4)
+
+    def measure(*images):
+        frames = [(i / 25, image) for i, image in enumerate(images)]
+        return measure_seam(frames, [box], scores, scores).localized_change
+
+    different = first.copy()
+    different[4:36, 103] = 0
+    assert measure(first, first, different, different)
+    assert measure(different, different, first, first)
+    assert not measure(first, different, different, different)
+    assert not measure(different, different, different, first)
+    weak = first.copy()
+    weak[4:36, 103] = 165
+    assert not measure(weak, weak, different, different)
+
+
+def test_ownership_dispute_needs_evidence_across_the_event():
+    from subtitle_ocr.core.readout import _check_ownership
+
+    event = SimpleNamespace(
+        disputed_bands={1}, tracks={0: 2, 1: 1}, ownership_note="",
+        row_readings=[[("line", 0.98)], [("background", 0.99)]],
+    )
+    boxes = [SimpleNamespace(band_idx=i) for i in range(2)]
+    notes = []
+    _check_ownership(event, boxes, ["line", "background"], notes)
+    assert notes and not event.ownership_note
+    _check_ownership(event, boxes[1:], ["background"], [])
+    assert event.ownership_note

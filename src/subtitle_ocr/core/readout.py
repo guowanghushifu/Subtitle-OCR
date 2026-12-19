@@ -47,6 +47,23 @@ from .visual_tracker import (
 ProgressCallback = Callable[[float, str], None]
 
 
+def _check_ownership(event, boxes, lines, notes):
+    """A geometrically suspect line must not veto a corroborated companion."""
+    if not event.disputed_bands:
+        return
+    warning = "文字倾斜且缺少本轨的稳定描边，请核对归属"
+    for box, text in zip(boxes, lines):
+        band = box.band_idx
+        if band in event.disputed_bands or band not in event.tracks:
+            continue
+        if band < len(event.row_readings) and any(
+            raw == text and raw for raw, _ in event.row_readings[band]
+        ):
+            notes.append(warning)
+            return
+    event.ownership_note = warning
+
+
 @dataclass(slots=True)
 class _Retry:
     role: RoiRole
@@ -603,7 +620,9 @@ def read_events(
                         library, (role, j), resolve=transcript,
                     )
                     if source == "unresolved_foreground":
-                        event.ownership_note = "前景复读存在分歧，请核对归属"
+                        # Failure of an alternate rendering alone is not
+                        # evidence against the location of the original.
+                        notes.append("前景复读存在分歧，请核对原文")
                     if source == "scale_conflict":
                         notes.append(f"缩放复读存在分歧，另一读法为「{records[j].retry[0][0]}」")
                     sources.append(source)
@@ -612,6 +631,7 @@ def read_events(
                 mean_conf = sum(c for _, c in selected) / len(selected)
             else:
                 joined_txt, mean_conf = transcript(event.readings, joined_txt, mean_conf)
+            _check_ownership(event, lboxes, ltexts, notes)
             if mean_conf < REVIEW_SCORE:
                 notes.append("文字置信度低于 95%")
             event.review_note = "，".join(dict.fromkeys(notes))
@@ -624,6 +644,8 @@ def read_events(
                     verified=sorted(confirmed.get((role, ev_idx), ())),
                     evidence=[r.summary() for r in records],
                     selected=joined_txt, score=mean_conf, sources=sources,
+                    disputed_bands=sorted(event.disputed_bands),
+                    ownership=event.ownership_note,
                 )
             if joined_txt:
                 event_texts[(role, ev_idx)] = (joined_txt, mean_conf, lboxes)

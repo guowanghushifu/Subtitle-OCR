@@ -54,13 +54,18 @@ def measure_seam(frames, boxes, left_scores, right_scores):
         if h < 4:
             continue
 
-        def ink(frame, box=box):
-            crop = frame[box.y1 : box.y2, box.x1 : box.x2]
+        def gradient(frame, box=box):
+            crop = frame[box.y1:box.y2, box.x1:box.x2]
             gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-            grad = cv2.morphologyEx(gray, cv2.MORPH_GRADIENT, None)
-            return grad > max(32, float(np.percentile(grad, 98)) * 0.55)
+            return cv2.morphologyEx(gray, cv2.MORPH_GRADIENT, None)
 
-        a, b = ink(frames[first][1]), ink(frames[last][1])
+        def ink(frame):
+            grad = gradient(frame)
+            peak = float(np.percentile(grad, 98))
+            return grad > max(32, peak * 0.55), grad, peak
+
+        a, ga, pa = ink(frames[first][1])
+        b, gb, pb = ink(frames[last][1])
         # Tolerate a subpixel change in the rasterized outline. Local
         # replacement must still remove ink on one side of the cut.
         kernel = np.ones((3, 3), np.uint8)
@@ -70,6 +75,7 @@ def measure_seam(frames, boxes, left_scores, right_scores):
         # Detect sparse edits relative to the rest of the line. Dilation
         # alone erases changes to thin strokes in an otherwise identical row.
         strict = []
+        occupied = []
         step = max(1, h // 2)
         for start in range(0, a.shape[1], step):
             part = np.s_[:, start : start + step]
@@ -77,6 +83,7 @@ def measure_seam(frames, boxes, left_scores, right_scores):
             if total >= 0.055 * h * step:
                 scores.append(common[part].sum() / total)
                 strict.append(2 * np.count_nonzero(a[part] & b[part]) / total)
+                occupied.append((part, total))
         strict_scores.extend(strict)
         if len(strict) >= 3:
             # Subtract common scene noise, retain an isolated glyph change.
@@ -85,9 +92,33 @@ def measure_seam(frames, boxes, left_scores, right_scores):
             # A changed stroke may occupy only a fraction of a tile. Scale
             # the required loss by the other tiles' mismatch, so a stable
             # line can reveal a smaller edit than a noisy background can.
-            loss = 1.0 - min(strict)
             noise = 1.0 - typical
-            localized |= loss - noise > max(0.12, 5 * deviation) and loss > min(0.35, 5 * noise)
+            limit = max(noise + max(0.12, 5 * deviation), min(0.35, 5 * noise))
+            inner = None
+            for similarity, (part, total) in zip(strict, occupied):
+                if 1 - similarity <= limit:
+                    continue
+                if 1 - similarity > 0.35:
+                    localized = True
+                    break
+                # Weak edges are useful for alignment. A marginal change in
+                # them can come from scenery crossing a stationary outline.
+                # Require the lost or gained strokes to reach the contrast
+                # of the row itself before using a small edit as a veto.
+                lost = (ga[part] > 0.8 * pa) & a[part] & ~b[part]
+                gained = (gb[part] > 0.8 * pb) & b[part] & ~a[part]
+                if np.count_nonzero(lost) + np.count_nonzero(gained) <= limit * total:
+                    continue
+                # Suppress an isolated flash or a moving edge visible at
+                # only one endpoint. Short windows lack this extra evidence.
+                if last - first >= 3:
+                    if inner is None:
+                        inner = (gradient(frames[first + 1][1]), gradient(frames[last - 1][1]))
+                    lost &= inner[0][part] > 0.55 * pa
+                    gained &= inner[1][part] > 0.55 * pb
+                if np.count_nonzero(lost) + np.count_nonzero(gained) > limit * total:
+                    localized = True
+                    break
     if not scores:
         return None
     return Seam(overlap, float(min(scores)), False, bool(localized), float(min(strict_scores)))
@@ -348,7 +379,9 @@ def _complete_reading(events, values, first, last, winner):
             t for event in events[first:last] if len(event.row_readings) == len(key)
             for t, c in event.row_readings[-1] if c >= 0.90
         )
-        if votes[values[selected][0].splitlines()[-1]] >= 2:
+        # Two disjoint native intervals can independently see the same
+        # terminal mark even when the lower-resolution scan misses it.
+        if len(ids) >= 2 or votes[values[selected][0].splitlines()[-1]] >= 2:
             return selected
     return winner
 
