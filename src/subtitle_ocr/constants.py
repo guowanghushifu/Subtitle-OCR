@@ -153,8 +153,6 @@ DEFAULT_MAIN_ROI = (0.10, 0.78, 0.80, 0.17)
 DEFAULT_TOP_NOTE_ROI = (0.12, 0.04, 0.76, 0.14)
 MAX_REMEMBERED_VIDEO_ROIS = 50
 
-LOW_CONFIDENCE_HIGHLIGHT_THRESHOLD = 0.78
-
 MACOS_FALLBACK_BIN_DIRS: tuple[str, ...] = (
     "/opt/homebrew/bin",
     "/usr/local/bin",

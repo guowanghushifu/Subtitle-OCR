@@ -215,6 +215,12 @@ class SubtitleEntry:
     confidence: float | None = None
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
     review_note: str = ""
+    # Keep the original gate when reopening a batch or restoring a candidate.
+    min_confidence: float = DEFAULT_MIN_CONFIDENCE
+
+    @property
+    def below_threshold(self) -> bool:
+        return self.confidence is not None and self.confidence < self.min_confidence
 
 
 class BatchItemStatus(str, Enum):

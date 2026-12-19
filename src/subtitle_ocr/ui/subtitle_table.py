@@ -6,7 +6,6 @@ from collections.abc import Sequence
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from ..constants import LOW_CONFIDENCE_HIGHLIGHT_THRESHOLD
 from ..core.srt import format_srt_timestamp
 from ..models import RoiRole, SubtitleEntry
 from .theme import is_dark_theme_active
@@ -390,7 +389,7 @@ class SubtitleTableWidget(QtWidgets.QWidget):
         conf_w = max(
             44,
             hfm.horizontalAdvance("置信度") + hdr_pad,
-            mfm.horizontalAdvance("100%") + cell_pad,
+            mfm.horizontalAdvance("<100%") + cell_pad,
         )
 
         self.table.setColumnWidth(self.COL_INDEX, idx_w)
@@ -529,7 +528,10 @@ class SubtitleTableWidget(QtWidgets.QWidget):
         text_item.setFlags(self._EDIT_FLAGS)
         text_item.setToolTip(entry.text)
 
-        conf_text = "—" if entry.confidence is None else f"{entry.confidence * 100:.0f}%"
+        conf_text = "—" if entry.confidence is None else f"{entry.confidence:.0%}"
+        if entry.below_threshold and conf_text == f"{entry.min_confidence:.0%}":
+            # A restored 89.9% cue must not look as though it passed a 90% gate.
+            conf_text = f"<{entry.min_confidence:.0%}"
         conf_item = QtWidgets.QTableWidgetItem(conf_text)
         conf_item.setFlags(self._RO_FLAGS)
         conf_item.setTextAlignment(self._CENTER_ALIGN)
@@ -538,10 +540,10 @@ class SubtitleTableWidget(QtWidgets.QWidget):
         row_items = (idx_item, role_item, start_item, end_item, text_item, conf_item)
         if entry.confidence is None:
             conf_item.setToolTip("导入字幕无置信度信息")
-        elif entry.review_note or entry.confidence < LOW_CONFIDENCE_HIGHLIGHT_THRESHOLD:
+        elif entry.below_threshold:
             for it in row_items:
                 it.setBackground(self._low_conf_brush)
-            conf_item.setToolTip(entry.review_note or "低置信度条目，建议点击跳转核对")
+            conf_item.setToolTip(f"置信度低于本次识别阈值 {entry.min_confidence:.0%}，点击跳转核对")
 
         for col, it in enumerate(row_items):
             self.table.setItem(row, col, it)
@@ -556,12 +558,8 @@ class SubtitleTableWidget(QtWidgets.QWidget):
         return QtGui.QBrush(color)
 
     def _default_row_brush(self, row: int) -> QtGui.QBrush:
-        if 0 <= row < len(self._entries):
-            conf = self._entries[row].confidence
-            if self._entries[row].review_note or (
-                conf is not None and conf < LOW_CONFIDENCE_HIGHLIGHT_THRESHOLD
-            ):
-                return self._low_conf_brush
+        if 0 <= row < len(self._entries) and self._entries[row].below_threshold:
+            return self._low_conf_brush
         return QtGui.QBrush()
 
     def _apply_row_background(self, row: int, brush: QtGui.QBrush) -> None:

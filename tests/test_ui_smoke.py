@@ -3071,7 +3071,8 @@ def test_candidate_restore_is_explicit_and_resets_with_new_results(qapp, monkeyp
     table.set_entries([main])
     table.set_pending_review([later, earlier])
     assert not table.btn_review.isHidden()
-    assert table.table.item(0, table.COL_CONF).toolTip() == "A / B"
+    assert not table.table.item(0, table.COL_CONF).toolTip()
+    assert table.table.item(0, table.COL_TEXT).background() == QtGui.QBrush()
     assert "earlier" not in entries_to_srt(table.entries())
     assert "A / B" not in entries_to_srt(table.entries())
 
@@ -3083,8 +3084,48 @@ def test_candidate_restore_is_explicit_and_resets_with_new_results(qapp, monkeyp
     monkeypatch.setattr(QtWidgets.QDialog, "exec", choose_first)
     table.btn_review.click()
     assert [e.text for e in table.entries()] == ["earlier", "accepted"]
+    assert table.table.item(0, table.COL_TEXT).background() == table._low_conf_brush
+    assert "90%" in table.table.item(0, table.COL_CONF).toolTip()
+    assert table.table.item(1, table.COL_TEXT).background() == QtGui.QBrush()
     assert "later" not in entries_to_srt(table.entries())
     assert "earlier" in entries_to_srt(table.entries())
     table.set_entries([main])
     assert table.btn_review.isHidden()
+    table.close()
+
+
+def test_warning_follows_original_ocr_gate_after_restore_and_playback(qapp):
+    from types import SimpleNamespace
+
+    from subtitle_ocr.core.timeline import render
+    from subtitle_ocr.models import OcrSettings
+
+    role = RoiRole.MAIN
+    settings = OcrSettings(min_confidence=.75)
+    events = [
+        SimpleNamespace(start_sec=i, end_sec=i + 1, review_note="空格")
+        for i in range(4)
+    ]
+    events[3].ownership_note = "归属存疑"
+    values = {(role, i): (str(i), score, []) for i, score in enumerate((.75, .999, .749, .99))}
+    pending = []
+    accepted = render({role: events}, values, settings, 4, pending=pending)
+    assert [e.text for e in accepted] == ["0", "1"]
+    assert [e.review_note for e in pending] == ["置信度低于本次识别阈值 75%", "归属存疑"]
+    settings.min_confidence = .99
+    table = SubtitleTableWidget()
+    table.set_entries(accepted)
+    table.set_pending_review(pending)
+    table._restore_candidates({0, 1})
+    table.set_active_playback_rows([0, 1, 2, 3])
+    table.clear_active_playback_rows()
+    for row in range(4):
+        expected = table._low_conf_brush if row == 2 else QtGui.QBrush()
+        for col in range(table.table.columnCount()):
+            assert table.table.item(row, col).background() == expected
+        conf = table.table.item(row, table.COL_CONF)
+        if row == 2:
+            assert conf.text() == "<75%" and "75%" in conf.toolTip()
+        else:
+            assert not conf.toolTip()
     table.close()

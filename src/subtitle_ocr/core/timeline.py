@@ -565,20 +565,21 @@ def render(
                 reason = "no_readout"
             elif hi <= lo or hi - lo + 0.0001 < settings.min_duration_sec:
                 reason = "duration"
-            elif getattr(event, "ownership_note", ""):
-                reason = "ownership"
-                if pending is not None:
-                    pending.append(SubtitleEntry(role, lo, hi, text, conf, review_note=event.ownership_note))
-            elif conf < settings.min_confidence:
-                reason = "confidence"
-                if pending is not None:
-                    pending.append(SubtitleEntry(
-                        role, lo, hi, text, conf,
-                        review_note=getattr(event, "review_note", "") or "低于导出阈值，请核对",
-                    ))
             else:
-                entries.append(SubtitleEntry(role, lo, hi, text, conf,
-                                             review_note=getattr(event, "review_note", "")))
+                entry = SubtitleEntry(role, lo, hi, text, conf, min_confidence=settings.min_confidence)
+                if getattr(event, "ownership_note", ""):
+                    reason = "ownership"
+                    entry.review_note = event.ownership_note
+                elif entry.below_threshold:
+                    reason = "confidence"
+                    entry.review_note = f"置信度低于本次识别阈值 {settings.min_confidence:.0%}"
+                else:
+                    # Keep intermediate disagreements for benchmark diagnostics only.
+                    entry.review_note = getattr(event, "review_note", "")
+                if reason == "accepted":
+                    entries.append(entry)
+                elif pending is not None:
+                    pending.append(entry)
             if counts is not None:
                 counts[reason] = counts.get(reason, 0) + 1
             if diagnostic:
