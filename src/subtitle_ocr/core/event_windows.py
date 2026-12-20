@@ -592,10 +592,10 @@ def measure_events(
 
     if total_work == 0:
         if on_progress:
-            on_progress(progress.STAGE2_START, "阶段 2/3：没有需要提取的字幕图像")
+            on_progress(progress.STAGE2_START, "未发现可识别的字幕片段")
         return line_views_by_role, []
 
-    action = "提取高清字幕与精修时间轴" if settings.enable_boundary_refine else "提取高清字幕图像"
+    action = "提取字幕图像并精修起止时间" if settings.enable_boundary_refine else "提取字幕图像"
     done_work = 0
     step_sec = 1.0 / max(0.2, float(settings.sample_fps))
     max_end = (
@@ -626,7 +626,7 @@ def measure_events(
         if on_progress:
             on_progress(
                 progress.fraction(progress.STAGE2_START, progress.STAGE3_START, done_work, total_work),
-                f"阶段 2/3：{action} (任务 {done_work}/{total_work})",
+                f"阶段 2/3：{action}（{done_work}/{total_work} 项）",
             )
 
     _update_stage2_progress()

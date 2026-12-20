@@ -47,6 +47,7 @@ class SingleOcrWorker(QtCore.QThread):
         self.video_path = video_path
         self.rois = dict(rois)
         self.pending_review = []
+        self.completion_message = ""
         self.settings = settings
         self.ffmpeg_path = ffmpeg_path
         self.engine_provider = engine_provider
@@ -62,7 +63,7 @@ class SingleOcrWorker(QtCore.QThread):
             model_name = MODEL_VARIANT_SHORT_LABELS.get(
                 self.settings.model_variant, self.settings.model_variant
             )
-            self.progressChanged.emit(0.0, f"正在加载 {model_name} 模型...")
+            self.progressChanged.emit(0.0, f"正在准备 {model_name} 模型…")
             engine = self.engine_provider(
                 self.settings.use_gpu,
                 self.settings.model_variant,
@@ -76,12 +77,19 @@ class SingleOcrWorker(QtCore.QThread):
                 return
 
             pipeline = SubtitleOcrPipeline(ocr_engine=engine, ffmpeg_path=self.ffmpeg_path)
+
+            def report(pct: float, message: str) -> None:
+                if pct >= 1.0:
+                    self.completion_message = message
+                else:
+                    self.progressChanged.emit(pct, message)
+
             entries = pipeline.run(
                 video_path=self.video_path,
                 rois=self.rois,
                 settings=self.settings,
                 cancel_event=self.cancel_event,
-                on_progress=lambda pct, msg: self.progressChanged.emit(pct, msg),
+                on_progress=report,
             )
             if self.cancel_event.is_set():
                 _release_idle_sessions(engine)
@@ -188,18 +196,24 @@ class BatchOcrWorker(QtCore.QThread):
                         offset = 0.1
                     else:
                         offset = 0.0
+                    # OCR completion is not publication. Keep the final percent
+                    # for writing the result, including when using automatic ROI.
+                    def report(pct: float, message: str) -> None:
+                        if pct < 1.0:
+                            value = min(0.99, offset + (1.0 - offset) * pct)
+                            self.itemProgress.emit(idx, value, message)
+
                     entries = pipeline.run(
                         video_path=item.video_path,
                         rois=rois,
                         settings=self.settings,
                         cancel_event=self.cancel_event,
-                        on_progress=lambda pct, msg, row=idx, start=offset: self.itemProgress.emit(
-                            row, start + (1.0 - start) * pct, msg
-                        ),
+                        on_progress=report,
                     )
                     if self.cancel_event.is_set():
                         self.itemCancelled.emit(idx)
                         continue
+                    self.itemProgress.emit(idx, 0.99, "正在保存 SRT 字幕文件…")
                     output = write_batch_srt(entries, item.output_srt_path)
                     self.itemFinished.emit(idx, entries, output, rois)
                 except Exception as exc:
@@ -302,7 +316,7 @@ class AutoDetectRoiWorker(QtCore.QThread):
             model_name = MODEL_VARIANT_SHORT_LABELS.get(
                 self.model_variant, self.model_variant
             )
-            self.progressChanged.emit(0.0, f"正在加载 {model_name} 模型...")
+            self.progressChanged.emit(0.0, f"正在准备 {model_name} 模型…")
             engine = self.engine_provider(self.use_gpu, self.model_variant, self.cpu_threads)
             self.engineReady.emit(engine.model_display_name, engine.active_backend)
             if self.cancel_event.is_set():

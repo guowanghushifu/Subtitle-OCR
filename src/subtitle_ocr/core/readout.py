@@ -131,7 +131,7 @@ def read_events(
     total_crops = total_event_crops + total_amb_crops
     if total_crops == 0:
         if on_progress:
-            on_progress(progress.STAGE3_START, "阶段 3/3：生成字幕结果")
+            on_progress(progress.STAGE3_START, "阶段 3/3：未提取到可识别的字幕图像")
         return render(
             events_by_role, {}, settings, meta.duration_sec, diagnostic,
             pending=pending, counts=counts,
@@ -149,7 +149,7 @@ def read_events(
             # original image count or move the progress bar backwards.
             action = (
                 "复核疑难文字与标点" if retry
-                else f"多帧融合识别 (图像 {processed_crops}/{total_crops})"
+                else f"多帧融合识别字幕文字（{processed_crops}/{total_crops} 张图像）"
             )
             on_progress(
                 progress.fraction(
@@ -594,7 +594,7 @@ def read_events(
                 fut.cancel()
 
     if on_progress:
-        on_progress(progress.FUSION_END, "阶段 3/3：核对字幕文字")
+        on_progress(progress.FUSION_END, "阶段 3/3：比对并确定最终文字")
     event_texts: dict[tuple[RoiRole, int], tuple[str, float, list[ConsensusLineBox]]] = {}
     for role, events in events_by_role.items():
         for ev_idx in range(len(events)):
@@ -665,7 +665,7 @@ def read_events(
                 event_texts[(role, ev_idx)] = (joined_txt, mean_conf, lboxes)
 
     if on_progress and settings.enable_boundary_refine:
-        on_progress(progress.TIMING_START, "阶段 3/3：校正字幕分句与时间轴")
+        on_progress(progress.TIMING_START, "阶段 3/3：校正分句与起止时间")
     # Refine any visually ambiguous transitions from bucketed GPU Rec results
     if total_amb_crops > 0 and ambiguous_boundaries:
         amb_frame_texts: dict[tuple[int, int], str] = {}
@@ -768,7 +768,7 @@ def read_events(
     if settings.enable_boundary_refine:
         events_by_role, event_texts = revise(events_by_role, event_texts, diagnostic)
     if on_progress:
-        on_progress(progress.OUTPUT_START, "阶段 3/3：生成字幕结果")
+        on_progress(progress.OUTPUT_START, "阶段 3/3：筛选并生成字幕结果")
     return render(
         events_by_role, event_texts, settings, meta.duration_sec, diagnostic,
         pending=pending, counts=counts,

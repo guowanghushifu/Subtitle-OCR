@@ -24,6 +24,7 @@ from ..constants import (
 from ..core.coreml_static import is_metal_gpu_available
 from ..core.ffmpeg import find_ffmpeg, probe_video
 from ..core.ocr_engine import OcrEngine
+from ..core.progress import result_summary
 from ..core.roi_detector import AutoDetectRoiResult
 from ..core.srt import read_srt, write_srt
 from ..core.updater import ReleaseInfo, UpdateCheckResult, UpdateStatus, normalize_version
@@ -874,7 +875,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self._test_frame_active = True
         self._set_busy_ui(False)
-        self.lbl_stage.setText("正在试识别当前帧...")
+        self.lbl_stage.setText("正在试识别当前帧…")
         if not self._is_loaded_engine_current():
             self._refresh_backend_badge(initializing=True)
         self._test_worker = FrameTestWorker(
@@ -1053,7 +1054,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # Preserve the current proofreading session until a result is ready.
         self.right_tabs.setCurrentIndex(0)
         self.progress_bar.setValue(0)
-        self.lbl_stage.setText("准备识别...")
+        self.lbl_stage.setText("正在准备字幕识别…")
         if not self._is_loaded_engine_current():
             self._refresh_backend_badge(initializing=True)
         self._set_busy_ui(True)
@@ -1088,16 +1089,17 @@ class MainWindow(QtWidgets.QMainWindow):
         started_at = self._single_ocr_started_at
         self._single_ocr_started_at = None
         self._set_busy_ui(False)
-        self.progress_bar.setValue(100)
-        self.lbl_stage.setText(f"完成（共 {len(entries)} 条）")
+        worker = self.sender()
+        pending = getattr(worker, "pending_review", ())
+        summary = getattr(worker, "completion_message", "") or result_summary(len(entries), len(pending))
         self._on_engine_ready(self._current_model_label(), active_backend)
         self._last_imported_srt_path = None
         self.subtitle_table.set_entries(entries)
-        self.subtitle_table.set_pending_review(getattr(self.sender(), "pending_review", ()))
+        self.subtitle_table.set_pending_review(pending)
         self.player_widget.set_completed_subtitles(entries)
-        self.statusBar().showMessage(
-            _append_elapsed_text(f"识别完成：共提取 {len(entries)} 条字幕", started_at)
-        )
+        self.progress_bar.setValue(100)
+        self.lbl_stage.setText(summary)
+        self.statusBar().showMessage(_append_elapsed_text(summary, started_at))
 
     def _on_single_failed(self, err: str) -> None:
         self._single_ocr_started_at = None
@@ -1143,7 +1145,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.batch_panel.update_item_state(idx, BatchItemStatus.PENDING, 0.0)
 
         self._set_busy_ui(True)
-        self.lbl_stage.setText("批量识别中...")
+        self.lbl_stage.setText(f"正在准备 {self._current_model_label()} 模型…")
         self.progress_bar.setValue(0)
         if not self._is_loaded_engine_current():
             self._refresh_backend_badge(initializing=True)
@@ -1170,9 +1172,7 @@ class MainWindow(QtWidgets.QMainWindow):
             parent=self,
         )
         self._batch_worker.engineReady.connect(self._on_engine_ready)
-        self._batch_worker.itemStarted.connect(
-            lambda idx: self.batch_panel.update_item_state(idx, BatchItemStatus.RUNNING, 0.0)
-        )
+        self._batch_worker.itemStarted.connect(self._on_batch_item_started)
         self._batch_worker.itemProgress.connect(self._on_batch_item_progress)
         self._batch_worker.itemFinished.connect(self._on_batch_item_finished)
         self._batch_worker.itemFailed.connect(
@@ -1189,6 +1189,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._batch_ocr_started_at = time.monotonic()
         self._batch_worker.start()
 
+    def _on_batch_item_started(self, idx: int) -> None:
+        self._on_batch_item_progress(idx, 0.0, "正在准备字幕识别…")
+
     def _on_batch_item_progress(self, idx: int, pct: float, msg: str) -> None:
         self.batch_panel.update_item_state(idx, BatchItemStatus.RUNNING, pct)
         self.progress_bar.setValue(int(round(pct * 100)))
@@ -1203,6 +1206,8 @@ class MainWindow(QtWidgets.QMainWindow):
             item.output_srt_path = output
             item.result_rois = clone_rois(rois)
         self.batch_panel.update_item_state(idx, BatchItemStatus.DONE, 1.0)
+        self.progress_bar.setValue(100)
+        self.lbl_stage.setText(f"[队列 #{idx + 1}] 已保存 {len(entries)} 条字幕")
 
     def _on_batch_finished(self, active_backend: str) -> None:
         started_at = self._batch_ocr_started_at
@@ -1212,8 +1217,22 @@ class MainWindow(QtWidgets.QMainWindow):
             self._on_engine_ready(self._current_model_label(), active_backend)
         else:
             self._refresh_backend_badge()
-        self.lbl_stage.setText("批量队列完成")
-        self.statusBar().showMessage(_append_elapsed_text("批量队列处理完成", started_at))
+        # Retries only include the rows scheduled for this run.
+        items = self.batch_panel.items()
+        if self._batch_worker is not None:
+            items = [items[idx] for idx, _ in self._batch_worker.items]
+        statuses = [item.status for item in items]
+        done = statuses.count(BatchItemStatus.DONE)
+        failed = statuses.count(BatchItemStatus.FAILED)
+        cancelled = statuses.count(BatchItemStatus.CANCELLED)
+        if cancelled:
+            summary = f"批量识别已取消（完成 {done} 个，失败 {failed} 个，取消 {cancelled} 个）"
+        else:
+            summary = f"批量识别完成（成功 {done} 个，失败 {failed} 个）"
+        if statuses and statuses[-1] != BatchItemStatus.DONE:
+            self.progress_bar.setValue(0)
+        self.lbl_stage.setText(summary)
+        self.statusBar().showMessage(_append_elapsed_text(summary, started_at))
 
     def _on_open_batch_item(self, idx: int) -> None:
         if self._is_any_ocr_task_running():
@@ -1241,7 +1260,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._batch_worker.cancel()
         if self._detect_roi_worker is not None and self._detect_roi_worker.isRunning():
             self._detect_roi_worker.cancel()
-        self.lbl_stage.setText("正在取消...")
+        self.lbl_stage.setText("正在取消…")
 
     def _srt_dialog_initial_dir(self) -> str:
         if self._current_meta is not None and self._current_meta.path.parent.is_dir():

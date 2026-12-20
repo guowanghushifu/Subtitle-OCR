@@ -1,4 +1,4 @@
-"""End-to-end 3-stage V4.2 pipeline tests on generated videos (CN/EN/JP, dual-ROI, filtering)."""
+"""End-to-end 3-stage V4.3 pipeline tests on generated videos (CN/EN/JP, dual-ROI, filtering)."""
 
 from __future__ import annotations
 
@@ -63,11 +63,16 @@ def test_full_pipeline_bilingual_and_top_note(tmp_path: Path) -> None:
     assert [p for p, _ in progress_updates] == sorted(p for p, _ in progress_updates)
     assert [next(p for p, m in progress_updates if m.startswith(f"阶段 {i}/3："))
             for i in (1, 2, 3)] == [0.0, 0.60, 0.88]
-    assert "阶段 1/3：分析字幕特征与换句位置" in progress_msgs
-    assert not any("补采" in m for m in progress_msgs)
-    assert any("提取高清字幕与精修时间轴 (任务 " in m for m in progress_msgs)
-    assert any("多帧融合识别 (图像 " in m for m in progress_msgs)
-    assert progress_msgs[-3:] == ["阶段 3/3：校正字幕分句与时间轴", "阶段 3/3：生成字幕结果", "识别完成"]
+    assert progress_msgs[0] == "正在读取视频信息…"
+    assert "阶段 1/3：分析字幕样式与换句位置" in progress_msgs
+    assert not any("复查疑难片段" in m for m in progress_msgs)
+    assert any("提取字幕图像并精修起止时间（" in m for m in progress_msgs)
+    assert any("多帧融合识别字幕文字（" in m for m in progress_msgs)
+    assert progress_msgs[-3:] == [
+        "阶段 3/3：校正分句与起止时间",
+        "阶段 3/3：筛选并生成字幕结果",
+        f"识别完成（{len(entries)} 条字幕）",
+    ]
 
     main_entries = [e for e in entries if e.role == RoiRole.MAIN]
     top_entries = [e for e in entries if e.role == RoiRole.TOP_NOTE]
@@ -125,9 +130,31 @@ def test_pipeline_discards_results_below_confidence_threshold(tmp_path: Path, mo
     assert any(results)
     assert entries == []
     assert live_seen == []
-    assert any("提取高清字幕图像" in m for m in messages)
-    assert not any("时间轴" in m or "校正字幕分句" in m for m in messages)
-    assert messages[-2:] == ["阶段 3/3：生成字幕结果", "识别完成"]
+    assert any("提取字幕图像" in m for m in messages)
+    assert not any("精修" in m or "校正分句" in m for m in messages)
+    assert pipe.pending_review
+    assert messages[-2:] == [
+        "阶段 3/3：筛选并生成字幕结果",
+        f"未提取到符合条件的字幕，另有 {len(pipe.pending_review)} 条待核对",
+    ]
+
+
+def test_empty_scan_finishes_without_image_or_fusion_stages(monkeypatch, tmp_path):
+    from subtitle_ocr.core import pipeline
+    from subtitle_ocr.models import VideoMeta
+
+    video = tmp_path / "blank.mp4"
+    meta = VideoMeta(video, 1280, 720, 25, 10)
+    monkeypatch.setattr(pipeline, "probe_video", lambda *_: meta)
+    monkeypatch.setattr(pipeline.adaptive, "scan_video", lambda *_: {})
+    updates = []
+    pipe = SubtitleOcrPipeline(None, Path("ffmpeg"))
+    assert pipe.run(
+        video, {RoiRole.MAIN: NormalizedRect(.1, .8, .8, .1)}, OcrSettings(),
+        on_progress=lambda p, m: updates.append((p, m)),
+    ) == []
+    assert updates[-1] == (1.0, "识别结束，所选区域内未发现字幕")
+    assert not any(m.startswith(("阶段 2", "阶段 3")) for _, m in updates)
 
 
 def test_short_two_char_subtitle_in_wide_roi() -> None:
@@ -1034,7 +1061,7 @@ def test_format_stage1_progress_msg_variants() -> None:
             span_sec=6354.0,
             has_known_span=True,
         )
-        == "阶段 1/3：检测与初步识别 (00:00:00 / 01:45:54)"
+        == "阶段 1/3：扫描字幕并初步识别文字（5 fps · 00:00:00 / 01:45:54）"
     )
     assert (
         _format_stage1_progress_msg(
@@ -1044,7 +1071,7 @@ def test_format_stage1_progress_msg_variants() -> None:
             span_sec=6354.0,
             has_known_span=True,
         )
-        == "阶段 1/3：检测与初步识别 (00:01:00 / 01:45:54)"
+        == "阶段 1/3：扫描字幕并初步识别文字（5 fps · 00:01:00 / 01:45:54）"
     )
     assert (
         _format_stage1_progress_msg(
@@ -1054,7 +1081,7 @@ def test_format_stage1_progress_msg_variants() -> None:
             span_sec=6354.0,
             has_known_span=True,
         )
-        == "阶段 1/3：检测与初步识别 (01:45:54 / 01:45:54)"
+        == "阶段 1/3：扫描字幕并初步识别文字（5 fps · 01:45:54 / 01:45:54）"
     )
     assert (
         _format_stage1_progress_msg(
@@ -1064,7 +1091,7 @@ def test_format_stage1_progress_msg_variants() -> None:
             span_sec=1.0,
             has_known_span=False,
         )
-        == "阶段 1/3：检测与初步识别 (00:00:10)"
+        == "阶段 1/3：扫描字幕并初步识别文字（5 fps · 00:00:10）"
     )
 
 
@@ -1142,9 +1169,9 @@ def test_stage1_progress_monotonic_under_out_of_order_shards(monkeypatch) -> Non
     scanned_secs: list[int] = []
     for _pct, msg in progress_updates:
         assert "01:19:" not in msg
-        assert msg.startswith("阶段 1/3：检测与初步识别 (")
-        assert msg.endswith("/ 01:45:54)")
-        tc = msg.split("(", 1)[1].split(" /", 1)[0]
+        assert msg.startswith("阶段 1/3：扫描字幕并初步识别文字（5 fps · ")
+        assert msg.endswith("/ 01:45:54）")
+        tc = msg.split(" · ", 1)[1].split(" /", 1)[0]
         hh, mm, ss = (int(part) for part in tc.split(":"))
         sec = hh * 3600 + mm * 60 + ss
         assert sec <= 10
@@ -2034,8 +2061,8 @@ def test_stage3_streaming_phase_shift_narrow_punct_rescue() -> None:
     assert [p for p, _ in updates] == sorted(p for p, _ in updates)
     messages = [m for _, m in updates]
     retry = messages.index("阶段 3/3：复核疑难文字与标点")
-    assert messages[retry - 1] == messages[retry + 1] == "阶段 3/3：多帧融合识别 (图像 2/3)"
-    assert "阶段 3/3：多帧融合识别 (图像 3/3)" in messages
+    assert messages[retry - 1] == messages[retry + 1] == "阶段 3/3：多帧融合识别字幕文字（2/3 张图像）"
+    assert "阶段 3/3：多帧融合识别字幕文字（3/3 张图像）" in messages
     assert spy.calls == [
         (320, [240, 240]),
         (320, [244, 244]),

@@ -45,14 +45,11 @@ def _format_stage1_progress_msg(
     eff_fps = max(0.2, float(sample_fps))
     n_roles = max(1, int(role_count))
     scanned_sec = max(0.0, float(done_items) / (eff_fps * n_roles))
+    duration = _format_progress_tc(scanned_sec)
     if has_known_span:
         safe_span = max(0.0, float(span_sec))
-        clamped_sec = min(safe_span, scanned_sec)
-        return (
-            "阶段 1/3：检测与初步识别 "
-            f"({_format_progress_tc(clamped_sec)} / {_format_progress_tc(safe_span)})"
-        )
-    return f"阶段 1/3：检测与初步识别 ({_format_progress_tc(scanned_sec)})"
+        duration = f"{_format_progress_tc(min(safe_span, scanned_sec))} / {_format_progress_tc(safe_span)}"
+    return f"阶段 1/3：扫描字幕并初步识别文字（{eff_fps:g} fps · {duration}）"
 
 
 class _CombinedStopEvent:

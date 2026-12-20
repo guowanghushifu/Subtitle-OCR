@@ -78,7 +78,7 @@ class SettingsDialog(QtWidgets.QDialog):
         root.addWidget(ff_group)
 
         # OCR group
-        ocr_group = QtWidgets.QGroupBox("OCR 引擎与三阶段识别管线（内置离线 PP-OCRv6，支持中/英/日与双语）")
+        ocr_group = QtWidgets.QGroupBox("字幕识别（内置离线 PP-OCRv6，支持中/英/日与双语）")
         form = QtWidgets.QFormLayout(ocr_group)
         form.setSpacing(8)
 
@@ -116,16 +116,16 @@ class SettingsDialog(QtWidgets.QDialog):
         for fps_opt in STAGE1_SAMPLE_FPS_OPTIONS:
             self.combo_fps.addItem(STAGE1_SAMPLE_FPS_LABELS[fps_opt], fps_opt)
         self.combo_fps.setToolTip(
-            "默认 5 fps，每 200 毫秒检测一次，短暂变化和疑难片段按需补到 10 fps。"
-            "10 fps 每 100 毫秒检测一次，源帧率足够时疑难片段可补到 20 fps。"
+            "阶段 1 在字幕框内扫描文字。默认 5 fps，每 200 毫秒采样一次，"
+            "遇到短暂变化或疑难片段时可补到 10 fps。"
+            "选择 10 fps 后，每 100 毫秒采样一次，源帧率足够时可补到 20 fps。"
         )
-        form.addRow("阶段 1 检测采样帧率：", self.combo_fps)
+        form.addRow("字幕扫描帧率：", self.combo_fps)
 
-        self.chk_refine = QtWidgets.QCheckBox(
-            "启用时间轴校准（精修字幕起止时间与分句）"
-        )
+        self.chk_refine = QtWidgets.QCheckBox("启用字幕时间轴精修")
         self.chk_refine.setToolTip(
-            "阶段 2 在换句前后加密采样，最高 25 fps。阶段 3 结合识别文字复核分句与起止时间。"
+            "阶段 2 在字幕出现、换句和消失时提高采样频率，最高 25 fps。"
+            "阶段 3 结合识别文字复核分句与起止时间。"
         )
         form.addRow(self.chk_refine)
 
@@ -145,14 +145,14 @@ class SettingsDialog(QtWidgets.QDialog):
         self.spin_conf.setToolTip(
             "根据多帧识别结果确定台词，低于该阈值的条目默认不导出。"
         )
-        form.addRow("导出置信度阈值", self.spin_conf)
+        form.addRow("字幕置信度阈值：", self.spin_conf)
 
         self.spin_min_dur = QtWidgets.QDoubleSpinBox()
         self.spin_min_dur.setRange(0.10, 2.00)
         self.spin_min_dur.setSingleStep(0.05)
         self.spin_min_dur.setDecimals(2)
         self.spin_min_dur.setSuffix(" 秒")
-        form.addRow("最短字幕时长过滤：", self.spin_min_dur)
+        form.addRow("最短字幕时长：", self.spin_min_dur)
 
         root.addWidget(ocr_group)
 

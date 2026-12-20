@@ -126,7 +126,7 @@ def test_batch_panel_and_settings_dialog(qapp: QtWidgets.QApplication, tmp_path:
     assert cfg.ocr_settings.similarity_threshold == 0.90
     dlg = SettingsDialog(cfg, active_backend="CoreML MLProgram (Apple GPU)")
     assert not hasattr(dlg, "spin_sim")
-    assert "精修字幕起止时间与分句" in dlg.chk_refine.text()
+    assert dlg.chk_refine.text() == "启用字幕时间轴精修"
     assert "阶段 2" in dlg.chk_refine.toolTip() and "阶段 3" in dlg.chk_refine.toolTip()
     assert dlg.chk_filter_bg.isChecked() is True
     assert dlg.spin_threads.isEnabled() is False
@@ -2484,11 +2484,11 @@ def test_ocr_finished_status_bar_shows_elapsed_minutes_and_seconds(
     win._single_ocr_started_at = 100.0
     now[0] = 165.2
     win._on_single_finished(entries, "CPU")
-    assert win.statusBar().currentMessage() == "识别完成：共提取 2 条字幕，用时 1 分 5 秒"
+    assert win.statusBar().currentMessage() == "识别完成（2 条字幕），用时 1 分 5 秒"
     assert win._single_ocr_started_at is None
 
     win._on_single_finished(entries, "CPU")
-    assert win.statusBar().currentMessage() == "识别完成：共提取 2 条字幕"
+    assert win.statusBar().currentMessage() == "识别完成（2 条字幕）"
 
     win._single_ocr_started_at = 100.0
     win._on_single_cancelled()
@@ -2501,7 +2501,7 @@ def test_ocr_finished_status_bar_shows_elapsed_minutes_and_seconds(
     win._batch_ocr_started_at = 200.0
     now[0] = 330.0
     win._on_batch_finished("CPU")
-    assert win.statusBar().currentMessage() == "批量队列处理完成，用时 2 分 10 秒"
+    assert win.statusBar().currentMessage() == "批量识别完成（成功 0 个，失败 0 个），用时 2 分 10 秒"
     assert win._batch_ocr_started_at is None
 
     win.close()
@@ -2667,6 +2667,7 @@ def test_worker_cleanup_and_post_ocr_session_release(
     qapp.processEvents()
     assert win._single_worker is None
     assert not win.subtitle_table.btn_review.isHidden()
+    assert win.lbl_stage.text() == "识别完成（1 条字幕，另有 1 条待核对）"
     assert win.subtitle_table.entries()[0].text == "字幕"
     assert engine.release_calls == [(0, 0)]
 
@@ -2958,15 +2959,15 @@ def test_per_video_batch_selection_and_safe_publication(qapp, tmp_path, monkeypa
         detected.append(kwargs["video_path"])
         if detected[-1] == sources[-1]:
             return AutoDetectRoiResult(False, reason="no band")
-        kwargs["on_progress"](1.0, "主字幕位置检测完成")
+        kwargs["on_progress"](1.0, "已定位主字幕区域")
         assert win.progress_bar.value() == 10
         return AutoDetectRoiResult(True, rects[2])
 
     def run(self, **kwargs):
         used.append(kwargs["rois"][RoiRole.MAIN])
-        kwargs["on_progress"](0.60, "阶段 2/3：提取高清字幕图像")
+        kwargs["on_progress"](0.60, "阶段 2/3：提取字幕图像")
         assert win.progress_bar.value() == (64 if len(used) == 3 else 60)
-        assert win.lbl_stage.text() == f"[队列 #{len(used)}] 阶段 2/3：提取高清字幕图像"
+        assert win.lbl_stage.text() == f"[队列 #{len(used)}] 阶段 2/3：提取字幕图像"
         return [SubtitleEntry(RoiRole.MAIN, 1, 2, "输出")]
 
     monkeypatch.setattr(worker, "detect_main_subtitle_roi", locate)
@@ -2979,13 +2980,68 @@ def test_per_video_batch_selection_and_safe_publication(qapp, tmp_path, monkeypa
     monkeypatch.setattr(worker.BatchOcrWorker, "start", worker.BatchOcrWorker.run)
     win.start_batch_ocr()
     assert detected == sources[2:] and used == rects
+    assert win.lbl_stage.text() == "批量识别完成（成功 3 个，失败 1 个）"
     assert [it.result_rois[RoiRole.MAIN] for it in panel.items()[:3]] == rects
     assert panel.item_at(3).status == BatchItemStatus.FAILED
+    assert "未检测到主字幕" in panel.item_at(3).error_message
     assert not sources[3].with_suffix(".srt").exists()
     assert (tmp_path / "b.srt").read_text() == "人工校对"
     for i, name in enumerate(["a.srt", "b.ocr.srt", "b.ocr.2.srt"]):
         assert panel.table.item(i, panel.COL_OUTPUT).text() == name
         assert "输出" in (tmp_path / name).read_text()
+    win.close()
+
+
+def test_batch_completion_follows_srt_write_and_counts_only_current_run(qapp, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from subtitle_ocr.models import BatchItemStatus
+    from subtitle_ocr.ui import worker
+
+    monkeypatch.setattr("subtitle_ocr.config.get_app_config_dir", lambda: tmp_path / "cfg")
+    win = MainWindow(check_ffmpeg_on_start=False)
+    panel = win.batch_panel
+    sources = [tmp_path / f"{index}.mp4" for index in range(4)]
+    for path in sources:
+        path.touch()
+    assert panel.add_videos(sources) == 4
+    panel.chk_shared_roi.setChecked(True)
+    panel.update_item_state(0, BatchItemStatus.DONE, 1.0)
+    monkeypatch.setattr(win, "_require_ffmpeg", lambda: tmp_path / "ffmpeg")
+    monkeypatch.setattr(
+        win, "_get_or_init_engine",
+        lambda *_: SimpleNamespace(model_display_name="model", active_backend="CPU"),
+    )
+    monkeypatch.setattr(worker.BatchOcrWorker, "start", worker.BatchOcrWorker.run)
+    original_write = worker.write_batch_srt
+    writes = []
+    progress = []
+    win.progress_bar.valueChanged.connect(progress.append)
+
+    def run(self, **kwargs):
+        kwargs["on_progress"](.99, "阶段 3/3：筛选并生成字幕结果")
+        kwargs["on_progress"](1., "识别完成")
+        if kwargs["video_path"] == sources[-1]:
+            win._batch_worker.cancel()
+        return [SubtitleEntry(RoiRole.MAIN, 1., 2., "输出")]
+
+    def save(entries, path):
+        writes.append((path, win.progress_bar.value(), win.lbl_stage.text()))
+        if path.stem == "2":
+            raise OSError("write failed")
+        return original_write(entries, path)
+
+    monkeypatch.setattr(worker.SubtitleOcrPipeline, "run", run)
+    monkeypatch.setattr(worker, "write_batch_srt", save)
+    win.start_batch_ocr()
+    assert writes == [
+        (sources[i].with_suffix(".srt"), 99, f"[队列 #{i+1}] 正在保存 SRT 字幕文件…")
+        for i in (1, 2)
+    ]
+    assert progress.count(100) == 1
+    assert panel.item_at(1).output_srt_path.is_file()
+    assert panel.item_at(2).status == BatchItemStatus.FAILED
+    assert panel.item_at(3).status == BatchItemStatus.CANCELLED
+    assert win.lbl_stage.text() == "批量识别已取消（完成 1 个，失败 1 个，取消 1 个）"
     win.close()
 
 

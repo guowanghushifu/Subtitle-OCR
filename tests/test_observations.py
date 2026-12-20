@@ -959,10 +959,10 @@ def test_supplement_progress_uses_requested_rate_and_counts_actual_frames(monkey
         None, tmp_path, meta.path, meta, {role: (0, 0, 200, 100)}, OcrSettings(sample_fps=hz),
         0, 2, None, None, lambda p, m: updates.append((p, m)), stats,
     )
-    assert updates[0][1].endswith("(00:00:02 / 00:00:02)")
+    assert updates[0][1] == f"阶段 1/3：扫描字幕并初步识别文字（{hz} fps · 00:00:02 / 00:00:02）"
     assert updates[-2:] == [
-        (0.55, f"阶段 1/3：疑难片段补采 ({2 * hz} fps，0/2)"),
-        (0.59, f"阶段 1/3：疑难片段补采 ({2 * hz} fps，2/2)"),
+        (0.55, f"阶段 1/3：复查疑难片段（{2 * hz} fps · 0/2 个采样点）"),
+        (0.59, f"阶段 1/3：复查疑难片段（{2 * hz} fps · 2/2 个采样点）"),
     ]
 
 

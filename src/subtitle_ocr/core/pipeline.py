@@ -49,7 +49,7 @@ class SubtitleOcrPipeline:
             raise ValueError("必须设置主字幕框（MAIN ROI）")
 
         if on_progress:
-            on_progress(0.0, "阶段 1/3：读取视频信息")
+            on_progress(0.0, "正在读取视频信息…")
         meta = probe_video(video_path, self.ffmpeg_path)
         pixel_rects: dict[RoiRole, tuple[int, int, int, int]] = {
             role: rect.to_pixel_rect(meta.width, meta.height) for role, rect in rois.items()
@@ -58,6 +58,8 @@ class SubtitleOcrPipeline:
         safe_start = max(0.0, float(settings.start_sec))
         safe_end = meta.duration_sec if meta.duration_sec > 0 else None
         if safe_end is not None and safe_start >= safe_end:
+            if on_progress:
+                on_progress(1.0, "识别时段超出视频范围")
             return []
         if settings.end_sec is not None and settings.end_sec > safe_start:
             safe_end = min(safe_end, settings.end_sec) if safe_end else settings.end_sec
@@ -85,7 +87,7 @@ class SubtitleOcrPipeline:
         if estimates is None or cancelled():
             return []
         if on_progress:
-            on_progress(progress.SUPPLEMENT_END, "阶段 1/3：整理字幕片段")
+            on_progress(progress.SUPPLEMENT_END, "阶段 1/3：确定字幕片段与初始时间轴")
         events_by_role = {}
         for role in list(estimates):
             estimate = estimates.pop(role)
@@ -129,6 +131,13 @@ class SubtitleOcrPipeline:
                     ],
                 )
             del estimate, samples
+
+        if cancelled():
+            return []
+        if not any(events_by_role.values()):
+            if on_progress:
+                on_progress(1.0, progress.NO_SUBTITLES)
+            return []
 
         # Stage 2: Coalesced Frame Pull + Changepoint Refinement + Aligned Views
         line_views_by_role, ambiguous_boundaries = event_windows.measure_events(
@@ -174,6 +183,6 @@ class SubtitleOcrPipeline:
                 on_live_entry(entry)
 
         if on_progress:
-            on_progress(1.0, "识别完成")
+            on_progress(1.0, progress.result_summary(len(final_entries), len(self.pending_review)))
 
         return final_entries

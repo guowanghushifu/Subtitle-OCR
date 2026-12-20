@@ -500,7 +500,7 @@ def scan_video(
             + 0.5 / rate
         )
     if on_progress:
-        on_progress(progress.SCAN_END, "阶段 1/3：分析字幕特征与换句位置")
+        on_progress(progress.SCAN_END, "阶段 1/3：分析字幕样式与换句位置")
     estimates = {}
     targets = {}
     target = int(2 * rate)
@@ -600,7 +600,7 @@ def scan_video(
             last_reported = done
             on_progress(
                 progress.fraction(progress.SCAN_END, progress.SUPPLEMENT_END, done, stats.requested),
-                f"阶段 1/3：疑难片段补采 ({target} fps，{done}/{stats.requested})",
+                f"阶段 1/3：复查疑难片段（{target} fps · {done}/{stats.requested} 个采样点）",
             )
 
     report()
