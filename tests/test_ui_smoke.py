@@ -2287,6 +2287,8 @@ def test_auto_detect_main_roi_button_layout_lifecycle_and_flows(
     assert abs(win.player_widget.rois()[RoiRole.MAIN].y - 0.85) < 1e-5
     assert len(info_messages) == 1
     assert info_messages[0][0] == "未检测到主字幕"
+    assert "保留原字幕框" in info_messages[0][1]
+    assert "软字幕" in info_messages[0][1]
 
     # 5) Mutual exclusion & cancellation flow during AutoDetectRoiWorker
     class _DummyEngine:

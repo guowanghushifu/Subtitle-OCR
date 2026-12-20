@@ -8,7 +8,9 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 
+from subtitle_ocr.core import roi_detector
 from subtitle_ocr.core.measurements import BoxVisualStats, DetBox
 from subtitle_ocr.core.ffmpeg import find_ffmpeg
 from subtitle_ocr.core.ocr_engine import OcrEngine
@@ -19,6 +21,7 @@ from subtitle_ocr.core.roi_detector import (
     estimate_main_roi_from_detections,
     plan_sample_timestamps,
 )
+from subtitle_ocr.models import VideoMeta
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
@@ -415,6 +418,79 @@ def test_estimate_no_subtitles_returns_not_detected() -> None:
         for i in range(10)
     ]
     assert estimate_main_roi_from_detections(noisy_frames, timestamps, 20.0).detected is False
+
+
+@pytest.mark.parametrize("start", [0, 46, 92])
+def test_local_text_cannot_establish_main_roi_even_with_dense_sampling(start: int) -> None:
+    times = [float(i) for i in range(100)]
+    frames = [
+        [_make_det_box(.35, .70, .65, .75, tag=f"title-{i}")] if start <= i < start + 8 else []
+        for i in range(100)
+    ]
+    result = estimate_main_roi_from_detections(frames, times, 100)
+    assert not result.detected and result.rect is None
+
+
+def test_two_title_sequences_do_not_outvote_sparse_dialogue() -> None:
+    times = [float(i) for i in range(100)]
+    frames = [
+        [_make_det_box(.25, .86, .75, .91, tag=f"title-{i}")] if i < 8 or i >= 92 else []
+        for i in range(100)
+    ]
+    assert not estimate_main_roi_from_detections(frames, times, 100).detected
+    for i in (23, 42, 79):
+        frames[i].append(_make_det_box(.15, .66, .17 + i / 300, .70, tag=f"cue-{i}"))
+    result = estimate_main_roi_from_detections(frames, times, 100)
+    assert result.detected and result.rect is not None
+    assert result.matched_frames == 3 and result.rect.y == pytest.approx(.66)
+
+
+@pytest.mark.parametrize("columns,rows", [(1, 6), (2, 2)])
+def test_lists_cannot_seed_roi_but_separate_dialogue_on_same_frames_can(
+    columns: int, rows: int
+) -> None:
+    times = [i * 10. for i in range(10)]
+    frames = [
+        [
+            _make_det_box(.30 + .25 * col, .56 + .045 * row,
+                          .45 + .25 * col, .60 + .045 * row, tag=f"{i}-{row}-{col}")
+            for row in range(rows) for col in range(columns)
+        ]
+        for i in range(len(times))
+    ]
+    assert not estimate_main_roi_from_detections(frames, times, 100).detected
+    for i, boxes in enumerate(frames):
+        boxes.append(_make_det_box(.28, .86, .72, .92, tag=f"dialogue-{i}"))
+    result = estimate_main_roi_from_detections(frames, times, 100)
+    assert result.detected and result.rect is not None and result.band_count == 1
+    assert result.rect.y == pytest.approx(.86)
+
+
+def test_auto_roi_requires_readable_evidence_in_separate_periods(monkeypatch) -> None:
+    # A few unrelated boxes line up with two dense sequences. Only the
+    # middle frame can confirm or disprove recurrence within the OCR budget.
+    times = [*range(1, 10), 50, *range(91, 100)]
+    frames = [(t * 2., np.full((480, 960, 3), t, np.uint8)) for t in times]
+    boxes = [[_make_det_box(.35, .80, .65, .88, tag=str(t))] for t in times]
+    monkeypatch.setattr(roi_detector, "_sample_fast_frames", lambda *a, **kw: (frames, len(frames)))
+    monkeypatch.setattr(roi_detector, "_sample_accurate_frames", lambda *a, **kw: frames)
+    monkeypatch.setattr(roi_detector, "_detect_frames_to_full_boxes", lambda *a, **kw: boxes)
+
+    class Engine:
+        readable = False
+
+        def recognize(self, crop, min_confidence):
+            value = int(crop[0, 0, 0])
+            if value == 50 and not self.readable:
+                return "", 0.
+            return f"cue {value}", .99
+
+    engine = Engine()
+    meta = VideoMeta(Path("test.mkv"), 960, 480, 25., 200.)
+    result = detect_main_subtitle_roi(meta.path, Path("ffmpeg"), engine, meta=meta)
+    assert not result.detected and result.rect is None
+    engine.readable = True
+    assert detect_main_subtitle_roi(meta.path, Path("ffmpeg"), engine, meta=meta).detected
 
 
 def test_detect_main_subtitle_roi_e2e_sample_video_and_blank_video(tmp_path: Path) -> None:

@@ -180,7 +180,10 @@ class BatchOcrWorker(QtCore.QThread):
                             self.itemCancelled.emit(idx)
                             continue
                         if not result.detected or result.rect is None:
-                            raise ValueError(f"未能定位主字幕，请指定独立框。{result.reason}")
+                            raise ValueError(
+                                f"未检测到主字幕，已跳过本片。{result.reason}"
+                                "若画面中有硬字幕，可指定独立框后重试。"
+                            )
                         rois = {RoiRole.MAIN: result.rect}
                         offset = 0.1
                     else:

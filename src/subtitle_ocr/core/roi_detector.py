@@ -16,6 +16,7 @@ import cv2
 import numpy as np
 
 from ..models import NormalizedRect, RoiRole, VideoMeta
+from .candidates import _credit_fields
 from .coreml_static import PreparedDetItem, decode_ctc_with_spaces
 from .ffmpeg import (
     build_hdr_to_sdr_lut,
@@ -27,6 +28,7 @@ from .ffmpeg import (
 from .fingerprints import count_distinct_visual_clusters, dedup_boxes_by_visual
 from .line_layout import group_items_into_lines
 from .measurements import DetBox, box_angle_limit, build_det_box, detect_polarity
+from .observations import Reading
 from .ocr_engine import OcrEngine
 from .text_merger import normalize_for_compare
 
@@ -37,6 +39,8 @@ DEFAULT_PASS1_SAMPLES = 64
 SHORT_VIDEO_STREAM_THRESHOLD_SEC = 45.0
 PASS2_TRIGGER_MIN_HITS = 12
 MIN_AUTO_ROI_WIDTH = 0.85
+MAX_SUBTITLE_BANDS = 3
+MAX_VERIFICATION_FRAMES = 6
 
 
 @dataclass(slots=True)
@@ -117,6 +121,63 @@ def _frame_signature(image_bgr: np.ndarray) -> bytes:
     return hashlib.blake2b(image_bgr[::4, ::4].tobytes(), digest_size=8).digest()
 
 
+def _in_text_stack(row: DetBox, rows: list[DetBox]) -> bool:
+    """Find a column of adjacent, similarly sized lines, not unrelated text nearby."""
+    if len(rows) <= MAX_SUBTITLE_BANDS:
+        return False
+    # Count baselines, not words. A separate line above/below the block
+    # (or drawn at a different scale) can still be the dialogue.
+    offsets = [
+        (other.cy - row.cy) / row.bh
+        for other in rows
+        if min(row.bh, other.bh) >= 0.7 * max(row.bh, other.bh)
+        and min(row.x2, other.x2) - max(row.x1, other.x1) >= 0.5 * min(row.bw, other.bw)
+    ]
+    count = 1
+    for direction in (-1, 1):
+        prev = 0.0
+        for offset in sorted(direction * dy for dy in offsets if direction * dy > 0):
+            if offset - prev < 0.5:
+                continue
+            if offset - prev > 2:
+                break
+            prev = offset
+            count += 1
+    return count > MAX_SUBTITLE_BANDS
+
+
+def _has_temporal_support(times: list[float], duration_sec: float) -> bool:
+    """Require recurrence beyond one local sequence, even after denser sampling."""
+    if len(times) < 2:
+        return False
+    # Short extracts can consist of a single scene. On long sources use
+    # separation in video time, independent of pass, sample count and bin edges.
+    first, last = min(times), max(times)
+    if duration_sec <= SHORT_VIDEO_STREAM_THRESHOLD_SEC:
+        return last > first
+    # A title card and a closing roll alone must not support each other.
+    gap = duration_sec / 10
+    return any(first + gap <= t <= last - gap for t in times)
+
+
+def _verification_frames(
+    by_frame: dict[int, DetBox], frames: list[tuple[float, np.ndarray]]
+) -> list[int]:
+    """Spend the existing OCR budget on separated times, not the densest burst."""
+    remaining = sorted(by_frame)
+    if len(remaining) <= MAX_VERIFICATION_FRAMES:
+        return remaining
+    selected = [remaining.pop(0), remaining.pop()]
+    while len(selected) < MAX_VERIFICATION_FRAMES:
+        index = max(
+            remaining,
+            key=lambda i: min(abs(frames[i][0] - frames[j][0]) for j in selected),
+        )
+        selected.append(index)
+        remaining.remove(index)
+    return sorted(selected)
+
+
 def _merge_frame_boxes_into_lines(
     frame_boxes: list[list[DetBox]],
     search_y_start: float,
@@ -140,6 +201,12 @@ def _merge_frame_boxes_into_lines(
             merged_frames.append([])
             continue
 
+        # Detect repeated columns before horizontal merging erases the gaps.
+        # Only exclude the actual cells, never the entire frame.
+        if len(filtered) >= 3:
+            readings = [Reading(b) for b in filtered]
+            fields = _credit_fields([r for r in readings if r.box.box is not None])
+            filtered = [r.box for r in readings if r not in fields]
         items = [(b.x1, b.y1, b.x2, b.y2, b) for b in filtered]
         frame_lines: list[DetBox] = []
         for line in group_items_into_lines(items):
@@ -195,7 +262,7 @@ def _merge_frame_boxes_into_lines(
                         visual=rep.visual,
                     )
                 )
-        merged_frames.append(frame_lines)
+        merged_frames.append([b for b in frame_lines if not _in_text_stack(b, frame_lines)])
     return merged_frames
 
 
@@ -204,7 +271,7 @@ def _append_companion_bands(
     *,
     min_hits: int,
     bands: list[tuple[float, float, list[DetBox]]],
-    max_total_bands: int = 3,
+    max_total_bands: int = MAX_SUBTITLE_BANDS,
     allow_single_cluster_fn: Callable[[dict[int, DetBox], float], bool] | None = None,
 ) -> None:
     """Greedily append vertically adjacent companion bands (bilingual / multi-line wraps)."""
@@ -367,7 +434,9 @@ def estimate_main_roi_from_detections(
             align_bonus = 0.65
 
         hit_ts = [timestamps[fi] for fi in by_frame if 0 <= fi < len(timestamps)]
-        t_span = (max(hit_ts) - min(hit_ts)) / span_sec if len(hit_ts) >= 2 else 0.0
+        if not _has_temporal_support(hit_ts, duration_sec):
+            return None
+        t_span = (max(hit_ts) - min(hit_ts)) / span_sec
         quintiles = len({min(4, max(0, int(5.0 * t / span_sec))) for t in hit_ts})
         temp_factor = 0.55 + 0.55 * min(1.0, t_span / 0.65) + 0.35 * (quintiles / 5.0)
 
@@ -461,7 +530,7 @@ def estimate_main_roi_from_detections(
         return AutoDetectRoiResult(
             detected=False,
             sampled_frames=n_frames,
-            reason="未发现稳定出现的多句横排字幕",
+            reason="未发现能在不同时段稳定复现的主字幕版式。",
         )
 
     scored.sort(key=lambda item: item[0], reverse=True)
@@ -585,7 +654,7 @@ def estimate_main_roi_from_detections(
     )
 
     # Pass B: Alternating multi-line wrapped frames (1-line / 2-line switching)
-    if len(bands) < 3:
+    if len(bands) < MAX_SUBTITLE_BANDS:
         wrap_cands: list[tuple[int, DetBox]] = []
         for fi, fb in enumerate(merged_frames):
             if fi in prim_kept or not fb:
@@ -696,7 +765,7 @@ def _detect_frames_to_full_boxes(
     on_progress: Callable[[float, str], None] | None = None,
     prog_start: float = 0.45,
     prog_end: float = 0.65,
-    prog_msg: str = "正在检测字幕区域...",
+    prog_msg: str = "正在全画面查找主字幕…",
 ) -> list[list[DetBox]]:
     """Run batched detection across sampled search-strip frames and map boxes to full frame."""
     if not frames:
@@ -790,7 +859,7 @@ def _sample_fast_frames(
     on_progress: Callable[[float, str], None] | None = None,
     prog_start: float = 0.05,
     prog_end: float = 0.40,
-    prog_msg: str = "正在抽帧采样...",
+    prog_msg: str = "正在抽取视频画面…",
 ) -> tuple[list[tuple[float, np.ndarray]], int]:
     """Sample frames concurrently via fast keyframe crop and deduplicate identical snaps."""
     if not timestamps:
@@ -900,7 +969,7 @@ def _sample_accurate_frames(
             completed += 1
             if on_progress:
                 pct = prog_start + (prog_end - prog_start) * (completed / float(total))
-                on_progress(pct, "正在精准抽帧采样...")
+                on_progress(pct, "正在按指定时间提取画面…")
 
     if cancel_event is not None and cancel_event.is_set():
         return []
@@ -957,7 +1026,7 @@ def _sample_stream_frames(
         frames.append((ts, img))
         if on_progress:
             pct = prog_start + (prog_end - prog_start) * min(1.0, len(frames) / float(est_total))
-            on_progress(pct, "正在抽帧采样...")
+            on_progress(pct, "正在抽取视频画面…")
         if len(frames) >= max_frames:
             break
 
@@ -1015,7 +1084,7 @@ def detect_main_subtitle_roi(
         return AutoDetectRoiResult(detected=False, reason="已取消")
 
     if on_progress:
-        on_progress(0.02, "正在分析视频并抽样检测主字幕...")
+        on_progress(0.02, "正在读取视频信息…")
 
     if meta is None:
         meta = probe_video(video_path, ffmpeg_path)
@@ -1050,7 +1119,7 @@ def detect_main_subtitle_roi(
             on_progress=on_progress,
             prog_start=0.05,
             prog_end=0.40,
-            prog_msg=f"正在按约 {interval_sec:g}s 间隔抽帧采样...",
+            prog_msg=f"正在抽取视频画面（约每 {interval_sec:g} 秒一帧）",
         )
         if cancel_event is not None and cancel_event.is_set():
             return AutoDetectRoiResult(detected=False, reason="已取消")
@@ -1066,7 +1135,7 @@ def detect_main_subtitle_roi(
                 hdr_lut=hdr_lut,
                 cancel_event=cancel_event,
                 on_progress=on_progress,
-                prog_start=0.10,
+                prog_start=0.40,
                 prog_end=0.45,
             )
     else:
@@ -1105,7 +1174,7 @@ def detect_main_subtitle_roi(
         on_progress=on_progress,
         prog_start=0.45,
         prog_end=0.65,
-        prog_msg="正在检测字幕位置...",
+        prog_msg="正在查找字幕区域…",
     )
     if cancel_event is not None and cancel_event.is_set():
         return AutoDetectRoiResult(detected=False, reason="已取消")
@@ -1114,15 +1183,9 @@ def detect_main_subtitle_roi(
     all_boxes = list(boxes1)
 
     def _verify_band(by_frame: dict[int, DetBox]) -> tuple[bool, list[str]]:
-        keys = sorted(by_frame.keys())
-        if len(keys) > 6:
-            step = (len(keys) - 1) / 5.0
-            keys = [keys[int(round(k * step))] for k in range(6)]
         crops: list[np.ndarray] = []
         times = []
-        for fi in keys:
-            if fi < 0 or fi >= len(all_frames):
-                continue
+        for fi in _verification_frames(by_frame, all_frames):
             times.append(all_frames[fi][0])
             img = all_frames[fi][1]
             b = by_frame[fi]
@@ -1167,7 +1230,9 @@ def detect_main_subtitle_roi(
 
         if _is_counter(valid_texts, valid_times):
             return False, valid_texts
-        if len(valid_texts) < 2:
+        # A stray, unreadable box far from the readable sequence cannot
+        # establish recurrence. Verify timing again on actual OCR evidence.
+        if not _has_temporal_support(valid_times, meta.duration_sec):
             return False, valid_texts
         norm_set = {normalize_for_compare(t) or t.strip().lower() for t in valid_texts}
         if len(norm_set) < 2:
@@ -1175,7 +1240,7 @@ def detect_main_subtitle_roi(
         return True, valid_texts
 
     if on_progress:
-        on_progress(0.66, "正在综合分析字幕位置...")
+        on_progress(0.66, "正在验证主字幕位置…")
 
     result = estimate_main_roi_from_detections(
         all_boxes,
@@ -1203,7 +1268,7 @@ def detect_main_subtitle_roi(
             on_progress=on_progress,
             prog_start=0.68,
             prog_end=0.84,
-            prog_msg="命中字幕较少，正在加密抽帧二次检测...",
+            prog_msg="字幕样本不足，正在增加采样…",
         )
         if cancel_event is not None and cancel_event.is_set():
             return AutoDetectRoiResult(detected=False, reason="已取消")
@@ -1219,7 +1284,7 @@ def detect_main_subtitle_roi(
                 on_progress=on_progress,
                 prog_start=0.84,
                 prog_end=0.95,
-                prog_msg="正在综合加密抽帧结果...",
+                prog_msg="正在重新验证主字幕位置…",
             )
             if cancel_event is not None and cancel_event.is_set():
                 return AutoDetectRoiResult(detected=False, reason="已取消")
@@ -1281,7 +1346,7 @@ def detect_main_subtitle_roi(
             result.sampled_frames = sampled + len(full)
 
     if on_progress:
-        on_progress(1.0, "主字幕位置检测完成" if result.detected else "未检测到主字幕")
+        on_progress(1.0, "已定位主字幕区域" if result.detected else "未检测到稳定的主字幕区域")
 
     return AutoDetectRoiResult(
         detected=result.detected,

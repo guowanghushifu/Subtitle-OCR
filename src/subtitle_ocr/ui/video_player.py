@@ -548,7 +548,7 @@ class VideoPlayerWidget(QtWidgets.QWidget):
         self.btn_auto_detect_roi.setProperty("detecting", False)
         self.btn_auto_detect_roi.setEnabled(False)
         self.btn_auto_detect_roi.setToolTip(
-            "按固定时间间隔自动抽帧检测画面下方的主字幕区域，并自动调整主字幕框位置与安全宽度"
+            "在全片抽帧查找稳定出现的硬字幕，未检测到时保留原字幕框"
         )
         self.btn_subtitle_overlay = QtWidgets.QPushButton("字幕对照")
         self.btn_subtitle_overlay.setObjectName("subtitleOverlayBtn")

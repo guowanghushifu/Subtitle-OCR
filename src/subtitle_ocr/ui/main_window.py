@@ -935,7 +935,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
 
         self.progress_bar.setValue(0)
-        self.lbl_stage.setText("准备自动检测主字幕位置...")
+        self.lbl_stage.setText("正在准备主字幕定位…")
         if not self._is_loaded_engine_current():
             self._refresh_backend_badge(initializing=True)
         self._set_busy_ui(True)
@@ -986,30 +986,24 @@ class MainWindow(QtWidgets.QMainWindow):
             px, py, pw, ph = result.rect.to_pixel_rect(
                 self._current_meta.width, self._current_meta.height
             )
-            line_desc = "双行" if result.band_count >= 2 else "单行"
-            interval_desc = (
-                f"每 {result.sample_interval_sec:g}s"
-                if result.sample_interval_sec > 0
-                else "自动抽帧"
-            )
             self.progress_bar.setValue(100)
             self.lbl_stage.setText(
-                f"主字幕检测完成（{line_desc} · 命中 {result.matched_frames}/{result.sampled_frames} 帧）"
+                f"已定位主字幕区域（抽查 {result.sampled_frames} 帧）"
             )
             self.statusBar().showMessage(
-                f"已自动调整主字幕框（{line_desc}，{interval_desc}采样，命中 "
-                f"{result.matched_frames}/{result.sampled_frames} 帧）："
-                f"X={px}, Y={py}, W={pw}, H={ph}"
+                f"已调整主字幕框（X={px}, Y={py}, W={pw}, H={ph}）"
             )
         else:
             self.progress_bar.setValue(0)
-            self.lbl_stage.setText("未检测到主字幕")
-            self.statusBar().showMessage("未自动检测到主字幕区域，可手动拖框或切换进度后重试")
-            reason = result.reason or "未在画面下方检测到稳定出现的主字幕。"
+            self.lbl_stage.setText("未检测到稳定的主字幕区域")
+            self.statusBar().showMessage("未检测到稳定的主字幕区域，已保留原字幕框")
+            reason = result.reason or "未在画面中检测到稳定出现的主字幕。"
             QtWidgets.QMessageBox.information(
                 self,
                 "未检测到主字幕",
-                f"{reason}\n\n建议手动拖拽调整主字幕框位置。",
+                f"{reason}\n\n已保留原字幕框。请先确认原画面中有硬字幕。"
+                "如果只有可关闭的软字幕，可以直接提取字幕轨。"
+                "\n如需继续，请手动调整字幕框后再开始识别。",
             )
 
     def _on_auto_detect_failed(self, err: str) -> None:
