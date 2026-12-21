@@ -49,3 +49,5 @@ pwsh -File scripts/build_windows.ps1 -Mode onedir
 ## 自动发布
 
 推送 `v*` 标签会触发 [GitHub Actions 发布工作流](../.github/workflows/release.yml)，并行在 macOS arm64 与 Windows x64 上下载 PP-OCRv6 small/medium 模型、构建并自检应用，随后统一将 macOS `.dmg`、Windows 独立 `.exe` 及对应的 `.sha256` 校验文件上传至 GitHub Release。
+
+若仅 Windows 构建失败，工作流仍会发布通过校验的 macOS 安装包。可对同一标签重新运行完整工作流，向已有 Release 补充 Windows 安装包。

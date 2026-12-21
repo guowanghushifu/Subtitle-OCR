@@ -167,21 +167,33 @@ jobs:
 
   publish-release:
     needs: [release-macos-arm64, release-windows-x64]
-    if: startsWith(github.ref, 'refs/tags/')
+    # Keep the macOS release available if only the Windows build fails.
+    if: >-
+      ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') &&
+          needs.release-macos-arm64.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
-      - name: Download all platform artifacts
+      - name: Download macOS artifact
         uses: actions/download-artifact@v4
         with:
+          name: SubtitleOCR-v${{ needs.release-macos-arm64.outputs.app_version }}-macOS-arm64
           path: release-assets
-          merge-multiple: true
 
-      - name: List release assets
-        run: ls -lh release-assets
+      - name: Download Windows artifact
+        if: needs.release-windows-x64.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: SubtitleOCR-v${{ needs.release-windows-x64.outputs.app_version }}-Windows-x64
+          path: release-assets
+
+      - name: Verify release assets
+        working-directory: release-assets
+        run: sha256sum --check *.sha256
 
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
           shopt -s nullglob
