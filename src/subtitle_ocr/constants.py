@@ -158,3 +158,10 @@ MACOS_FALLBACK_BIN_DIRS: tuple[str, ...] = (
     "/usr/local/bin",
     "/opt/local/bin",
 )
+
+WINDOWS_FALLBACK_BIN_DIRS: tuple[str, ...] = (
+    r"C:\ffmpeg\bin",
+    r"C:\Program Files\ffmpeg\bin",
+    r"C:\Program Files (x86)\ffmpeg\bin",
+    r"C:\ProgramData\chocolatey\bin",
+)

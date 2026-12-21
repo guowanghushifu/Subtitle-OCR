@@ -33,15 +33,16 @@ def _make_dummy_executable(path: Path) -> Path:
 
 
 def test_find_ffmpeg_priority_custom_over_app_and_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    custom_ff = _make_dummy_executable(tmp_path / "custom" / "ffmpeg")
+    bin_name = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
+    custom_ff = _make_dummy_executable(tmp_path / "custom" / bin_name)
     app_dir = tmp_path / "app_dir"
-    _make_dummy_executable(app_dir / "ffmpeg")
+    _make_dummy_executable(app_dir / bin_name)
 
     monkeypatch.setattr(sys, "executable", str(app_dir / "python"))
     monkeypatch.chdir(tmp_path)
 
     assert find_ffmpeg(str(custom_ff)) == custom_ff.resolve()
-    assert find_ffmpeg(None) == (app_dir / "ffmpeg").resolve()
+    assert find_ffmpeg(None) == (app_dir / bin_name).resolve()
 
 
 def test_find_ffmpeg_macos_app_sibling_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -623,8 +624,27 @@ def test_stream_roi_frames_sharded_zero_hol_blocking_and_platform_fallback(
     )
     assert [idx for idx, _, _ in ordered_items] == list(range(20))
 
-    # Non-macOS platform falls back cleanly to single-stream
+    # Windows also supports sharded concurrent decoding
     monkeypatch.setattr(sys, "platform", "win32")
+    win_items = list(
+        stream_roi_frames_sharded(
+            video_path=dummy_video,
+            roi_pixel_rects=roi,
+            sample_fps=5.0,
+            ffmpeg_path=dummy_ff,
+            start_sec=0.0,
+            end_sec=4.0,
+            duration_sec=4.0,
+            max_shards=2,
+            ordered=False,
+            min_shard_span_sec=1.5,
+        )
+    )
+    assert sorted(idx for idx, _, _ in win_items) == list(range(20))
+    assert win_items[0][0] >= 10
+
+    # Non-macOS/Windows platform falls back cleanly to single-stream
+    monkeypatch.setattr(sys, "platform", "linux")
     fallback_items = list(
         stream_roi_frames_sharded(
             video_path=dummy_video,
@@ -896,6 +916,42 @@ def test_decode_cannot_publish_a_successful_prefix(mode):
     assert next(stream) == b"123456"
     with pytest.raises(RuntimeError, match="damaged" if mode == "nonzero" else "最后一帧"):
         next(stream)
+
+
+def test_cpu_ocr_preserves_videotoolbox_and_reports_fallback(tmp_path, monkeypatch):
+    from subtitle_ocr.core import adaptive, ffmpeg
+    from subtitle_ocr.models import OcrSettings, VideoMeta
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(adaptive.exposures, "index_video", lambda *a, **kw: None)
+    meta = VideoMeta(tmp_path / "video.mp4", 320, 240, 25, 2)
+    commands = []
+    requests = []
+    hw_args = ffmpeg._hwaccel_args
+
+    def audit(enabled, **kwargs):
+        requests.append(enabled)
+        return hw_args(enabled, **kwargs)
+
+    def decode(cmd, frame_bytes, *_):
+        commands.append(cmd)
+        if "videotoolbox" in cmd:
+            raise RuntimeError("hardware decoder unavailable")
+        yield bytes(frame_bytes)
+
+    def scan(*args, frames, **kwargs):
+        assert list(frames(None))
+        return None
+
+    monkeypatch.setattr(ffmpeg, "_hwaccel_args", audit)
+    monkeypatch.setattr(ffmpeg, "_decoded_frames", decode)
+    monkeypatch.setattr(adaptive.scan, "detect_samples", scan)
+    adaptive.scan_video(
+        None, tmp_path / "ffmpeg", meta.path, meta, {RoiRole.MAIN: (0, 0, 32, 16)},
+        OcrSettings(use_gpu=False, sample_fps=10), 0, 2, None, None, None, adaptive.ScanStats(),
+    )
+    assert requests == [True, False]
+    assert "videotoolbox" in commands[0] and "-hwaccel" not in commands[1]
 
 
 def test_window_retries_from_scratch_then_propagates_failure(tmp_path, monkeypatch):

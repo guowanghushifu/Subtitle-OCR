@@ -1,4 +1,4 @@
-name: Release macOS arm64
+name: Release (macOS arm64 & Windows x64)
 
 on:
   push:
@@ -16,6 +16,9 @@ concurrency:
 jobs:
   release-macos-arm64:
     runs-on: macos-latest
+    outputs:
+      app_version: ${{ steps.version.outputs.app_version }}
+      tag_name: ${{ steps.version.outputs.tag_name }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -38,6 +41,7 @@ jobs:
         run: uv sync --frozen
 
       - name: Resolve release version
+        id: version
         run: |
           PYPROJECT_VERSION="$(uv run --offline python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
           if [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
@@ -52,6 +56,8 @@ jobs:
           fi
           echo "APP_VERSION=${APP_VERSION}" >> "$GITHUB_ENV"
           echo "TAG_NAME=${TAG_NAME}" >> "$GITHUB_ENV"
+          echo "app_version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
           echo "Resolved APP_VERSION=${APP_VERSION}, TAG_NAME=${TAG_NAME}"
 
       - name: Download PP-OCRv6 small and medium models
@@ -72,7 +78,7 @@ jobs:
           ls -lh "$DMG_PATH" "${DMG_PATH}.sha256"
           cat "${DMG_PATH}.sha256"
 
-      - name: Upload workflow artifact
+      - name: Upload macOS workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: SubtitleOCR-v${{ env.APP_VERSION }}-macOS-arm64
@@ -80,21 +86,130 @@ jobs:
             dist/SubtitleOCR-v*-macOS-arm64.dmg
             dist/SubtitleOCR-v*-macOS-arm64.dmg.sha256
 
+  release-windows-x64:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    outputs:
+      app_version: ${{ steps.version.outputs.app_version }}
+      tag_name: ${{ steps.version.outputs.tag_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Windows x64 runner
+        run: |
+          if ($env:PROCESSOR_ARCHITECTURE -ne "AMD64") {
+            Write-Host "::error::Expected AMD64 Windows runner, got $env:PROCESSOR_ARCHITECTURE"
+            exit 1
+          }
+
+      - name: Install uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version-file: .python-version
+
+      - name: Install Python dependencies
+        run: uv sync --frozen
+
+      - name: Resolve release version
+        id: version
+        run: |
+          $PyprojectVersion = (uv run --offline python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])").Trim()
+          if ($env:GITHUB_REF -like "refs/tags/*") {
+            $TagName = $env:GITHUB_REF_NAME
+            $AppVersion = $TagName.TrimStart("v", "V")
+            if ($AppVersion -ne $PyprojectVersion) {
+              Write-Host "::warning::Tag version ($AppVersion) differs from pyproject.toml ($PyprojectVersion); packaging with $AppVersion."
+            }
+          } else {
+            $TagName = ""
+            $AppVersion = $PyprojectVersion
+          }
+          "APP_VERSION=$AppVersion" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TAG_NAME=$TagName" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "app_version=$AppVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag_name=$TagName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved APP_VERSION=$AppVersion, TAG_NAME=$TagName"
+
+      - name: Download PP-OCRv6 small and medium models
+        run: |
+          uv run python scripts/download_models.py --variants small medium --prefer-hf
+          if (-not (Test-Path "assets/models/ppocrv6_small/manifest.json")) { throw "Missing small model manifest" }
+          if (-not (Test-Path "assets/models/ppocrv6_medium/manifest.json")) { throw "Missing medium model manifest" }
+
+      - name: Build Windows x64 standalone EXE and run self-check
+        run: pwsh -File scripts/build_windows.ps1 -SkipSync
+
+      - name: Verify standalone EXE and SHA-256 checksum
+        run: |
+          $ExeName = "SubtitleOCR-v$($env:APP_VERSION)-Windows-x64.exe"
+          $ExePath = Join-Path "dist" $ExeName
+          $ShaPath = "$ExePath.sha256"
+          if (-not (Test-Path $ExePath) -or (Get-Item $ExePath).Length -le 0) {
+            throw "Expected standalone EXE missing or empty: $ExePath"
+          }
+          if (-not (Test-Path $ShaPath) -or (Get-Item $ShaPath).Length -le 0) {
+            throw "Expected SHA-256 file missing or empty: $ShaPath"
+          }
+          Get-Item $ExePath, $ShaPath | Format-Table Name, Length
+          Get-Content $ShaPath
+
+      - name: Upload Windows workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SubtitleOCR-v${{ env.APP_VERSION }}-Windows-x64
+          path: |
+            dist/SubtitleOCR-v*-Windows-x64.exe
+            dist/SubtitleOCR-v*-Windows-x64.exe.sha256
+
+  publish-release:
+    needs: [release-macos-arm64, release-windows-x64]
+    # Keep the macOS release available if only the Windows build fails.
+    if: >-
+      ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') &&
+          needs.release-macos-arm64.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download macOS artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: SubtitleOCR-v${{ needs.release-macos-arm64.outputs.app_version }}-macOS-arm64
+          path: release-assets
+
+      - name: Download Windows artifact
+        if: needs.release-windows-x64.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: SubtitleOCR-v${{ needs.release-windows-x64.outputs.app_version }}-Windows-x64
+          path: release-assets
+
+      - name: Verify release assets
+        working-directory: release-assets
+        run: sha256sum --check *.sha256
+
       - name: Create or update GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
         run: |
-          DMG_FILE="dist/SubtitleOCR-v${APP_VERSION}-macOS-arm64.dmg"
-          SHA_FILE="${DMG_FILE}.sha256"
+          shopt -s nullglob
+          ASSETS=(release-assets/*)
+          if (( ${#ASSETS[@]} == 0 )); then
+            echo "::error::No release assets found in release-assets/"
+            exit 1
+          fi
           PRE_FLAG=()
           if [[ "$TAG_NAME" == *-* ]]; then
             PRE_FLAG+=(--prerelease)
           fi
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            gh release upload "$TAG_NAME" "$DMG_FILE" "$SHA_FILE" --clobber
+            gh release upload "$TAG_NAME" "${ASSETS[@]}" --clobber
           else
-            gh release create "$TAG_NAME" "$DMG_FILE" "$SHA_FILE" \
+            gh release create "$TAG_NAME" "${ASSETS[@]}" \
               --title "SubtitleOCR ${TAG_NAME}" \
               --generate-notes \
               "${PRE_FLAG[@]}"

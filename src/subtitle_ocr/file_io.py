@@ -10,7 +10,9 @@ from tempfile import NamedTemporaryFile
 
 def write_text_atomic(path: Path, content: str, *, overwrite: bool = True) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+    tmp = NamedTemporaryFile(
+        mode="w", encoding="utf-8", newline="\n", dir=path.parent, delete=False
+    )
     source = Path(tmp.name)
     try:
         with tmp:
@@ -25,7 +27,7 @@ def write_text_atomic(path: Path, content: str, *, overwrite: bool = True) -> Pa
                 if exc.errno not in {errno.ENOSYS, errno.ENOTSUP, errno.EPERM, errno.EINVAL}:
                     raise
                 # FAT/exFAT shares cannot link. Keep exclusive creation there.
-                with path.open("x", encoding="utf-8") as out:
+                with path.open("x", encoding="utf-8", newline="\n") as out:
                     out.write(content)
         return path
     finally:

@@ -29,6 +29,10 @@ JP_FONT_CANDIDATES = [
     "/System/Library/Fonts/Hiragino Sans GB.ttc",
     "/System/Library/Fonts/ヒラギノ角ゴシック W6.ttc",
     "/System/Library/Fonts/STHeiti Medium.ttc",
+    "C:/Windows/Fonts/msyh.ttc",
+    "C:/Windows/Fonts/YuGothM.ttc",
+    "C:/Windows/Fonts/meiryo.ttc",
+    "C:/Windows/Fonts/msgothic.ttc",
 ]
 
 
@@ -271,8 +275,8 @@ def test_cpu_decoupled_det_methods_thread_safe_and_fallback_mask(
 
 def test_gpu_configured_engine_interface() -> None:
     engine = OcrEngine(use_gpu=True, model_variant="small")
-    assert engine.supports_async_gpu_pipeline == (engine._static_coreml is not None)
-    expected_workers = engine._static_coreml.num_gpu_workers if engine._static_coreml else 1
+    assert engine.supports_async_gpu_pipeline == (engine._gpu_runner is not None)
+    expected_workers = engine._gpu_runner.num_gpu_workers if engine._gpu_runner else 1
     assert engine.det_gpu_workers == expected_workers
     assert len(engine.character_list) > 10000
 

@@ -16,6 +16,7 @@ from .coreml_static import (
     PreparedDetItem,
 )
 from .ffmpeg import (
+    ocr_decode_options,
     stream_roi_frames_sharded,
 )
 from .first_read import Line, read_stream
@@ -182,6 +183,8 @@ def detect_samples(
             raw_records_by_role[role].append(rec)
             done_items += 1
 
+    hw_kwargs = ocr_decode_options(settings.use_gpu, settings.gpu_device_id)
+
     def _decode_worker() -> None:
         try:
             stream = (
@@ -198,6 +201,7 @@ def detect_samples(
                     cancel_event=stream_cancel,
                     hdr_lut=hdr_lut,
                     ordered=False,
+                    **hw_kwargs,
                 )
             )
             for global_idx, ts, role_frames in stream:

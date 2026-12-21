@@ -20,6 +20,7 @@ from .coreml_static import (
 from .ffmpeg import (
     extract_single_frame,
     extract_window_frames,
+    ocr_decode_options,
 )
 from .foreground import separate
 from .line_layout import group_items_into_lines
@@ -40,6 +41,7 @@ from .visual_tracker import (
     score_gradients_against_template,
     score_window_against_template,
 )
+from .win_gpu import get_total_ram_bytes
 
 ProgressCallback = Callable[[float, str], None]
 
@@ -69,23 +71,15 @@ def _select_nearest_frame_index(
 
 def _resolve_stage2_max_kept_bytes() -> int:
     """Scale Stage 2 per-chunk kept frame budget with physical RAM."""
-    try:
-        total_ram = int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_PHYS_PAGES"))
-        if total_ram >= 16 * 1024 * 1024 * 1024:
-            return 384 * 1024 * 1024
-    except (AttributeError, OSError, ValueError):
-        pass
+    if get_total_ram_bytes() >= 16 * 1024 * 1024 * 1024:
+        return 384 * 1024 * 1024
     return 192 * 1024 * 1024
 
 
 def _resolve_stage2_max_pending_bytes() -> int:
     """Cap Stage 2 pending raw-frame compute bytes according to physical RAM."""
-    try:
-        total_ram = int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_PHYS_PAGES"))
-        if total_ram >= 16 * 1024 * 1024 * 1024:
-            return 512 * 1024 * 1024
-    except (AttributeError, OSError, ValueError):
-        pass
+    if get_total_ram_bytes() >= 16 * 1024 * 1024 * 1024:
+        return 512 * 1024 * 1024
     return 256 * 1024 * 1024
 
 
@@ -595,6 +589,8 @@ def measure_events(
             on_progress(progress.STAGE2_START, "未发现可识别的字幕片段")
         return line_views_by_role, []
 
+    hw_kwargs = ocr_decode_options(settings.use_gpu, settings.gpu_device_id)
+
     action = "提取字幕图像并精修起止时间" if settings.enable_boundary_refine else "提取字幕图像"
     done_work = 0
     step_sec = 1.0 / max(0.2, float(settings.sample_fps))
@@ -662,6 +658,7 @@ def measure_events(
                 ffmpeg_path=ffmpeg_path,
                 crop_rect=crop_rect,
                 hdr_lut=hdr_lut,
+                **hw_kwargs,
             )
             if fallback is not None:
                 frames_for_ev = [fallback]
@@ -981,6 +978,7 @@ def measure_events(
                     max_fps=_STAGE2_MAX_FPS,
                     hdr_lut=hdr_lut,
                     keep_ranges=ch.keep_ranges,
+                    **hw_kwargs,
                 )
                 in_flight_fetches[fut] = (role, c_idx, ch)
 

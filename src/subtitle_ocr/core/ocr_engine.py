@@ -1,4 +1,4 @@
-"""Offline RapidOCR (PP-OCRv6 small/medium) wrapper with static Apple GPU CoreML & CPU fallback."""
+"""Offline RapidOCR (PP-OCRv6 small/medium) wrapper with Apple GPU CoreML, Windows DirectML & CPU fallback."""
 
 from __future__ import annotations
 
@@ -42,8 +42,10 @@ from .coreml_static import (
 )
 from .coreml_static import postprocess_det_map as _postprocess_det_map
 from .coreml_static import prepare_det_item as _prepare_det_item
+from .directml_static import DirectMLRunner
 from .line_layout import render_lines
 from .measurements import BoxVisualStats, extract_box_visual_stats
+from .win_gpu import GPU_DEVICE_AUTO, GpuAdapterInfo, resolve_windows_gpu_order
 
 _logger = logging.getLogger(__name__)
 
@@ -83,56 +85,68 @@ class OcrEngine:
         model_variant: str = DEFAULT_OCR_MODEL_VARIANT,
         cpu_threads: int = 0,
         model_dir: Path | None = None,
+        gpu_device_id: int = GPU_DEVICE_AUTO,
     ) -> None:
         variant = model_variant if model_variant in OCR_MODEL_VARIANTS else DEFAULT_OCR_MODEL_VARIANT
         self.model_variant = variant
         self.model_display_name = MODEL_VARIANT_SHORT_LABELS[variant]
         self.model_dir = model_dir or get_bundled_model_dir(variant)
         self.requested_gpu = bool(use_gpu)
+        self.requested_gpu_device_id = int(gpu_device_id)
         self.requested_cpu_threads = int(cpu_threads)
         self.resolved_cpu_threads = resolve_cpu_threads(cpu_threads)
         self.active_backend = f"CPU ({self.resolved_cpu_threads}线程)"
+        self.active_gpu_adapter: GpuAdapterInfo | None = None
         self.fallback_reason: str | None = None
 
         self._det_path, self._rec_path, self._dict_path = self._resolve_model_files()
         self._static_coreml: StaticCoreMLRunner | None = None
+        self._directml_runner: DirectMLRunner | None = None
         self._engine: RapidOCR | None = None
         self._cpu_lock = threading.Lock()
         self._db_local = threading.local()
         self._init_backend()
 
     @property
+    def _gpu_runner(self) -> StaticCoreMLRunner | DirectMLRunner | None:
+        return self._static_coreml or self._directml_runner
+
+    @property
     def supports_async_gpu_pipeline(self) -> bool:
-        """Return True when batched static CoreML runner can run 3-stage async GPU pipeline."""
-        return self._static_coreml is not None
+        """Return True when batched GPU runner (CoreML or DirectML) can run async pipeline."""
+        return self._gpu_runner is not None
 
     @property
     def det_gpu_workers(self) -> int:
         """Return number of concurrent detection workers for active backend."""
-        if self._static_coreml is not None:
-            return self._static_coreml.num_gpu_workers
+        runner = self._gpu_runner
+        if runner is not None:
+            return runner.num_gpu_workers
         return 1
 
     @property
     def character_list(self) -> list[str]:
         """Return CTC character vocabulary for active OCR backend."""
-        if self._static_coreml is not None:
-            return self._static_coreml.character_list
+        runner = self._gpu_runner
+        if runner is not None:
+            return runner.character_list
         assert self._engine is not None
         return list(self._engine._load_rec_model().postprocess_op.character)
 
     @property
     def preferred_batch_size(self) -> int:
         """Return preferred OCR frame batch size for current backend."""
-        if self._static_coreml is not None:
-            return self._static_coreml.batch_size
+        runner = self._gpu_runner
+        if runner is not None:
+            return runner.batch_size
         return 1
 
     @property
     def cached_rec_buckets(self) -> list[int]:
         """Return currently cached recognition width buckets ordered LRU to MRU."""
-        if self._static_coreml is not None:
-            return self._static_coreml.cached_rec_buckets
+        runner = self._gpu_runner
+        if runner is not None:
+            return runner.cached_rec_buckets
         return []
 
     def _get_cpu_db_post(self) -> Any:
@@ -144,27 +158,31 @@ class OcrEngine:
 
     def prepare_det_item(self, image_bgr: np.ndarray) -> PreparedDetItem | None:
         """Prepare a BGR ROI image for batched static detection inference."""
-        if self._static_coreml is not None:
-            return self._static_coreml.prepare_det_item(image_bgr)
+        runner = self._gpu_runner
+        if runner is not None:
+            return runner.prepare_det_item(image_bgr)
         return _prepare_det_item(image_bgr)
 
     def det_batch_size_for_bucket(self, bucket_h: int, bucket_w: int) -> int:
         """Return detection batch size for a given ``(bucket_h, bucket_w)``."""
-        if self._static_coreml is not None:
-            return self._static_coreml.det_batch_size_for_bucket(bucket_h, bucket_w)
+        runner = self._gpu_runner
+        if runner is not None:
+            return runner.det_batch_size_for_bucket(bucket_h, bucket_w)
         return 1
 
     def rec_batch_size_for_bucket(self, bucket_w: int) -> int:
         """Return recognition batch size for ``bucket_w`` on active backend."""
-        if self._static_coreml is not None:
-            return self._static_coreml.rec_batch_size_for_bucket(bucket_w)
+        runner = self._gpu_runner
+        if runner is not None:
+            return runner.rec_batch_size_for_bucket(bucket_w)
         assert self._engine is not None
         return max(1, int(self._engine._load_rec_model().rec_batch_num))
 
     def release_cached_sessions(self, *, keep_rec: int = 0, keep_det: int = 0) -> int:
-        """Release idle cached CoreML Det/Rec sessions to reclaim memory."""
-        if self._static_coreml is not None:
-            return self._static_coreml.release_cached_sessions(
+        """Release idle cached GPU Det/Rec sessions to reclaim RAM/VRAM."""
+        runner = self._gpu_runner
+        if runner is not None:
+            return runner.release_cached_sessions(
                 keep_rec=keep_rec, keep_det=keep_det
             )
         return 0
@@ -177,8 +195,9 @@ class OcrEngine:
         worker_idx: int = 0,
     ) -> np.ndarray:
         """Run detection model forward pass on a BCHW float32 tensor without CPU postprocessing."""
-        if self._static_coreml is not None:
-            return self._static_coreml.run_det_tensor(
+        runner = self._gpu_runner
+        if runner is not None:
+            return runner.run_det_tensor(
                 bucket_h, bucket_w, batch_tensor, worker_idx=worker_idx
             )
         if batch_tensor is None or len(batch_tensor) == 0:
@@ -199,8 +218,9 @@ class OcrEngine:
         lightweight: bool = False,
     ) -> DetPostResult:
         """Run thread-safe DBNet postprocessing and downsampled prob-map generation."""
-        if self._static_coreml is not None:
-            return self._static_coreml.postprocess_det_map(
+        runner = self._gpu_runner
+        if runner is not None:
+            return runner.postprocess_det_map(
                 pred_single, item, prob_map_size=prob_map_size, lightweight=lightweight
             )
         return _postprocess_det_map(
@@ -246,6 +266,17 @@ class OcrEngine:
             bt = np.zeros((bs, 3, item.bucket_h, item.bucket_w), dtype=np.float32)
             bt[0] = item.tensor_chw
             pred = self.run_det_tensor(item.bucket_h, item.bucket_w, bt, worker_idx=0)
+            return self.postprocess_det_map(
+                pred[0:1], item, prob_map_size=(pm_h, pm_w), lightweight=lightweight
+            )
+
+        if self._directml_runner is not None:
+            pred = self.run_det_tensor(
+                item.bucket_h,
+                item.bucket_w,
+                item.tensor_chw[np.newaxis, ...],
+                worker_idx=0,
+            )
             return self.postprocess_det_map(
                 pred[0:1], item, prob_map_size=(pm_h, pm_w), lightweight=lightweight
             )
@@ -356,8 +387,9 @@ class OcrEngine:
         self, bucket_w: int, crops_bgr: Iterable[np.ndarray]
     ) -> Iterator[list[RecProbOutput]]:
         """Stream crops sharing ``bucket_w`` through bounded mini-batches."""
-        if self._static_coreml is not None:
-            yield from self._static_coreml.iter_rec_probs_bucket(bucket_w, crops_bgr)
+        runner = self._gpu_runner
+        if runner is not None:
+            yield from runner.iter_rec_probs_bucket(bucket_w, crops_bgr)
             return
 
         assert self._engine is not None
@@ -415,8 +447,9 @@ class OcrEngine:
         """Run bucketed batched recognition returning decoded ``(text, conf)`` without retaining logits."""
         if not crops_bgr:
             return []
-        if self._static_coreml is not None:
-            return self._static_coreml.run_rec_texts_batch(crops_bgr)
+        runner = self._gpu_runner
+        if runner is not None:
+            return runner.run_rec_texts_batch(crops_bgr)
 
         assert self._engine is not None
         rec_model = self._engine._load_rec_model()
@@ -443,8 +476,9 @@ class OcrEngine:
         if not crops_bgr:
             return []
 
-        if self._static_coreml is not None:
-            return self._static_coreml.run_rec_probs_batch(crops_bgr)
+        runner = self._gpu_runner
+        if runner is not None:
+            return runner.run_rec_probs_batch(crops_bgr)
 
         assert self._engine is not None
         rec_model = self._engine._load_rec_model()
@@ -575,14 +609,45 @@ class OcrEngine:
             return
 
         if self.requested_gpu and sys.platform == "win32":
-            try:
-                self._engine, self.active_backend = self._create_cpu_or_dml_rapidocr(enable_dml=True)
-                return
-            except Exception as exc:
-                self.fallback_reason = str(exc)
+            adapters = resolve_windows_gpu_order(preferred_device_id=self.requested_gpu_device_id)
+            candidates: list[tuple[int, GpuAdapterInfo | None]] = [
+                (adapter.device_id, adapter) for adapter in adapters
+            ]
+            if not candidates and self.requested_gpu_device_id >= 0:
+                candidates.append((self.requested_gpu_device_id, None))
+
+            if not candidates:
+                self.fallback_reason = "未检测到可用的硬件 GPU"
                 self._engine, _ = self._create_cpu_or_dml_rapidocr(enable_dml=False)
-                self.active_backend = f"CPU ({self.resolved_cpu_threads}线程，GPU回退)"
+                self.active_backend = f"CPU ({self.resolved_cpu_threads}线程，GPU不可用已回退)"
                 return
+
+            last_exc: Exception | None = None
+            for dev_id, adapter in candidates:
+                try:
+                    self._directml_runner = DirectMLRunner(
+                        det_path=self._det_path,
+                        rec_path=self._rec_path,
+                        model_variant=self.model_variant,
+                        dict_path=self._dict_path,
+                        device_id=dev_id,
+                        adapter=adapter,
+                    )
+                    self.active_gpu_adapter = adapter
+                    if adapter is not None:
+                        self.active_backend = f"DirectML ({adapter.name})"
+                    else:
+                        self.active_backend = f"DirectML (GPU {dev_id})"
+                    return
+                except Exception as exc:
+                    last_exc = exc
+                    self._directml_runner = None
+                    self.active_gpu_adapter = None
+
+            self.fallback_reason = str(last_exc) if last_exc is not None else "DirectML 初始化失败"
+            self._engine, _ = self._create_cpu_or_dml_rapidocr(enable_dml=False)
+            self.active_backend = f"CPU ({self.resolved_cpu_threads}线程，GPU回退)"
+            return
 
         self._engine, self.active_backend = self._create_cpu_or_dml_rapidocr(enable_dml=False)
 
@@ -666,8 +731,9 @@ class OcrEngine:
         if image_bgr is None or image_bgr.size == 0:
             return "", 0.0
 
-        if self._static_coreml is not None:
-            boxes, txts, scores = self._static_coreml.run(image_bgr)
+        runner = self._gpu_runner
+        if runner is not None:
+            boxes, txts, scores = runner.run(image_bgr)
             if boxes is None or not txts or not scores:
                 return "", 0.0
             return group_boxes_reading_order(
@@ -686,8 +752,9 @@ class OcrEngine:
         if not images_bgr:
             return []
 
-        if self._static_coreml is not None:
-            batch_out = self._static_coreml.run_batch(images_bgr)
+        runner = self._gpu_runner
+        if runner is not None:
+            batch_out = runner.run_batch(images_bgr)
             results: list[tuple[str, float]] = []
             for boxes, txts, scores in batch_out:
                 if boxes is None or not txts or not scores:

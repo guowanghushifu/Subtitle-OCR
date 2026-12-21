@@ -22,6 +22,7 @@ from .ffmpeg import (
     build_hdr_to_sdr_lut,
     extract_fast_keyframe_crop,
     extract_single_frame,
+    ocr_decode_options,
     probe_video,
     stream_roi_frames,
 )
@@ -928,6 +929,8 @@ def _sample_accurate_frames(
     on_progress: Callable[[float, str], None] | None = None,
     prog_start: float = 0.05,
     prog_end: float = 0.40,
+    use_hwaccel: bool = True,
+    gpu_device_id: int = -1,
 ) -> list[tuple[float, np.ndarray]]:
     """Accurate single-frame extraction fallback when keyframe-only sampling returns too few frames."""
     if not timestamps:
@@ -939,6 +942,11 @@ def _sample_accurate_frames(
     raw_by_idx: dict[int, np.ndarray | None] = {}
     total = len(timestamps)
     completed = 0
+    hw_kwargs: dict[str, Any] = {}
+    if not use_hwaccel:
+        hw_kwargs["use_hwaccel"] = False
+    if gpu_device_id >= 0:
+        hw_kwargs["gpu_device_id"] = gpu_device_id
 
     with ThreadPoolExecutor(max_workers=max(1, max_workers)) as ex:
         fut_to_idx = {
@@ -950,6 +958,7 @@ def _sample_accurate_frames(
                 None,
                 crop_rect,
                 hdr_lut,
+                **hw_kwargs,
             ): idx
             for idx, ts in enumerate(timestamps)
         }
@@ -993,6 +1002,8 @@ def _sample_stream_frames(
     on_progress: Callable[[float, str], None] | None = None,
     prog_start: float = 0.05,
     prog_end: float = 0.40,
+    use_hwaccel: bool = True,
+    gpu_device_id: int = -1,
 ) -> tuple[list[tuple[float, np.ndarray]], float]:
     """Single-pass streaming frame sampler for short or unknown-duration videos."""
     sample_fps = min(
@@ -1010,6 +1021,11 @@ def _sample_stream_frames(
         1,
         min(max_frames, int(round((duration_sec if duration_sec > 0.0 else 20.0) * sample_fps))),
     )
+    hw_kwargs: dict[str, Any] = {}
+    if not use_hwaccel:
+        hw_kwargs["use_hwaccel"] = False
+    if gpu_device_id >= 0:
+        hw_kwargs["gpu_device_id"] = gpu_device_id
     for ts, role_map in stream_roi_frames(
         video_path=video_path,
         roi_pixel_rects={RoiRole.MAIN: crop_rect},
@@ -1017,6 +1033,7 @@ def _sample_stream_frames(
         ffmpeg_path=ffmpeg_path,
         cancel_event=cancel_event,
         hdr_lut=hdr_lut,
+        **hw_kwargs,
     ):
         if cancel_event is not None and cancel_event.is_set():
             break
@@ -1105,6 +1122,11 @@ def detect_main_subtitle_roi(
         and bool(ts1)
     )
 
+    hw_kwargs = ocr_decode_options(
+        getattr(ocr_engine, "requested_gpu", True),
+        getattr(ocr_engine, "requested_gpu_device_id", -1),
+    )
+
     seen_sigs: set[bytes] = set()
     if use_fast_keyframe:
         frames1, _ = _sample_fast_frames(
@@ -1137,6 +1159,7 @@ def detect_main_subtitle_roi(
                 on_progress=on_progress,
                 prog_start=0.40,
                 prog_end=0.45,
+                **hw_kwargs,
             )
     else:
         frames1, stream_interval = _sample_stream_frames(
@@ -1150,6 +1173,7 @@ def detect_main_subtitle_roi(
             on_progress=on_progress,
             prog_start=0.05,
             prog_end=0.45,
+            **hw_kwargs,
         )
         interval_sec = stream_interval
 
@@ -1314,6 +1338,7 @@ def detect_main_subtitle_roi(
             video_path, ffmpeg_path, times, crop_rect=(0, 0, meta.width, meta.height),
             output_size=(out_w, max(16, round(meta.height * scale))), hdr_lut=hdr_lut,
             cancel_event=cancel_event, on_progress=on_progress, prog_start=.95, prog_end=.97,
+            **hw_kwargs,
         )
         if cancel_event is not None and cancel_event.is_set():
             return AutoDetectRoiResult(detected=False, reason="已取消")

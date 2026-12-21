@@ -12,7 +12,8 @@ from pathlib import Path
 import pytest
 from PySide6 import QtCore, QtGui, QtMultimedia, QtWidgets
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+if sys.platform != "win32":
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from subtitle_ocr import __version__  # noqa: E402
 from subtitle_ocr.config import (  # noqa: E402

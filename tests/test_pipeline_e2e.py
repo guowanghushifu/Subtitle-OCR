@@ -192,12 +192,19 @@ def test_stage2_coalesced_batched_boundary_refinement_accuracy(tmp_path: Path) -
         (1.60, 1.95, "好的"),
         (2.40, 3.80, "今天天气真好 我们去公园吧"),
     ]
-    font_path = "/System/Library/Fonts/STHeiti Medium.ttc"
-    font = (
-        ImageFont.truetype(font_path, 42)
-        if Path(font_path).exists()
-        else ImageFont.load_default()
+    font_path = next(
+        (
+            p
+            for p in (
+                "/System/Library/Fonts/STHeiti Medium.ttc",
+                "C:/Windows/Fonts/msyh.ttc",
+                "C:/Windows/Fonts/simhei.ttf",
+            )
+            if Path(p).exists()
+        ),
+        None,
     )
+    font = ImageFont.truetype(font_path, 42) if font_path is not None else ImageFont.load_default()
 
     mp4_path = tmp_path / "dense_short_cues.mp4"
     width, height, fps, total_sec = 1280, 720, 25, 4.5
@@ -269,17 +276,20 @@ def test_pipeline_filters_high_confidence_background_sign_text(tmp_path: Path) -
     ff = find_ffmpeg()
     assert ff is not None
 
-    font_path = "/System/Library/Fonts/STHeiti Medium.ttc"
-    main_font = (
-        ImageFont.truetype(font_path, 40)
-        if Path(font_path).exists()
-        else ImageFont.load_default()
+    font_path = next(
+        (
+            p
+            for p in (
+                "/System/Library/Fonts/STHeiti Medium.ttc",
+                "C:/Windows/Fonts/msyh.ttc",
+                "C:/Windows/Fonts/simhei.ttf",
+            )
+            if Path(p).exists()
+        ),
+        None,
     )
-    sign_font = (
-        ImageFont.truetype(font_path, 22)
-        if Path(font_path).exists()
-        else ImageFont.load_default()
-    )
+    main_font = ImageFont.truetype(font_path, 40) if font_path is not None else ImageFont.load_default()
+    sign_font = ImageFont.truetype(font_path, 22) if font_path is not None else ImageFont.load_default()
 
     cues = [
         (0.40, 1.40, "今天天气不错"),
@@ -375,22 +385,21 @@ def test_pipeline_bilingual_white_cn_yellow_en_filters_background_signs(tmp_path
     ff = find_ffmpeg()
     assert ff is not None
 
-    font_path = "/System/Library/Fonts/STHeiti Medium.ttc"
-    cn_font = (
-        ImageFont.truetype(font_path, 36)
-        if Path(font_path).exists()
-        else ImageFont.load_default()
+    font_path = next(
+        (
+            p
+            for p in (
+                "/System/Library/Fonts/STHeiti Medium.ttc",
+                "C:/Windows/Fonts/msyh.ttc",
+                "C:/Windows/Fonts/simhei.ttf",
+            )
+            if Path(p).exists()
+        ),
+        None,
     )
-    en_font = (
-        ImageFont.truetype(font_path, 26)
-        if Path(font_path).exists()
-        else ImageFont.load_default()
-    )
-    sign_font = (
-        ImageFont.truetype(font_path, 22)
-        if Path(font_path).exists()
-        else ImageFont.load_default()
-    )
+    cn_font = ImageFont.truetype(font_path, 36) if font_path is not None else ImageFont.load_default()
+    en_font = ImageFont.truetype(font_path, 26) if font_path is not None else ImageFont.load_default()
+    sign_font = ImageFont.truetype(font_path, 22) if font_path is not None else ImageFont.load_default()
 
     cues = [
         (0.40, 1.40, "今天天气不错", "Nice weather today"),
@@ -579,12 +588,19 @@ def test_pipeline_moving_bg_low_contrast_variant_jitter_stays_merged(tmp_path: P
     ff = find_ffmpeg()
     assert ff is not None
 
-    font_path = "/System/Library/Fonts/STHeiti Medium.ttc"
-    font = (
-        ImageFont.truetype(font_path, 40)
-        if Path(font_path).exists()
-        else ImageFont.load_default()
+    font_path = next(
+        (
+            p
+            for p in (
+                "/System/Library/Fonts/STHeiti Medium.ttc",
+                "C:/Windows/Fonts/msyh.ttc",
+                "C:/Windows/Fonts/simhei.ttf",
+            )
+            if Path(p).exists()
+        ),
+        None,
     )
+    font = ImageFont.truetype(font_path, 40) if font_path is not None else ImageFont.load_default()
 
     mp4_path = tmp_path / "moving_bg_variant_merge.mp4"
     width, height, fps, total_sec = 1280, 720, 25, 4.0
@@ -669,6 +685,8 @@ def test_pipeline_japanese_horizontal_and_cn_jp_bilingual_e2e(tmp_path: Path) ->
                 "/System/Library/Fonts/Hiragino Sans GB.ttc",
                 "/System/Library/Fonts/ヒラギノ角ゴシック W6.ttc",
                 "/System/Library/Fonts/STHeiti Medium.ttc",
+                "C:/Windows/Fonts/msyh.ttc",
+                "C:/Windows/Fonts/YuGothM.ttc",
             )
             if Path(p).exists()
         ),
@@ -784,12 +802,19 @@ def test_pipeline_cpu_fallback_e2e(tmp_path: Path) -> None:
     ff = find_ffmpeg()
     assert ff is not None
 
-    font_path = "/System/Library/Fonts/STHeiti Medium.ttc"
-    font = (
-        ImageFont.truetype(font_path, 40)
-        if Path(font_path).exists()
-        else ImageFont.load_default()
+    font_path = next(
+        (
+            p
+            for p in (
+                "/System/Library/Fonts/STHeiti Medium.ttc",
+                "C:/Windows/Fonts/msyh.ttc",
+                "C:/Windows/Fonts/simhei.ttf",
+            )
+            if Path(p).exists()
+        ),
+        None,
     )
+    font = ImageFont.truetype(font_path, 40) if font_path is not None else ImageFont.load_default()
     mp4_path = tmp_path / "cpu_e2e.mp4"
     width, height, fps, total_sec = 1280, 720, 25, 2.0
     cmd = [
@@ -967,12 +992,19 @@ def test_pipeline_seamless_single_char_bilingual_and_long_numeric_switch_e2e(
     ff = find_ffmpeg()
     assert ff is not None
 
-    font_path = "/System/Library/Fonts/STHeiti Medium.ttc"
-    font = (
-        ImageFont.truetype(font_path, 36)
-        if Path(font_path).exists()
-        else ImageFont.load_default()
+    font_path = next(
+        (
+            p
+            for p in (
+                "/System/Library/Fonts/STHeiti Medium.ttc",
+                "C:/Windows/Fonts/msyh.ttc",
+                "C:/Windows/Fonts/simhei.ttf",
+            )
+            if Path(p).exists()
+        ),
+        None,
     )
+    font = ImageFont.truetype(font_path, 36) if font_path is not None else ImageFont.load_default()
 
     cues = [
         (0.40, 1.60, ["我七十一", "I'm 71."]),

@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
 import pytest
 from PySide6 import QtCore, QtMultimedia, QtWidgets
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+if sys.platform != "win32":
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from subtitle_ocr.core.ffmpeg import find_ffmpeg, probe_video  # noqa: E402
 from subtitle_ocr.models import VideoMeta  # noqa: E402
@@ -352,9 +354,18 @@ def test_player_widget_hdr_intercept_and_sdr_passthrough(
             loop = QtCore.QEventLoop()
             got_frame = False
 
-            def _check_frame(_frame: QtMultimedia.QVideoFrame) -> None:
+            def _check_frame(frame: QtMultimedia.QVideoFrame) -> None:
                 nonlocal got_frame
                 if player.canvas.is_sdr_preview_active():
+                    got_frame = True
+                    loop.quit()
+                elif (
+                    sys.platform == "win32"
+                    and frame.isValid()
+                    and frame.surfaceFormat().colorTransfer()
+                    == QtMultimedia.QVideoFrameFormat.ColorTransfer.ColorTransfer_BT709
+                ):
+                    # Qt Multimedia FFmpeg backend on Windows may tone-map HDR10 to BT.709 natively.
                     got_frame = True
                     loop.quit()
 
@@ -368,4 +379,5 @@ def test_player_widget_hdr_intercept_and_sdr_passthrough(
             assert e2e_bgr is not None
             assert e2e_bgr.shape == (90, 160, 3)
             player.stop_playback()
+            player.player.setSource(QtCore.QUrl())
     player.close()
