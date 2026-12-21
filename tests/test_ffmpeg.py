@@ -918,6 +918,42 @@ def test_decode_cannot_publish_a_successful_prefix(mode):
         next(stream)
 
 
+def test_cpu_ocr_preserves_videotoolbox_and_reports_fallback(tmp_path, monkeypatch):
+    from subtitle_ocr.core import adaptive, ffmpeg
+    from subtitle_ocr.models import OcrSettings, VideoMeta
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(adaptive.exposures, "index_video", lambda *a, **kw: None)
+    meta = VideoMeta(tmp_path / "video.mp4", 320, 240, 25, 2)
+    commands = []
+    requests = []
+    hw_args = ffmpeg._hwaccel_args
+
+    def audit(enabled, **kwargs):
+        requests.append(enabled)
+        return hw_args(enabled, **kwargs)
+
+    def decode(cmd, frame_bytes, *_):
+        commands.append(cmd)
+        if "videotoolbox" in cmd:
+            raise RuntimeError("hardware decoder unavailable")
+        yield bytes(frame_bytes)
+
+    def scan(*args, frames, **kwargs):
+        assert list(frames(None))
+        return None
+
+    monkeypatch.setattr(ffmpeg, "_hwaccel_args", audit)
+    monkeypatch.setattr(ffmpeg, "_decoded_frames", decode)
+    monkeypatch.setattr(adaptive.scan, "detect_samples", scan)
+    adaptive.scan_video(
+        None, tmp_path / "ffmpeg", meta.path, meta, {RoiRole.MAIN: (0, 0, 32, 16)},
+        OcrSettings(use_gpu=False, sample_fps=10), 0, 2, None, None, None, adaptive.ScanStats(),
+    )
+    assert requests == [True, False]
+    assert "videotoolbox" in commands[0] and "-hwaccel" not in commands[1]
+
+
 def test_window_retries_from_scratch_then_propagates_failure(tmp_path, monkeypatch):
     from subtitle_ocr.core import ffmpeg
     from subtitle_ocr.models import VideoMeta

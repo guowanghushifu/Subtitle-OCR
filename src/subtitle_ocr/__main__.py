@@ -46,7 +46,7 @@ def run_self_check(log_path: Path | None = None) -> int:
     _ensure_cli_streams(attach_console=(log_path is None))
     from .config import get_bundled_model_dir, load_config
     from .constants import APP_VERSION, OCR_MODEL_VARIANTS
-    from .core.ffmpeg import _hwaccel_args, find_ffmpeg
+    from .core.ffmpeg import _hwaccel_args, find_ffmpeg, ocr_decode_options
     from .core.ocr_engine import OcrEngine
     from .core.win_gpu import enumerate_windows_gpus
 
@@ -122,7 +122,8 @@ def run_self_check(log_path: Path | None = None) -> int:
         _emit(
             f"[CHECK] FFmpeg path: {ffmpeg_path if ffmpeg_path else 'NOT FOUND (external dependency)'}"
         )
-        hw_flags = _hwaccel_args(cfg.ocr_settings.use_gpu, cfg.ocr_settings.gpu_device_id)
+        options = ocr_decode_options(cfg.ocr_settings.use_gpu, cfg.ocr_settings.gpu_device_id)
+        hw_flags = _hwaccel_args(**options)
         _emit(f"[CHECK] FFmpeg hwaccel args: {' '.join(hw_flags) if hw_flags else 'software (CPU)'}")
 
         # Verify PySide6 GUI and QtMultimedia modules load cleanly inside frozen bundles.

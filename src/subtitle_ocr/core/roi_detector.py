@@ -22,6 +22,7 @@ from .ffmpeg import (
     build_hdr_to_sdr_lut,
     extract_fast_keyframe_crop,
     extract_single_frame,
+    ocr_decode_options,
     probe_video,
     stream_roi_frames,
 )
@@ -1121,8 +1122,10 @@ def detect_main_subtitle_roi(
         and bool(ts1)
     )
 
-    use_hwaccel = bool(getattr(ocr_engine, "requested_gpu", True))
-    gpu_device_id = int(getattr(ocr_engine, "requested_gpu_device_id", -1))
+    hw_kwargs = ocr_decode_options(
+        getattr(ocr_engine, "requested_gpu", True),
+        getattr(ocr_engine, "requested_gpu_device_id", -1),
+    )
 
     seen_sigs: set[bytes] = set()
     if use_fast_keyframe:
@@ -1156,8 +1159,7 @@ def detect_main_subtitle_roi(
                 on_progress=on_progress,
                 prog_start=0.40,
                 prog_end=0.45,
-                use_hwaccel=use_hwaccel,
-                gpu_device_id=gpu_device_id,
+                **hw_kwargs,
             )
     else:
         frames1, stream_interval = _sample_stream_frames(
@@ -1171,8 +1173,7 @@ def detect_main_subtitle_roi(
             on_progress=on_progress,
             prog_start=0.05,
             prog_end=0.45,
-            use_hwaccel=use_hwaccel,
-            gpu_device_id=gpu_device_id,
+            **hw_kwargs,
         )
         interval_sec = stream_interval
 
@@ -1337,6 +1338,7 @@ def detect_main_subtitle_roi(
             video_path, ffmpeg_path, times, crop_rect=(0, 0, meta.width, meta.height),
             output_size=(out_w, max(16, round(meta.height * scale))), hdr_lut=hdr_lut,
             cancel_event=cancel_event, on_progress=on_progress, prog_start=.95, prog_end=.97,
+            **hw_kwargs,
         )
         if cancel_event is not None and cancel_event.is_set():
             return AutoDetectRoiResult(detected=False, reason="已取消")

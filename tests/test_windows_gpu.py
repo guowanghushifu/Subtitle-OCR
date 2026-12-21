@@ -313,6 +313,22 @@ def test_ocr_engine_windows_multi_gpu_fallback_to_igpu_and_cpu(
     assert eng_cpu.fallback_reason == "DirectML unavailable"
 
 
+def test_windows_decoder_follows_ocr_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ffmpeg_mod.sys, "platform", "win32")
+    assert ffmpeg_mod.ocr_decode_options(False, 1) == {"use_hwaccel": False}
+    assert ffmpeg_mod.ocr_decode_options(True, 1) == {"gpu_device_id": 1}
+    assert ffmpeg_mod.ocr_decode_options(True, GPU_DEVICE_AUTO) == {}
+
+
+def test_ocr_settings_legacy_positional_arguments() -> None:
+    from subtitle_ocr.models import OcrSettings
+
+    settings = OcrSettings(10, True, False, "small", 4)
+    assert settings.model_variant == "small"
+    assert settings.cpu_threads == 4
+    assert settings.gpu_device_id == GPU_DEVICE_AUTO
+
+
 def test_ocr_settings_gpu_device_id_persistence() -> None:
     cfg = AppConfig()
     assert cfg.ocr_settings.gpu_device_id == GPU_DEVICE_AUTO

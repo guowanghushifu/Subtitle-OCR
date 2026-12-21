@@ -16,7 +16,7 @@ import numpy as np
 from ..models import OcrSettings, RoiRole, VideoMeta
 from . import exposures, progress, scan
 from .candidates import Layout, dialogue_rows, learn_profiles
-from .ffmpeg import stream_roi_frames_sharded
+from .ffmpeg import ocr_decode_options, stream_roi_frames_sharded
 from .observations import Reading, Sample
 from .sampling import thumbnail
 from .timeline import Evidence, PathEstimate, State, complete_rows, solve
@@ -409,15 +409,12 @@ def scan_video(
         stats.time_source = f"packet_pts:v{index.stream}:{index.time_base}:{index.origin}"
     grid = meta.fps >= 10 or index is not None
 
+    hw_kwargs = ocr_decode_options(settings.use_gpu, settings.gpu_device_id)
+
     def stream(stop, hz, lo, hi, ordered):
         # A non-grid seek can discard the exposure covering lo. Decode
         # from a preceding cell, preserving the original phase.
         pre = min(int(lo * hz + 1e-8), int(hz)) if index and lo == start else 0
-        hw_kwargs: dict[str, object] = {}
-        if not settings.use_gpu:
-            hw_kwargs["use_hwaccel"] = False
-        if getattr(settings, "gpu_device_id", -1) >= 0:
-            hw_kwargs["gpu_device_id"] = int(settings.gpu_device_id)
         source = stream_roi_frames_sharded(
             video_path,
             pixel_rects,

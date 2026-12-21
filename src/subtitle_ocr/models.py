@@ -152,7 +152,6 @@ class OcrSettings:
     sample_fps: float = DEFAULT_STAGE1_SAMPLE_FPS
     enable_boundary_refine: bool = True
     use_gpu: bool = True
-    gpu_device_id: int = -1
     model_variant: str = DEFAULT_OCR_MODEL_VARIANT
     cpu_threads: int = 0
     min_confidence: float = DEFAULT_MIN_CONFIDENCE
@@ -163,6 +162,7 @@ class OcrSettings:
     filter_background_text: bool = True
     start_sec: float = 0.0
     end_sec: float | None = None
+    gpu_device_id: int = -1
 
     def to_persisted_dict(self) -> dict[str, Any]:
         """Serialize persistent defaults (excluding per-video start/end range)."""

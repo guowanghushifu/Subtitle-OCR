@@ -20,6 +20,7 @@ from .coreml_static import (
 from .ffmpeg import (
     extract_single_frame,
     extract_window_frames,
+    ocr_decode_options,
 )
 from .foreground import separate
 from .line_layout import group_items_into_lines
@@ -588,6 +589,8 @@ def measure_events(
             on_progress(progress.STAGE2_START, "未发现可识别的字幕片段")
         return line_views_by_role, []
 
+    hw_kwargs = ocr_decode_options(settings.use_gpu, settings.gpu_device_id)
+
     action = "提取字幕图像并精修起止时间" if settings.enable_boundary_refine else "提取字幕图像"
     done_work = 0
     step_sec = 1.0 / max(0.2, float(settings.sample_fps))
@@ -649,18 +652,13 @@ def measure_events(
                     return None, []
 
         if not frames_for_ev:
-            fb_hw_kwargs: dict[str, Any] = {}
-            if not settings.use_gpu:
-                fb_hw_kwargs["use_hwaccel"] = False
-            if getattr(settings, "gpu_device_id", -1) >= 0:
-                fb_hw_kwargs["gpu_device_id"] = int(settings.gpu_device_id)
             fallback = extract_single_frame(
                 video_path=video_path,
                 timestamp_sec=ev.first_seen_t,
                 ffmpeg_path=ffmpeg_path,
                 crop_rect=crop_rect,
                 hdr_lut=hdr_lut,
-                **fb_hw_kwargs,
+                **hw_kwargs,
             )
             if fallback is not None:
                 frames_for_ev = [fallback]
@@ -968,11 +966,6 @@ def measure_events(
                 except StopIteration:
                     fetch_exhausted = True
                     return
-                win_hw_kwargs: dict[str, Any] = {}
-                if not settings.use_gpu:
-                    win_hw_kwargs["use_hwaccel"] = False
-                if getattr(settings, "gpu_device_id", -1) >= 0:
-                    win_hw_kwargs["gpu_device_id"] = int(settings.gpu_device_id)
                 fut = fetch_pool.submit(
                     extract_window_frames,
                     video_path=video_path,
@@ -985,7 +978,7 @@ def measure_events(
                     max_fps=_STAGE2_MAX_FPS,
                     hdr_lut=hdr_lut,
                     keep_ranges=ch.keep_ranges,
-                    **win_hw_kwargs,
+                    **hw_kwargs,
                 )
                 in_flight_fetches[fut] = (role, c_idx, ch)
 

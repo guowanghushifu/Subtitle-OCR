@@ -360,7 +360,8 @@ def test_player_widget_hdr_intercept_and_sdr_passthrough(
                     got_frame = True
                     loop.quit()
                 elif (
-                    frame.isValid()
+                    sys.platform == "win32"
+                    and frame.isValid()
                     and frame.surfaceFormat().colorTransfer()
                     == QtMultimedia.QVideoFrameFormat.ColorTransfer.ColorTransfer_BT709
                 ):

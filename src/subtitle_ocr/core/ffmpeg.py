@@ -453,7 +453,21 @@ def apply_hdr_lut(image_bgr: np.ndarray, lut: np.ndarray | None) -> np.ndarray:
     return cv2.LUT(image_bgr, lut)
 
 
-def _hwaccel_args(use_hwaccel: bool, gpu_device_id: int = GPU_DEVICE_AUTO) -> list[str]:
+def ocr_decode_options(use_gpu: bool, gpu_device_id: int = GPU_DEVICE_AUTO) -> dict[str, Any]:
+    """Only Windows ties FFmpeg decoding to the OCR device selection.
+
+    On macOS the CoreML switch controls inference independently of VideoToolbox.
+    """
+    if sys.platform != "win32":
+        return {}
+    if not use_gpu:
+        return {"use_hwaccel": False}
+    if gpu_device_id >= 0:
+        return {"gpu_device_id": gpu_device_id}
+    return {}
+
+
+def _hwaccel_args(use_hwaccel: bool = True, gpu_device_id: int = GPU_DEVICE_AUTO) -> list[str]:
     if not use_hwaccel:
         return []
     if sys.platform == "darwin":
@@ -475,7 +489,8 @@ def _hwaccel_attempts(
     if not use_hwaccel:
         return [(False, [])]
     if sys.platform == "darwin":
-        return [(True, None), (False, [])]
+        # Route both attempts through _hwaccel_args so benchmarks see software retries.
+        return [(True, None), (False, None)]
     if sys.platform == "win32":
         attempts: list[tuple[bool, list[str] | None]] = []
         seen: set[tuple[str, ...]] = set()

@@ -99,8 +99,8 @@ def main():
     hw_args = ffmpeg._hwaccel_args
     modes = []
 
-    def audit_decode(enabled):
-        flags = hw_args(enabled)
+    def audit_decode(enabled, **kwargs):
+        flags = hw_args(enabled, **kwargs)
         modes.append("videotoolbox" in flags)
         return flags
 
