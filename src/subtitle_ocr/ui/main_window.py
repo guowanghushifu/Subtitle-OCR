@@ -28,6 +28,7 @@ from ..core.progress import result_summary
 from ..core.roi_detector import AutoDetectRoiResult
 from ..core.srt import read_srt, write_srt
 from ..core.updater import ReleaseInfo, UpdateCheckResult, UpdateStatus, normalize_version
+from ..core.win_gpu import get_preferred_windows_gpu
 from ..models import (
     BatchItemStatus,
     NormalizedRect,
@@ -507,6 +508,7 @@ class MainWindow(QtWidgets.QMainWindow):
         return (
             eng is not None
             and eng.requested_gpu == bool(s.use_gpu)
+            and int(getattr(eng, "requested_gpu_device_id", -1)) == int(s.gpu_device_id)
             and eng.model_variant == s.model_variant
             and eng.requested_cpu_threads == int(s.cpu_threads)
         )
@@ -519,7 +521,10 @@ class MainWindow(QtWidgets.QMainWindow):
                 return "CoreML MLProgram (Apple GPU，待加载)"
             return f"CPU ({threads}线程，GPU不可用)"
         if s.use_gpu and sys.platform == "win32":
-            return "DirectML (GPU，待加载)"
+            preferred = get_preferred_windows_gpu(s.gpu_device_id)
+            if preferred is not None:
+                return f"DirectML ({preferred.name}，待加载)"
+            return f"CPU ({threads}线程，GPU不可用)"
         return f"CPU ({threads}线程，待加载)"
 
     def _current_backend_status_text(self) -> str:
@@ -541,6 +546,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.lbl_backend_badge.setToolTip(f"GPU 回退原因：{eng.fallback_reason}")
         elif "Apple GPU" in backend_text:
             self.lbl_backend_badge.setToolTip("CoreML MLProgram 双 Worker 并发静态分桶推理（Apple GPU）")
+        elif "DirectML" in backend_text:
+            self.lbl_backend_badge.setToolTip("DirectML 批量分桶 GPU 推理 + FFmpeg D3D11VA 硬件解码（Windows GPU）")
         else:
             self.lbl_backend_badge.setToolTip(backend_text)
 
@@ -551,6 +558,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.lbl_backend_badge.setToolTip(f"GPU 回退原因：{eng.fallback_reason}")
         elif "Apple GPU" in active_backend:
             self.lbl_backend_badge.setToolTip("CoreML MLProgram 双 Worker 并发静态分桶推理（Apple GPU）")
+        elif "DirectML" in active_backend:
+            self.lbl_backend_badge.setToolTip("DirectML 批量分桶 GPU 推理 + FFmpeg D3D11VA 硬件解码（Windows GPU）")
         else:
             self.lbl_backend_badge.setToolTip(active_backend)
 
@@ -571,12 +580,22 @@ class MainWindow(QtWidgets.QMainWindow):
             central.setFocus(QtCore.Qt.FocusReason.OtherFocusReason)
 
     def _get_or_init_engine(
-        self, use_gpu: bool, model_variant: str, cpu_threads: int = 0
+        self,
+        use_gpu: bool,
+        model_variant: str,
+        cpu_threads: int = 0,
+        gpu_device_id: int | None = None,
     ) -> OcrEngine:
+        resolved_gpu_id = (
+            int(self.config.ocr_settings.gpu_device_id)
+            if gpu_device_id is None
+            else int(gpu_device_id)
+        )
         with self._engine_lock:
             if (
                 self._ocr_engine is not None
                 and self._ocr_engine.requested_gpu == use_gpu
+                and self._ocr_engine.requested_gpu_device_id == resolved_gpu_id
                 and self._ocr_engine.model_variant == model_variant
                 and self._ocr_engine.requested_cpu_threads == cpu_threads
             ):
@@ -585,6 +604,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 use_gpu=use_gpu,
                 model_variant=model_variant,
                 cpu_threads=cpu_threads,
+                gpu_device_id=resolved_gpu_id,
             )
             return self._ocr_engine
 
@@ -655,8 +675,10 @@ class MainWindow(QtWidgets.QMainWindow):
         else:
             guide = (
                 "SubtitleOCR 需要依赖外部 FFmpeg 工具解码视频画面。\n\n"
-                "未在应用同目录或系统 PATH 中检测到 ffmpeg.exe，请将 ffmpeg.exe 放到程序同目录、"
-                "加入系统 PATH，或点击「打开设置」手动指定路径。"
+                "未在程序同目录、系统 PATH 或常见安装路径中检测到 ffmpeg.exe，请选择以下任一方式安装：\n"
+                "1. 在终端运行：winget install Gyan.FFmpeg（安装后重新打开程序）\n"
+                "2. 将 ffmpeg.exe（与 ffprobe.exe）放到 SubtitleOCR.exe 同一目录下\n"
+                "3. 点击「打开设置」手动选择本机的 ffmpeg.exe 路径"
             )
         msg.setText(guide)
         btn_settings = msg.addButton("打开设置", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
@@ -1426,6 +1448,7 @@ class MainWindow(QtWidgets.QMainWindow):
         dlg.updateVersionIgnored.connect(self._on_update_version_ignored)
         if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted:
             old_gpu = self.config.ocr_settings.use_gpu
+            old_gpu_device_id = self.config.ocr_settings.gpu_device_id
             old_variant = self.config.ocr_settings.model_variant
             old_threads = self.config.ocr_settings.cpu_threads
             old_theme = self.config.theme_mode
@@ -1441,6 +1464,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
             if (
                 self.config.ocr_settings.use_gpu != old_gpu
+                or self.config.ocr_settings.gpu_device_id != old_gpu_device_id
                 or self.config.ocr_settings.model_variant != old_variant
                 or self.config.ocr_settings.cpu_threads != old_threads
             ):

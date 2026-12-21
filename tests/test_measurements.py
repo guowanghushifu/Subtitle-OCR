@@ -32,6 +32,8 @@ def _render_tight_text(text: str, bg: int = 20, fg: int = 240, outline: bool = T
         "/System/Library/Fonts/STHeiti Medium.ttc",
         "/System/Library/Fonts/Hiragino Sans GB.ttc",
         "/System/Library/Fonts/Helvetica.ttc",
+        "C:/Windows/Fonts/msyh.ttc",
+        "C:/Windows/Fonts/simhei.ttf",
     ):
         if Path(p).exists():
             font = ImageFont.truetype(p, 40)
@@ -105,6 +107,9 @@ def _render_padded_line(
     for p in (
         "/System/Library/Fonts/Helvetica.ttc",
         "/System/Library/Fonts/STHeiti Medium.ttc",
+        "C:/Windows/Fonts/arial.ttf",
+        "C:/Windows/Fonts/segoeui.ttf",
+        "C:/Windows/Fonts/msyh.ttc",
     ):
         if Path(p).exists():
             font = ImageFont.truetype(p, 28)

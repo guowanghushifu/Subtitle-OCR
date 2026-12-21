@@ -23,6 +23,7 @@ from rapidocr.ch_ppocr_rec.utils import CTCLabelDecode
 from rapidocr.utils.process_img import get_rotate_crop_image
 
 from .measurements import BoxVisualStats, extract_box_visual_stats
+from .win_gpu import get_total_ram_bytes
 
 # Cache schema is independent of the subtitle pipeline. Keep compiled models reusable.
 _MODEL_CACHE_SCHEMA = "v2"
@@ -111,14 +112,7 @@ class RecProbOutput:
 
 def _get_total_ram_bytes() -> int:
     """Return total physical RAM in bytes, or 0 when unavailable."""
-    try:
-        page_size = int(os.sysconf("SC_PAGE_SIZE"))
-        phys_pages = int(os.sysconf("SC_PHYS_PAGES"))
-        if page_size > 0 and phys_pages > 0:
-            return page_size * phys_pages
-    except (AttributeError, OSError, ValueError):
-        pass
-    return 0
+    return get_total_ram_bytes()
 
 
 def _resolve_max_cached_rec_sessions(force_cpu_providers: bool) -> int:

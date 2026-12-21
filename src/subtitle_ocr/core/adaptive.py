@@ -413,6 +413,11 @@ def scan_video(
         # A non-grid seek can discard the exposure covering lo. Decode
         # from a preceding cell, preserving the original phase.
         pre = min(int(lo * hz + 1e-8), int(hz)) if index and lo == start else 0
+        hw_kwargs: dict[str, object] = {}
+        if not settings.use_gpu:
+            hw_kwargs["use_hwaccel"] = False
+        if getattr(settings, "gpu_device_id", -1) >= 0:
+            hw_kwargs["gpu_device_id"] = int(settings.gpu_device_id)
         source = stream_roi_frames_sharded(
             video_path,
             pixel_rects,
@@ -424,6 +429,7 @@ def scan_video(
             cancel_event=stop,
             hdr_lut=hdr_lut,
             ordered=ordered,
+            **hw_kwargs,
         )
 
         for k, t, images in source:

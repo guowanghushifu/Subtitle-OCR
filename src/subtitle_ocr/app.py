@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import sys
 
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -12,7 +13,19 @@ from .ui.main_window import MainWindow
 from .ui.theme import apply_theme
 
 
+def _set_windows_app_user_model_id() -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        windll = getattr(ctypes, "windll", None)
+        if windll is not None:
+            windll.shell32.SetCurrentProcessExplicitAppUserModelID("SubtitleOCR.Desktop.App")
+    except Exception:
+        pass
+
+
 def run_gui(argv: list[str] | None = None) -> int:
+    _set_windows_app_user_model_id()
     app = QtWidgets.QApplication(sys.argv if argv is None else argv)
     app.setApplicationName(APP_NAME)
     app.setOrganizationName(APP_ORGANIZATION)

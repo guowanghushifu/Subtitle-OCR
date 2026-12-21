@@ -4,10 +4,16 @@ SubtitleOCR 可以离线识别直接嵌在视频画面里的硬字幕，支持�
 
 如果视频已有文本字幕轨，可以直接提取，无需 OCR。
 
-## 安装（Apple 芯片 Mac）
+## 安装
 
+### Apple 芯片 Mac
 1. 从 [GitHub Releases](https://github.com/guowanghushifu/Subtitle-OCR/releases) 下载并打开 `.dmg` 文件，将 SubtitleOCR 拖入「应用程序」。
 2. 安装包已包含识别模型。请另行安装 FFmpeg，使用 Homebrew 可运行 `brew install ffmpeg`。如果应用仍提示找不到 FFmpeg，请在「设置」中选择 `ffmpeg` 可执行文件。
+
+### Windows 10 / 11 (x64)
+1. 从 [GitHub Releases](https://github.com/guowanghushifu/Subtitle-OCR/releases) 下载独立可执行文件 `SubtitleOCR-v<version>-Windows-x64.exe`，双击即可运行（已内置识别模型，无需安装）。
+2. 自动支持 **GPU 加速**（支持 Intel / AMD 集成显卡与 NVIDIA / AMD / Intel 独立显卡，包含 FFmpeg `D3D11VA` 硬件解码与 RapidOCR `DirectML` 批量推理），双显卡设备默认优先使用独立显卡，也可在「设置」中手动切换指定显卡；无硬件 GPU 时自动回退 CPU。
+3. 请另行安装 FFmpeg，可在终端运行 `winget install Gyan.FFmpeg`，或将 `ffmpeg.exe` 与 `ffprobe.exe` 放到 `SubtitleOCR.exe` 同一目录下，或在「设置」中手动选择。
 
 ## 提取字幕
 

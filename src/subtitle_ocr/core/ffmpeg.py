@@ -19,8 +19,9 @@ from typing import Any
 import cv2
 import numpy as np
 
-from ..constants import MACOS_FALLBACK_BIN_DIRS
+from ..constants import MACOS_FALLBACK_BIN_DIRS, WINDOWS_FALLBACK_BIN_DIRS
 from ..models import RoiRole, VideoMeta
+from .win_gpu import GPU_DEVICE_AUTO, get_preferred_windows_gpu, resolve_windows_gpu_order
 
 _HDR_TRANSFERS = frozenset({"smpte2084", "arib-std-b67"})
 
@@ -63,9 +64,33 @@ def _candidate_app_dirs() -> list[Path]:
         if len(exe.parents) > 3 and exe.parents[2].suffix == ".app":
             dirs.append(exe.parents[3])
 
+    if sys.platform == "win32":
+        dirs.append(exe.parent / "bin")
+        dirs.append(exe.parent / "ffmpeg")
+
     dirs.append(Path.cwd())
 
     # Deduplicate preserving order
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for d in dirs:
+        if d not in seen:
+            seen.add(d)
+            unique.append(d)
+    return unique
+
+
+def _windows_fallback_bin_dirs() -> list[Path]:
+    dirs: list[Path] = []
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        dirs.append(Path(local_app_data) / "Microsoft" / "WinGet" / "Links")
+    user_profile = os.environ.get("USERPROFILE")
+    if user_profile:
+        dirs.append(Path(user_profile) / "scoop" / "shims")
+        dirs.append(Path(user_profile) / "scoop" / "apps" / "ffmpeg" / "current" / "bin")
+    for folder in WINDOWS_FALLBACK_BIN_DIRS:
+        dirs.append(Path(folder))
     seen: set[Path] = set()
     unique: list[Path] = []
     for d in dirs:
@@ -80,7 +105,7 @@ def find_ffmpeg(custom_path: str | None = None) -> Path | None:
     1) User custom path
     2) Application directory (including parent directory of .app on macOS) & cwd
     3) System PATH
-    4) macOS Homebrew / MacPorts fallback directories
+    4) Platform fallback directories (macOS Homebrew / Windows WinGet, Scoop, C:\\ffmpeg\\bin)
     """
     bin_name = _binary_name("ffmpeg")
 
@@ -107,12 +132,17 @@ def find_ffmpeg(custom_path: str | None = None) -> Path | None:
             candidate = Path(folder) / bin_name
             if _is_executable_file(candidate):
                 return candidate.resolve()
+    elif sys.platform == "win32":
+        for folder in _windows_fallback_bin_dirs():
+            candidate = folder / bin_name
+            if _is_executable_file(candidate):
+                return candidate.resolve()
 
     return None
 
 
 def find_ffprobe(ffmpeg_path: Path | None = None) -> Path | None:
-    """Locate ffprobe alongside ffmpeg first, then PATH / macOS fallbacks."""
+    """Locate ffprobe alongside ffmpeg first, then PATH / platform fallbacks."""
     bin_name = _binary_name("ffprobe")
 
     if ffmpeg_path is not None:
@@ -134,6 +164,11 @@ def find_ffprobe(ffmpeg_path: Path | None = None) -> Path | None:
     if sys.platform == "darwin":
         for folder in MACOS_FALLBACK_BIN_DIRS:
             candidate = Path(folder) / bin_name
+            if _is_executable_file(candidate):
+                return candidate.resolve()
+    elif sys.platform == "win32":
+        for folder in _windows_fallback_bin_dirs():
+            candidate = folder / bin_name
             if _is_executable_file(candidate):
                 return candidate.resolve()
 
@@ -418,10 +453,63 @@ def apply_hdr_lut(image_bgr: np.ndarray, lut: np.ndarray | None) -> np.ndarray:
     return cv2.LUT(image_bgr, lut)
 
 
-def _hwaccel_args(use_hwaccel: bool) -> list[str]:
-    if use_hwaccel and sys.platform == "darwin":
+def _hwaccel_args(use_hwaccel: bool, gpu_device_id: int = GPU_DEVICE_AUTO) -> list[str]:
+    if not use_hwaccel:
+        return []
+    if sys.platform == "darwin":
         return ["-hwaccel", "videotoolbox"]
+    if sys.platform == "win32":
+        if gpu_device_id >= 0:
+            return ["-hwaccel", "d3d11va", "-hwaccel_device", str(int(gpu_device_id))]
+        preferred = get_preferred_windows_gpu(GPU_DEVICE_AUTO)
+        if preferred is not None:
+            return ["-hwaccel", "d3d11va", "-hwaccel_device", str(preferred.device_id)]
+        return []
     return []
+
+
+def _hwaccel_attempts(
+    use_hwaccel: bool, gpu_device_id: int = GPU_DEVICE_AUTO
+) -> list[tuple[bool, list[str] | None]]:
+    """Return ordered ``(is_hw, explicit_args_or_None)`` decode attempts ending with software."""
+    if not use_hwaccel:
+        return [(False, [])]
+    if sys.platform == "darwin":
+        return [(True, None), (False, [])]
+    if sys.platform == "win32":
+        attempts: list[tuple[bool, list[str] | None]] = []
+        seen: set[tuple[str, ...]] = set()
+
+        def _add(flags: list[str]) -> None:
+            key = tuple(flags)
+            if key not in seen:
+                seen.add(key)
+                attempts.append((True, flags))
+
+        adapters = resolve_windows_gpu_order(preferred_device_id=gpu_device_id)
+        if adapters:
+            # Try preferred GPU first (discrete by default, or user-pinned), then secondary GPU
+            # (e.g. Intel/AMD iGPU that may support newer codecs like AV1/HEVC 10-bit).
+            for adapter in adapters[:2]:
+                _add(["-hwaccel", "d3d11va", "-hwaccel_device", str(adapter.device_id)])
+            _add(["-hwaccel", "dxva2"])
+        elif gpu_device_id >= 0:
+            _add(["-hwaccel", "d3d11va", "-hwaccel_device", str(int(gpu_device_id))])
+            _add(["-hwaccel", "d3d11va"])
+            _add(["-hwaccel", "dxva2"])
+
+        attempts.append((False, []))
+        return attempts
+    return [(False, [])]
+
+
+def _effective_windows_max_shards(max_shards: int, gpu_device_id: int = GPU_DEVICE_AUTO) -> int:
+    if sys.platform != "win32" or max_shards <= 2:
+        return max_shards
+    preferred = get_preferred_windows_gpu(gpu_device_id)
+    if preferred is not None and preferred.is_discrete and preferred.dedicated_vram_bytes >= 4 * 1024**3:
+        return max_shards
+    return 2
 
 
 def _sample_time(start: float, index: int, fps: float) -> float:
@@ -510,10 +598,15 @@ def _stream_roi_frames_once(
     cancel_event: threading.Event | None = None,
     use_hwaccel: bool = False,
     hdr_lut: np.ndarray | None = None,
+    hwaccel_args: list[str] | None = None,
+    gpu_device_id: int = GPU_DEVICE_AUTO,
 ) -> Iterator[tuple[float, dict[RoiRole, np.ndarray]]]:
     roles = list(roi_pixel_rects.keys())
     cmd: list[str] = [str(ffmpeg_path), "-hide_banner", "-v", "error", "-xerror"]
-    cmd.extend(_hwaccel_args(use_hwaccel))
+    if hwaccel_args is not None:
+        cmd.extend(hwaccel_args)
+    else:
+        cmd.extend(_hwaccel_args(use_hwaccel, gpu_device_id=gpu_device_id))
 
     safe_start = max(0.0, float(start_sec))
     if safe_start > 0.0:
@@ -593,59 +686,45 @@ def stream_roi_frames(
     cancel_event: threading.Event | None = None,
     use_hwaccel: bool = True,
     hdr_lut: np.ndarray | None = None,
+    gpu_device_id: int = GPU_DEVICE_AUTO,
 ) -> Iterator[tuple[float, dict[RoiRole, np.ndarray]]]:
     """Stream cropped ROI frames at ``sample_fps`` using a single FFmpeg decode pass.
 
-    Automatically uses VideoToolbox hardware decoding on macOS and transparently
-    falls back to software decoding if hardware decoding fails before the first frame.
+    Automatically uses VideoToolbox on macOS and D3D11VA/DXVA2 (iGPU & dGPU) on
+    Windows, transparently falling back to software decoding if hardware decoding
+    fails before the first frame.
     """
     if not roi_pixel_rects:
         raise ValueError("roi_pixel_rects must not be empty")
 
-    hw_active = bool(use_hwaccel and sys.platform == "darwin")
-    if not hw_active:
-        yield from _stream_roi_frames_once(
-            video_path=video_path,
-            roi_pixel_rects=roi_pixel_rects,
-            sample_fps=sample_fps,
-            ffmpeg_path=ffmpeg_path,
-            start_sec=start_sec,
-            end_sec=end_sec,
-            cancel_event=cancel_event,
-            use_hwaccel=False,
-            hdr_lut=hdr_lut,
-        )
-        return
-
-    yielded_any = False
-    try:
-        for item in _stream_roi_frames_once(
-            video_path=video_path,
-            roi_pixel_rects=roi_pixel_rects,
-            sample_fps=sample_fps,
-            ffmpeg_path=ffmpeg_path,
-            start_sec=start_sec,
-            end_sec=end_sec,
-            cancel_event=cancel_event,
-            use_hwaccel=True,
-            hdr_lut=hdr_lut,
-        ):
-            yielded_any = True
-            yield item
-    except RuntimeError:
-        if yielded_any or (cancel_event is not None and cancel_event.is_set()):
-            raise
-        yield from _stream_roi_frames_once(
-            video_path=video_path,
-            roi_pixel_rects=roi_pixel_rects,
-            sample_fps=sample_fps,
-            ffmpeg_path=ffmpeg_path,
-            start_sec=start_sec,
-            end_sec=end_sec,
-            cancel_event=cancel_event,
-            use_hwaccel=False,
-            hdr_lut=hdr_lut,
-        )
+    attempts = _hwaccel_attempts(use_hwaccel, gpu_device_id=gpu_device_id)
+    last_idx = len(attempts) - 1
+    for idx, (is_hw, hw_flags) in enumerate(attempts):
+        yielded_any = False
+        try:
+            for item in _stream_roi_frames_once(
+                video_path=video_path,
+                roi_pixel_rects=roi_pixel_rects,
+                sample_fps=sample_fps,
+                ffmpeg_path=ffmpeg_path,
+                start_sec=start_sec,
+                end_sec=end_sec,
+                cancel_event=cancel_event,
+                use_hwaccel=is_hw,
+                hdr_lut=hdr_lut,
+                hwaccel_args=hw_flags,
+                gpu_device_id=gpu_device_id,
+            ):
+                yielded_any = True
+                yield item
+            return
+        except RuntimeError:
+            if (
+                yielded_any
+                or idx == last_idx
+                or (cancel_event is not None and cancel_event.is_set())
+            ):
+                raise
 
 
 class _CombinedCancelEvent:
@@ -717,11 +796,13 @@ def stream_roi_frames_sharded(
     ordered: bool = True,
     min_shard_span_sec: float = 60.0,
     max_buffer_bytes: int = _DEFAULT_SHARD_BUFFER_BYTES,
+    gpu_device_id: int = GPU_DEVICE_AUTO,
 ) -> Iterator[tuple[int, float, dict[RoiRole, np.ndarray]]]:
-    """Stream cropped ROI frames concurrently across time-aligned shards on macOS.
+    """Stream cropped ROI frames concurrently across time-aligned shards on macOS & Windows.
 
     Falls back to single-stream ``stream_roi_frames`` when span is below
-    ``min_shard_span_sec``, ``max_shards <= 1``, or not running on macOS.
+    ``min_shard_span_sec``, ``max_shards <= 1``, or on platforms without
+    multi-shard support.
     Note that ``ordered=True`` only overlaps decode within that lookahead
     (head-of-line blocking is inherent), so callers such as Stage 1 should
     prefer ``ordered=False`` and sort by ``global_idx``.
@@ -749,32 +830,34 @@ def stream_roi_frames_sharded(
 
     span_sec = (eff_end - safe_start) if eff_end is not None else 0.0
     total_steps = int(round(span_sec / step)) if eff_end is not None else 0
+    eff_max_shards = _effective_windows_max_shards(max_shards, gpu_device_id=gpu_device_id)
 
     if (
         eff_end is None
         or span_sec < min_shard_span_sec
-        or max_shards <= 1
-        or sys.platform != "darwin"
+        or eff_max_shards <= 1
+        or sys.platform not in ("darwin", "win32")
         or total_steps < 2
     ):
-        for idx, (ts, role_frames) in enumerate(
-            stream_roi_frames(
-                video_path=video_path,
-                roi_pixel_rects=roi_pixel_rects,
-                sample_fps=fps_val,
-                ffmpeg_path=ffmpeg_path,
-                start_sec=safe_start,
-                end_sec=eff_end,
-                cancel_event=cancel_event,
-                use_hwaccel=use_hwaccel,
-                hdr_lut=hdr_lut,
-            )
-        ):
+        stream_kwargs: dict[str, Any] = {
+            "video_path": video_path,
+            "roi_pixel_rects": roi_pixel_rects,
+            "sample_fps": fps_val,
+            "ffmpeg_path": ffmpeg_path,
+            "start_sec": safe_start,
+            "end_sec": eff_end,
+            "cancel_event": cancel_event,
+            "use_hwaccel": use_hwaccel,
+            "hdr_lut": hdr_lut,
+        }
+        if gpu_device_id != GPU_DEVICE_AUTO:
+            stream_kwargs["gpu_device_id"] = gpu_device_id
+        for idx, (ts, role_frames) in enumerate(stream_roi_frames(**stream_kwargs)):
             yield idx, ts, role_frames
         return
 
     n_shards = min(
-        max_shards,
+        eff_max_shards,
         max(2, int(span_sec // max(1.0, float(min_shard_span_sec)))),
         total_steps,
     )
@@ -815,19 +898,20 @@ def stream_roi_frames_sharded(
         shard_start = safe_start + (k_start - preroll) / fps_val
         shard_end = (safe_start + (k_next / fps_val)) if k_next is not None else eff_end
         try:
-            for j, (_ts_local, role_frames) in enumerate(
-                stream_roi_frames(
-                    video_path=video_path,
-                    roi_pixel_rects=roi_pixel_rects,
-                    sample_fps=fps_val,
-                    ffmpeg_path=ffmpeg_path,
-                    start_sec=shard_start,
-                    end_sec=shard_end,
-                    cancel_event=shard_cancel,  # type: ignore[arg-type]
-                    use_hwaccel=use_hwaccel,
-                    hdr_lut=hdr_lut,
-                )
-            ):
+            shard_kwargs: dict[str, Any] = {
+                "video_path": video_path,
+                "roi_pixel_rects": roi_pixel_rects,
+                "sample_fps": fps_val,
+                "ffmpeg_path": ffmpeg_path,
+                "start_sec": shard_start,
+                "end_sec": shard_end,
+                "cancel_event": shard_cancel,
+                "use_hwaccel": use_hwaccel,
+                "hdr_lut": hdr_lut,
+            }
+            if gpu_device_id != GPU_DEVICE_AUTO:
+                shard_kwargs["gpu_device_id"] = gpu_device_id
+            for j, (_ts_local, role_frames) in enumerate(stream_roi_frames(**shard_kwargs)):
                 if shard_cancel.is_set():
                     break
                 if j < preroll:
@@ -937,6 +1021,8 @@ def extract_single_frame(
     frame_size: tuple[int, int] | None = None,
     crop_rect: tuple[int, int, int, int] | None = None,
     hdr_lut: np.ndarray | None = None,
+    use_hwaccel: bool = True,
+    gpu_device_id: int = GPU_DEVICE_AUTO,
 ) -> np.ndarray | None:
     """Extract one BGR24 frame (full frame or cropped ROI) at ``timestamp_sec``."""
     if crop_rect is not None:
@@ -952,14 +1038,15 @@ def extract_single_frame(
         vf_args = []
 
     expected = out_w * out_h * 3
-    attempts = [True, False] if sys.platform == "darwin" else [False]
-    for use_hw in attempts:
+    attempts = _hwaccel_attempts(use_hwaccel, gpu_device_id=gpu_device_id)
+    for is_hw, hw_flags in attempts:
+        flags = hw_flags if hw_flags is not None else _hwaccel_args(is_hw, gpu_device_id=gpu_device_id)
         cmd = [
             str(ffmpeg_path),
             "-hide_banner",
             "-v",
             "error",
-            *_hwaccel_args(use_hw),
+            *flags,
             "-ss",
             f"{max(0.0, timestamp_sec):.3f}",
             "-i",
@@ -1093,6 +1180,8 @@ def _extract_window_frames_once(
     hdr_lut: np.ndarray | None = None,
     keep_ranges: list[tuple[float, float]] | None = None,
     start_grid_idx: int | None = None,
+    hwaccel_args: list[str] | None = None,
+    gpu_device_id: int = GPU_DEVICE_AUTO,
 ) -> list[tuple[float, np.ndarray]]:
     merged_ranges: list[tuple[float, float]] | None = None
     if keep_ranges is not None:
@@ -1125,13 +1214,18 @@ def _extract_window_frames_once(
         select = f"trim=end_frame={ranges[-1][1] + 1},select='{expr}',"
 
     x, y, w, h = crop_rect
+    hw_flags = (
+        hwaccel_args
+        if hwaccel_args is not None
+        else _hwaccel_args(use_hwaccel, gpu_device_id=gpu_device_id)
+    )
     cmd = [
         str(ffmpeg_path),
         "-hide_banner",
         "-v",
         "error",
         "-xerror",
-        *_hwaccel_args(use_hwaccel),
+        *hw_flags,
         "-ss",
         f"{safe_start:.6f}",
         "-i",
@@ -1192,6 +1286,8 @@ def extract_window_frames(
     max_fps: float = 25.0,
     hdr_lut: np.ndarray | None = None,
     keep_ranges: list[tuple[float, float]] | None = None,
+    use_hwaccel: bool = True,
+    gpu_device_id: int = GPU_DEVICE_AUTO,
 ) -> list[tuple[float, np.ndarray]]:
     """Extract cropped frames at native (clamped 15–``max_fps``) FPS over a transition window."""
     merged_ranges: list[tuple[float, float]] | None = None
@@ -1216,27 +1312,36 @@ def extract_window_frames(
     if duration <= 0.01:
         return []
 
-    def decode(hardware: bool) -> list[tuple[float, np.ndarray]]:
-        return _extract_window_frames_once(
-            video_path=video_path,
-            target_fps=target_fps,
-            crop_rect=crop_rect,
-            safe_start=safe_start,
-            duration=duration,
-            ffmpeg_path=ffmpeg_path,
-            cancel_event=cancel_event,
-            use_hwaccel=hardware,
-            hdr_lut=hdr_lut,
-            keep_ranges=merged_ranges,
-            start_grid_idx=start_grid_idx,
-        )
+    def decode(hardware: bool, hw_flags: list[str] | None) -> list[tuple[float, np.ndarray]]:
+        kwargs: dict[str, Any] = {
+            "video_path": video_path,
+            "target_fps": target_fps,
+            "crop_rect": crop_rect,
+            "safe_start": safe_start,
+            "duration": duration,
+            "ffmpeg_path": ffmpeg_path,
+            "cancel_event": cancel_event,
+            "use_hwaccel": hardware,
+            "hdr_lut": hdr_lut,
+            "keep_ranges": merged_ranges,
+            "start_grid_idx": start_grid_idx,
+        }
+        if hw_flags is not None and hardware:
+            kwargs["hwaccel_args"] = hw_flags
+        if gpu_device_id != GPU_DEVICE_AUTO:
+            kwargs["gpu_device_id"] = gpu_device_id
+        return _extract_window_frames_once(**kwargs)
 
-    if sys.platform == "darwin":
+    attempts = _hwaccel_attempts(use_hwaccel, gpu_device_id=gpu_device_id)
+    last_idx = len(attempts) - 1
+    for idx, (is_hw, hw_flags) in enumerate(attempts):
         try:
-            return decode(True)
+            return decode(is_hw, hw_flags)
         except RuntimeError:
             if cancel_event is not None and cancel_event.is_set():
                 return []
+            if idx == last_idx:
+                raise
             # The window is private until complete. Discard partial frames
-            # before replaying the entire window with software decoding.
-    return decode(False)
+            # before replaying the entire window with the next fallback.
+    return []

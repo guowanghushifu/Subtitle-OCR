@@ -1,10 +1,11 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""Cross-platform PyInstaller spec for SubtitleOCR (macOS .app bundle / Windows onedir)."""
+"""Cross-platform PyInstaller spec for SubtitleOCR (macOS .app bundle / Windows standalone exe)."""
 
 from __future__ import annotations
 
 import os
 import posixpath
+import re
 import sys
 import tomllib
 from pathlib import Path
@@ -49,6 +50,8 @@ datas = [
 ]
 if ICON_PNG.exists():
     datas.append((str(ICON_PNG), "icons"))
+if sys.platform == "win32" and ICON_ICO.exists():
+    datas.append((str(ICON_ICO), "icons"))
 datas += collect_data_files("rapidocr", includes=["*.yaml", "**/*.yaml"])
 datas += collect_data_files("certifi")
 datas.append((str(_BUNDLED_VERSION_FILE), "."))
@@ -189,49 +192,129 @@ def _keep_toc_entry(entry: tuple[str, str, str]) -> bool:
 a.binaries = [entry for entry in a.binaries if _keep_toc_entry(entry)]
 a.datas = [entry for entry in a.datas if _keep_toc_entry(entry)]
 
+def _build_windows_version_info(version_str: str):
+    if sys.platform != "win32":
+        return None
+    from PyInstaller.utils.win32.versioninfo import (
+        FixedFileInfo,
+        StringFileInfo,
+        StringStruct,
+        StringTable,
+        VarFileInfo,
+        VarStruct,
+        VSVersionInfo,
+    )
+
+    nums = [int(n) for n in re.findall(r"\d+", version_str)]
+    while len(nums) < 4:
+        nums.append(0)
+    ver_tuple = tuple(min(65535, n) for n in nums[:4])
+    return VSVersionInfo(
+        ffi=FixedFileInfo(
+            filevers=ver_tuple,
+            prodvers=ver_tuple,
+            mask=0x3F,
+            flags=0x0,
+            OS=0x40004,
+            fileType=0x1,
+            subtype=0x0,
+            date=(0, 0),
+        ),
+        kids=[
+            StringFileInfo(
+                [
+                    StringTable(
+                        "040904B0",
+                        [
+                            StringStruct("CompanyName", "SubtitleOCR"),
+                            StringStruct("FileDescription", "SubtitleOCR - Video Hard Subtitle OCR Tool"),
+                            StringStruct("FileVersion", version_str),
+                            StringStruct("InternalName", "SubtitleOCR"),
+                            StringStruct("OriginalFilename", "SubtitleOCR.exe"),
+                            StringStruct("ProductName", "SubtitleOCR"),
+                            StringStruct("ProductVersion", version_str),
+                        ],
+                    )
+                ]
+            ),
+            VarFileInfo([VarStruct("Translation", [1033, 1200])]),
+        ],
+    )
+
+
+WINDOWS_BUNDLE_MODE = (os.environ.get("WINDOWS_BUNDLE_MODE") or "onefile").strip().lower()
+WINDOWS_ONEFILE = sys.platform == "win32" and WINDOWS_BUNDLE_MODE != "onedir"
+WINDOWS_EXE_NAME = (os.environ.get("WINDOWS_EXE_NAME") or "SubtitleOCR").strip() or "SubtitleOCR"
+_WIN_VERSION_INFO = _build_windows_version_info(APP_VERSION) if sys.platform == "win32" else None
+
 pyz = PYZ(a.pure)
 
-exe = EXE(
-    pyz,
-    a.scripts,
-    [],
-    exclude_binaries=True,
-    name="SubtitleOCR",
-    debug=False,
-    bootloader_ignore_signals=False,
-    strip=False,
-    upx=False,
-    console=False,
-    disable_windowed_traceback=False,
-    argv_emulation=False,
-    target_arch=None,
-    codesign_identity=None,
-    entitlements_file=None,
-    icon=str(ICON_ICO) if sys.platform == "win32" else None,
-)
-
-coll = COLLECT(
-    exe,
-    a.binaries,
-    a.datas,
-    strip=False,
-    upx=False,
-    upx_exclude=[],
-    name="SubtitleOCR",
-)
-
-if sys.platform == "darwin":
-    app = BUNDLE(
-        coll,
-        name="SubtitleOCR.app",
-        icon=str(ICON_ICNS),
-        bundle_identifier="com.subtitleocr.app",
-        info_plist={
-            "CFBundleName": "SubtitleOCR",
-            "CFBundleDisplayName": "SubtitleOCR",
-            "CFBundleShortVersionString": APP_VERSION,
-            "CFBundleVersion": APP_VERSION,
-            "NSHighResolutionCapable": True,
-            "LSMinimumSystemVersion": "13.0",
-        },
+if WINDOWS_ONEFILE:
+    exe = EXE(
+        pyz,
+        a.scripts,
+        a.binaries,
+        a.datas,
+        [],
+        name=WINDOWS_EXE_NAME,
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=False,
+        upx_exclude=[],
+        runtime_tmpdir=None,
+        console=False,
+        disable_windowed_traceback=False,
+        argv_emulation=False,
+        target_arch=None,
+        codesign_identity=None,
+        entitlements_file=None,
+        icon=str(ICON_ICO),
+        version=_WIN_VERSION_INFO,
     )
+else:
+    exe = EXE(
+        pyz,
+        a.scripts,
+        [],
+        exclude_binaries=True,
+        name="SubtitleOCR",
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=False,
+        console=False,
+        disable_windowed_traceback=False,
+        argv_emulation=False,
+        target_arch=None,
+        codesign_identity=None,
+        entitlements_file=None,
+        icon=str(ICON_ICO) if sys.platform == "win32" else None,
+        version=_WIN_VERSION_INFO,
+    )
+
+    coll = COLLECT(
+        exe,
+        a.binaries,
+        a.datas,
+        strip=False,
+        upx=False,
+        upx_exclude=[],
+        name="SubtitleOCR",
+    )
+
+    if sys.platform == "darwin":
+        app = BUNDLE(
+            coll,
+            name="SubtitleOCR.app",
+            icon=str(ICON_ICNS),
+            bundle_identifier="com.subtitleocr.app",
+            info_plist={
+                "CFBundleName": "SubtitleOCR",
+                "CFBundleDisplayName": "SubtitleOCR",
+                "CFBundleShortVersionString": APP_VERSION,
+                "CFBundleVersion": APP_VERSION,
+                "NSHighResolutionCapable": True,
+                "LSMinimumSystemVersion": "13.0",
+            },
+        )

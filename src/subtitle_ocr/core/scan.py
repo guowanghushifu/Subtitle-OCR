@@ -184,6 +184,11 @@ def detect_samples(
 
     def _decode_worker() -> None:
         try:
+            hw_kwargs: dict[str, Any] = {}
+            if not settings.use_gpu:
+                hw_kwargs["use_hwaccel"] = False
+            if getattr(settings, "gpu_device_id", -1) >= 0:
+                hw_kwargs["gpu_device_id"] = int(settings.gpu_device_id)
             stream = (
                 frames(stream_cancel)
                 if frames
@@ -198,6 +203,7 @@ def detect_samples(
                     cancel_event=stream_cancel,
                     hdr_lut=hdr_lut,
                     ordered=False,
+                    **hw_kwargs,
                 )
             )
             for global_idx, ts, role_frames in stream:

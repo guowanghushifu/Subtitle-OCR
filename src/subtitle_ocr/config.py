@@ -72,8 +72,13 @@ def get_bundled_model_dir(model_variant: str = DEFAULT_OCR_MODEL_VARIANT) -> Pat
 
 
 def get_app_icon_path() -> Path | None:
-    """Return path to bundled application icon PNG if present."""
-    icon_path = get_resource_root() / "icons" / "SubtitleOCR.png"
+    """Return path to bundled application icon (.ico preferred on Windows, .png fallback)."""
+    icons_dir = get_resource_root() / "icons"
+    if sys.platform == "win32":
+        ico_path = icons_dir / "SubtitleOCR.ico"
+        if ico_path.is_file():
+            return ico_path
+    icon_path = icons_dir / "SubtitleOCR.png"
     return icon_path if icon_path.is_file() else None
 
 

@@ -28,6 +28,7 @@ from ..core.updater import (
     is_newer_version,
     normalize_version,
 )
+from ..core.win_gpu import GPU_DEVICE_AUTO, enumerate_windows_gpus
 from .update_dialog import UpdateCheckController, UpdateDialog
 
 
@@ -91,7 +92,7 @@ class SettingsDialog(QtWidgets.QDialog):
             "启用 Apple GPU 加速 (CoreML MLProgram 双 Worker 并发)，不可用时自动回退 CPU"
             if sys.platform == "darwin"
             else (
-                "启用 GPU 加速 (DirectML)，不可用时自动回退 CPU"
+                "启用 GPU 加速（DirectML + FFmpeg 硬件解码，支持核显/独显），不可用时自动回退 CPU"
                 if sys.platform == "win32"
                 else "启用 GPU 加速，不可用时自动回退 CPU"
             )
@@ -100,6 +101,24 @@ class SettingsDialog(QtWidgets.QDialog):
         self.lbl_backend = QtWidgets.QLabel(f"当前运行后端：{self._active_backend}")
         self.lbl_backend.setStyleSheet("color: #9CA3AF;")
         form.addRow(self.chk_gpu)
+
+        self.combo_gpu_device: QtWidgets.QComboBox | None = None
+        if sys.platform == "win32":
+            self.combo_gpu_device = QtWidgets.QComboBox()
+            adapters = enumerate_windows_gpus(include_software=False)
+            if adapters:
+                self.combo_gpu_device.addItem("自动选择（优先独立显卡，支持集成显卡）", GPU_DEVICE_AUTO)
+                for adapter in adapters:
+                    self.combo_gpu_device.addItem(adapter.display_label(), adapter.device_id)
+            else:
+                self.combo_gpu_device.addItem("自动选择（未检测到硬件 GPU，将回退 CPU）", GPU_DEVICE_AUTO)
+            self.combo_gpu_device.setToolTip(
+                "同时应用于 RapidOCR DirectML 推理与 FFmpeg D3D11VA 硬件解码。"
+                "双显卡机型默认优先使用独立显卡，无独显时自动使用集成显卡。"
+            )
+            self.chk_gpu.toggled.connect(self.combo_gpu_device.setEnabled)
+            form.addRow("GPU 加速设备：", self.combo_gpu_device)
+
         form.addRow(self.lbl_backend)
 
         self.spin_threads = QtWidgets.QSpinBox()
@@ -211,6 +230,10 @@ class SettingsDialog(QtWidgets.QDialog):
         if model_idx >= 0:
             self.combo_model.setCurrentIndex(model_idx)
         self.chk_gpu.setChecked(s.use_gpu)
+        if self.combo_gpu_device is not None:
+            gpu_idx = self.combo_gpu_device.findData(int(s.gpu_device_id))
+            self.combo_gpu_device.setCurrentIndex(gpu_idx if gpu_idx >= 0 else 0)
+            self.combo_gpu_device.setEnabled(s.use_gpu)
         self.spin_threads.setValue(s.cpu_threads)
         self.spin_threads.setEnabled(not s.use_gpu)
         fps_idx = self.combo_fps.findData(normalize_stage1_sample_fps(s.sample_fps))
@@ -307,9 +330,17 @@ class SettingsDialog(QtWidgets.QDialog):
             self.lbl_ffmpeg_status.setText(f"状态：已就绪 -> {found}")
             self.lbl_ffmpeg_status.setStyleSheet("color: #10B981;")
         else:
-            self.lbl_ffmpeg_status.setText(
-                "状态：未找到 FFmpeg。请安装 FFmpeg（如 brew install ffmpeg）、放入应用同目录，或手动选择可执行文件。"
-            )
+            if sys.platform == "win32":
+                missing_msg = (
+                    "状态：未找到 FFmpeg。可运行 winget install Gyan.FFmpeg 安装、"
+                    "将 ffmpeg.exe 放到程序同目录，或手动选择可执行文件。"
+                )
+            else:
+                missing_msg = (
+                    "状态：未找到 FFmpeg。请安装 FFmpeg（如 brew install ffmpeg）、"
+                    "放入应用同目录，或手动选择可执行文件。"
+                )
+            self.lbl_ffmpeg_status.setText(missing_msg)
             self.lbl_ffmpeg_status.setStyleSheet("color: #EF4444;")
 
     def _on_auto_detect(self) -> None:
@@ -336,6 +367,9 @@ class SettingsDialog(QtWidgets.QDialog):
             self.combo_model.currentData() or DEFAULT_OCR_MODEL_VARIANT
         )
         cfg.ocr_settings.use_gpu = self.chk_gpu.isChecked()
+        if self.combo_gpu_device is not None:
+            raw_gpu = self.combo_gpu_device.currentData()
+            cfg.ocr_settings.gpu_device_id = int(raw_gpu) if raw_gpu is not None else GPU_DEVICE_AUTO
         cfg.ocr_settings.cpu_threads = int(self.spin_threads.value())
         cfg.ocr_settings.sample_fps = normalize_stage1_sample_fps(self.combo_fps.currentData())
         cfg.ocr_settings.enable_boundary_refine = self.chk_refine.isChecked()

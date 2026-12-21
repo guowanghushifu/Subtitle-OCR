@@ -40,6 +40,7 @@ from .visual_tracker import (
     score_gradients_against_template,
     score_window_against_template,
 )
+from .win_gpu import get_total_ram_bytes
 
 ProgressCallback = Callable[[float, str], None]
 
@@ -69,23 +70,15 @@ def _select_nearest_frame_index(
 
 def _resolve_stage2_max_kept_bytes() -> int:
     """Scale Stage 2 per-chunk kept frame budget with physical RAM."""
-    try:
-        total_ram = int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_PHYS_PAGES"))
-        if total_ram >= 16 * 1024 * 1024 * 1024:
-            return 384 * 1024 * 1024
-    except (AttributeError, OSError, ValueError):
-        pass
+    if get_total_ram_bytes() >= 16 * 1024 * 1024 * 1024:
+        return 384 * 1024 * 1024
     return 192 * 1024 * 1024
 
 
 def _resolve_stage2_max_pending_bytes() -> int:
     """Cap Stage 2 pending raw-frame compute bytes according to physical RAM."""
-    try:
-        total_ram = int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_PHYS_PAGES"))
-        if total_ram >= 16 * 1024 * 1024 * 1024:
-            return 512 * 1024 * 1024
-    except (AttributeError, OSError, ValueError):
-        pass
+    if get_total_ram_bytes() >= 16 * 1024 * 1024 * 1024:
+        return 512 * 1024 * 1024
     return 256 * 1024 * 1024
 
 
@@ -656,12 +649,18 @@ def measure_events(
                     return None, []
 
         if not frames_for_ev:
+            fb_hw_kwargs: dict[str, Any] = {}
+            if not settings.use_gpu:
+                fb_hw_kwargs["use_hwaccel"] = False
+            if getattr(settings, "gpu_device_id", -1) >= 0:
+                fb_hw_kwargs["gpu_device_id"] = int(settings.gpu_device_id)
             fallback = extract_single_frame(
                 video_path=video_path,
                 timestamp_sec=ev.first_seen_t,
                 ffmpeg_path=ffmpeg_path,
                 crop_rect=crop_rect,
                 hdr_lut=hdr_lut,
+                **fb_hw_kwargs,
             )
             if fallback is not None:
                 frames_for_ev = [fallback]
@@ -969,6 +968,11 @@ def measure_events(
                 except StopIteration:
                     fetch_exhausted = True
                     return
+                win_hw_kwargs: dict[str, Any] = {}
+                if not settings.use_gpu:
+                    win_hw_kwargs["use_hwaccel"] = False
+                if getattr(settings, "gpu_device_id", -1) >= 0:
+                    win_hw_kwargs["gpu_device_id"] = int(settings.gpu_device_id)
                 fut = fetch_pool.submit(
                     extract_window_frames,
                     video_path=video_path,
@@ -981,6 +985,7 @@ def measure_events(
                     max_fps=_STAGE2_MAX_FPS,
                     hdr_lut=hdr_lut,
                     keep_ranges=ch.keep_ranges,
+                    **win_hw_kwargs,
                 )
                 in_flight_fetches[fut] = (role, c_idx, ch)
 

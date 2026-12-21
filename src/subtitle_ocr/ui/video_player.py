@@ -1174,6 +1174,7 @@ class VideoPlayerWidget(QtWidgets.QWidget):
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         self.stop_playback()
+        self.player.setSource(QtCore.QUrl())
         super().closeEvent(event)
 
     def _on_playback_state_changed(self, state: QtMultimedia.QMediaPlayer.PlaybackState) -> None:

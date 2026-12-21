@@ -152,6 +152,7 @@ class OcrSettings:
     sample_fps: float = DEFAULT_STAGE1_SAMPLE_FPS
     enable_boundary_refine: bool = True
     use_gpu: bool = True
+    gpu_device_id: int = -1
     model_variant: str = DEFAULT_OCR_MODEL_VARIANT
     cpu_threads: int = 0
     min_confidence: float = DEFAULT_MIN_CONFIDENCE
@@ -188,11 +189,20 @@ class OcrSettings:
             value = data.get(name)
             return value if isinstance(value, bool) else getattr(defaults, name)
 
+        raw_gpu_id = data.get("gpu_device_id", defaults.gpu_device_id)
+        try:
+            gpu_device_id = int(raw_gpu_id)
+            if gpu_device_id < -1 or gpu_device_id > 31:
+                gpu_device_id = defaults.gpu_device_id
+        except (ValueError, TypeError, OverflowError):
+            gpu_device_id = defaults.gpu_device_id
+
         variant = str(data.get("model_variant", "")).lower()
         return cls(
             sample_fps=normalize_stage1_sample_fps(data.get("sample_fps")),
             enable_boundary_refine=flag("enable_boundary_refine"),
             use_gpu=flag("use_gpu"),
+            gpu_device_id=gpu_device_id,
             model_variant=variant if variant in OCR_MODEL_VARIANTS else defaults.model_variant,
             cpu_threads=max(0, min(32, int(number("cpu_threads")))),
             min_confidence=max(0.0, min(1.0, number("min_confidence"))),

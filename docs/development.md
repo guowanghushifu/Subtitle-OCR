@@ -30,14 +30,22 @@ bash scripts/build_macos.sh
 
 构建产物为 `dist/SubtitleOCR.app` 和 `dist/SubtitleOCR-v<version>-macOS-arm64.dmg`。第二条命令用于自检打包后的应用。
 
-## Windows 打包（x64）
+## Windows 打包（x64 独立 EXE）
 
-在 Windows x64 上用 PowerShell 运行预留的构建脚本。
+在 Windows x64 上使用 PowerShell 7（或 Windows PowerShell）运行构建脚本：
 
 ```powershell
-./scripts/build_windows.ps1
+pwsh -File scripts/build_windows.ps1
+```
+
+默认构建单文件独立可执行程序 `dist/SubtitleOCR-v<version>-Windows-x64.exe` 与对应的 `.sha256` 校验文件，并自动执行 `--self-check` 验证离线模型、DirectML GPU（无 GPU 时自动验证 CPU 回退）与 FFmpeg 探测。
+
+如需输出传统的目录版压缩包（用于排查打包依赖），可使用：
+
+```powershell
+pwsh -File scripts/build_windows.ps1 -Mode onedir
 ```
 
 ## 自动发布
 
-推送 `v*` 标签会触发 [GitHub Actions 发布工作流](../.github/workflows/release.yml)，自动下载两种模型、构建并自检 macOS 应用，随后将 DMG 和 SHA-256 校验文件上传至 GitHub Release。
+推送 `v*` 标签会触发 [GitHub Actions 发布工作流](../.github/workflows/release.yml)，并行在 macOS arm64 与 Windows x64 上下载 PP-OCRv6 small/medium 模型、构建并自检应用，随后统一将 macOS `.dmg`、Windows 独立 `.exe` 及对应的 `.sha256` 校验文件上传至 GitHub Release。
