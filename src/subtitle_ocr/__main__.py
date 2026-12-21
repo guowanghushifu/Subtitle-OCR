@@ -17,6 +17,15 @@ def _ensure_cli_streams(*, attach_console: bool = True) -> None:
     """Ensure stdout/stderr are writable for frozen Windows GUI executables running CLI checks."""
     if sys.platform != "win32":
         return
+    # A windowed EXE can inherit redirected streams using the runner's ANSI
+    # code page. Backend labels and model paths can contain non-ASCII text.
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8", errors="backslashreplace")
+            except (OSError, ValueError):
+                pass
     if sys.stdout is not None and sys.stderr is not None:
         return
     attached = False
@@ -58,7 +67,8 @@ def run_self_check(log_path: Path | None = None) -> int:
         if stream is not None:
             try:
                 print(msg, file=stream, flush=True)
-            except OSError:
+            except (OSError, UnicodeEncodeError):
+                # The UTF-8 log retains the original message even for fixed-encoding streams.
                 pass
 
     def _flush_log() -> None:

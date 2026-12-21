@@ -141,6 +141,7 @@ jobs:
           if (-not (Test-Path "assets/models/ppocrv6_medium/manifest.json")) { throw "Missing medium model manifest" }
 
       - name: Build Windows x64 standalone EXE and run self-check
+        timeout-minutes: 15
         run: pwsh -File scripts/build_windows.ps1 -SkipSync
 
       - name: Verify standalone EXE and SHA-256 checksum

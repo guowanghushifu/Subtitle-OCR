@@ -83,9 +83,9 @@ if ($Mode -eq "onefile") {
         if (Test-Path $LogFile) {
             Remove-Item $LogFile -Force
         }
-        $proc = Start-Process -FilePath $TargetExe -ArgumentList @("--self-check", "--self-check-log", $LogFile) -Wait -PassThru -NoNewWindow
+        $proc = Start-Process -FilePath $TargetExe -ArgumentList @("--self-check", "--self-check-log", "`"$LogFile`"") -Wait -PassThru -NoNewWindow
         if (Test-Path $LogFile) {
-            Get-Content $LogFile | ForEach-Object { Write-Host $_ }
+            Get-Content $LogFile -Encoding UTF8 | ForEach-Object { Write-Host $_ }
         }
         if ($proc.ExitCode -ne 0) {
             throw "Frozen executable self-check failed with exit code $($proc.ExitCode)"
@@ -126,9 +126,9 @@ else {
         if (Test-Path $LogFile) {
             Remove-Item $LogFile -Force
         }
-        $proc = Start-Process -FilePath $ExePath -ArgumentList @("--self-check", "--self-check-log", $LogFile) -Wait -PassThru -NoNewWindow
+        $proc = Start-Process -FilePath $ExePath -ArgumentList @("--self-check", "--self-check-log", "`"$LogFile`"") -Wait -PassThru -NoNewWindow
         if (Test-Path $LogFile) {
-            Get-Content $LogFile | ForEach-Object { Write-Host $_ }
+            Get-Content $LogFile -Encoding UTF8 | ForEach-Object { Write-Host $_ }
         }
         if ($proc.ExitCode -ne 0) {
             throw "Frozen bundle self-check failed with exit code $($proc.ExitCode)"
