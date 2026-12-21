@@ -324,3 +324,52 @@ def test_ocr_settings_gpu_device_id_persistence() -> None:
     legacy = cfg.to_dict()
     legacy["ocr_settings"].pop("gpu_device_id", None)
     assert AppConfig.from_dict(legacy).ocr_settings.gpu_device_id == GPU_DEVICE_AUTO
+
+
+def test_directml_concurrent_det_and_rec_share_device_lock() -> None:
+    """Verify concurrent Det + Rec calls never race on the same DirectML device."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from subtitle_ocr.core.directml_static import _get_dml_device_lock
+
+    assert _get_dml_device_lock(0) is _get_dml_device_lock(0)
+    assert _get_dml_device_lock(0) is not _get_dml_device_lock(1)
+
+    det_p = Path("assets/models/ppocrv6_small/PP-OCRv6_det_small.onnx")
+    rec_p = Path("assets/models/ppocrv6_small/PP-OCRv6_rec_small.onnx")
+    if not (det_p.exists() and rec_p.exists()):
+        pytest.skip("PP-OCRv6 small models not present")
+
+    engine = OcrEngine(use_gpu=True, model_variant="small")
+    img = np.full((120, 560, 3), 245, dtype=np.uint8)
+    cv2.putText(img, "Concurrent DirectML 2026", (24, 76), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (10, 10, 10), 2)
+    item = engine.prepare_det_item(img)
+    assert item is not None
+    det_batch = np.stack([item.tensor_chw] * 4, axis=0)
+    crop = img[32:92, 16:520]
+    barrier = threading.Barrier(2)
+
+    def _run_det_loop() -> int:
+        barrier.wait(timeout=10.0)
+        for _ in range(12):
+            out = engine.run_det_tensor(item.bucket_h, item.bucket_w, det_batch, worker_idx=0)
+            assert out.shape[0] == 4
+        return 12
+
+    def _run_rec_loop() -> int:
+        barrier.wait(timeout=10.0)
+        for _ in range(12):
+            res = engine.run_rec_texts_batch([crop, crop, crop, crop])
+            assert len(res) == 4
+            assert all("Concurrent" in txt for txt, _ in res)
+        return 12
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_det = pool.submit(_run_det_loop)
+            f_rec = pool.submit(_run_rec_loop)
+            assert f_det.result() == 12
+            assert f_rec.result() == 12
+    finally:
+        engine.release_cached_sessions(keep_rec=0, keep_det=0)

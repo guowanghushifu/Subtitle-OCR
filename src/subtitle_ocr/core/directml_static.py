@@ -67,6 +67,27 @@ DML_REC_BATCH_INTEGRATED: dict[int, int] = {
 }
 DML_GPU_WORKERS = 1
 
+_DML_DEVICE_LOCKS_GUARD = threading.Lock()
+_DML_DEVICE_LOCKS: dict[int, threading.Lock] = {}
+
+
+def _get_dml_device_lock(device_id: int) -> threading.Lock:
+    """Return a process-wide lock serializing DirectML/DX12 calls per GPU adapter.
+
+    ONNX Runtime's DirectML execution provider shares a process-global DX12 device
+    and command queue per ``device_id``. Concurrent ``InferenceSession.run()`` calls
+    across Det and Rec threads on the same GPU can race inside GPU drivers (e.g.
+    ``amdxc64.dll`` access violation ``0xc0000005``). Serializing GPU submissions
+    per adapter preserves full CPU-stage concurrency while keeping DX12 calls safe.
+    """
+    key = int(device_id)
+    with _DML_DEVICE_LOCKS_GUARD:
+        lock = _DML_DEVICE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _DML_DEVICE_LOCKS[key] = lock
+        return lock
+
 
 def _is_high_vram_adapter(adapter: GpuAdapterInfo | None) -> bool:
     if adapter is None:
@@ -109,8 +130,11 @@ class DirectMLRunner:
 
         self.num_gpu_workers = DML_GPU_WORKERS
 
-        self._det_lock = threading.Lock()
-        self._rec_lock = threading.Lock()
+        self._gpu_lock = (
+            threading.Lock()
+            if self.force_cpu_providers
+            else _get_dml_device_lock(self.device_id)
+        )
         self._db_local = threading.local()
 
         self._det_input_name, _, _ = _inspect_model_input_and_chars(det_path)
@@ -198,31 +222,28 @@ class DirectMLRunner:
     def release_cached_sessions(self, *, keep_rec: int = 0, keep_det: int = 0) -> int:
         """Release DirectML sessions to reclaim GPU VRAM when idle."""
         released = 0
-        if keep_det <= 0:
-            with self._det_lock:
-                if self._det_session is not None:
-                    self._det_session = None
-                    released += 1
-        if keep_rec <= 0:
-            with self._rec_lock:
-                if self._rec_session is not None:
-                    self._rec_session = None
-                    released += 1
-        if released > 0:
-            gc.collect()
+        with self._gpu_lock:
+            if keep_det <= 0 and self._det_session is not None:
+                self._det_session = None
+                released += 1
+            if keep_rec <= 0 and self._rec_session is not None:
+                self._rec_session = None
+                released += 1
+            if released > 0:
+                gc.collect()
         return released
 
     def _warmup(self) -> None:
         det_h, det_w = DET_BUCKETS[0]
         det_dummy = np.zeros((1, 3, det_h, det_w), dtype=np.float32)
-        with self._det_lock:
+        with self._gpu_lock:
             det_out = self._get_det_session().run(None, {self._det_input_name: det_dummy})[0]
         if not np.all(np.isfinite(det_out)):
             raise RuntimeError(f"DirectML GPU {self.device_id} det warmup produced non-finite output")
 
         rec_w = REC_WIDTH_BUCKETS[0]
         rec_dummy = np.zeros((1, 3, REC_IMG_HEIGHT, rec_w), dtype=np.float32)
-        with self._rec_lock:
+        with self._gpu_lock:
             rec_out = self._get_rec_session().run(None, {self._rec_input_name: rec_dummy})[0]
         if not np.all(np.isfinite(rec_out)):
             raise RuntimeError(f"DirectML GPU {self.device_id} rec warmup produced non-finite output")
@@ -247,14 +268,14 @@ class DirectMLRunner:
         n = int(arr.shape[0])
 
         if n <= max_bs:
-            with self._det_lock:
+            with self._gpu_lock:
                 out = self._get_det_session().run(None, {self._det_input_name: arr})[0]
             return np.asarray(out, dtype=np.float32)
 
         outputs: list[np.ndarray] = []
         for start in range(0, n, max_bs):
             chunk = np.ascontiguousarray(arr[start : start + max_bs], dtype=np.float32)
-            with self._det_lock:
+            with self._gpu_lock:
                 pred = self._get_det_session().run(None, {self._det_input_name: chunk})[0]
             outputs.append(np.asarray(pred, dtype=np.float32))
             del pred
@@ -303,7 +324,7 @@ class DirectMLRunner:
             chws.append(rec_chw)
             actual_rws.append(actual_rw)
         batch_tensor = np.ascontiguousarray(np.stack(chws, axis=0), dtype=np.float32)
-        with self._rec_lock:
+        with self._gpu_lock:
             full_probs = self._get_rec_session().run(None, {self._rec_input_name: batch_tensor})[0]
         probs_arr = np.asarray(full_probs, dtype=np.float32)
         del full_probs
@@ -498,7 +519,7 @@ class DirectMLRunner:
                     np.stack([citem.tensor_chw for citem in chunk], axis=0),
                     dtype=np.float32,
                 )
-                with self._rec_lock:
+                with self._gpu_lock:
                     logits = np.asarray(
                         self._get_rec_session().run(None, {self._rec_input_name: batch_tensor})[0],
                         dtype=np.float32,
