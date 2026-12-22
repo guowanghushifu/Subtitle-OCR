@@ -249,6 +249,71 @@ def test_check_for_updates_filters_draft_and_prerelease() -> None:
         assert res.release is None
 
 
+@pytest.mark.parametrize(
+    "stable, expected",
+    [("v0.2.0", "0.3.0-beta.10"), ("v0.3.0", "0.3.0"), ("v0.3.1", "0.3.1")],
+)
+def test_beta_checks_both_channels_in_semver_order(stable, expected):
+    releases = [
+        _sample_release_payload(tag_name="v0.4.0-beta.1", prerelease=True, draft=True),
+        _sample_release_payload(tag_name="v0.4.0-rc.1", prerelease=True),
+        _sample_release_payload(tag_name="v0.4.0-alpha.1"),
+        _sample_release_payload(tag_name="v0.4.0", prerelease=True),
+        _sample_release_payload(tag_name="invalid"),
+        _sample_release_payload(tag_name="v0.3.0-beta.9", prerelease=True),
+        _sample_release_payload(tag_name=stable),
+        _sample_release_payload(tag_name="v0.3.0-beta.10", prerelease=True),
+    ]
+
+    def opener(req, timeout):
+        assert req.full_url.endswith("/releases?per_page=100")
+        return _FakeResponse(json.dumps(releases).encode())
+
+    result = check_for_updates("v0.3.0-beta.8", opener=opener)
+    assert result.status == UpdateStatus.UPDATE_AVAILABLE
+    assert result.release.version == expected
+    assert result.release.body and result.release.assets
+
+
+def test_beta_checks_all_pages_without_reusing_first_page_etag():
+    def opener(req, timeout):
+        if req.full_url.endswith("&page=2"):
+            releases = [_sample_release_payload(tag_name="v0.4.0-beta.1", prerelease=True)]
+            return _FakeResponse(json.dumps(releases).encode(), headers={"ETag": '"two"'})
+        releases = [_sample_release_payload(tag_name="v0.3.0")]
+        return _FakeResponse(
+            json.dumps(releases).encode(),
+            headers={"Link": f'<{req.full_url}&page=2>; rel="next"', "ETag": '"one"'},
+        )
+
+    result = check_for_updates("v0.3.0-beta.5", opener=opener)
+    assert result.status == UpdateStatus.UPDATE_AVAILABLE
+    assert result.release.version == "0.4.0-beta.1"
+    assert not result.etag
+
+
+def test_beta_cache_is_not_offered_to_stable_users():
+    beta = _sample_release_payload(tag_name="v0.3.0-beta.5", prerelease=True)
+
+    def cached(req, timeout):
+        assert req.get_header("If-none-match") == '"beta"'
+        return _FakeResponse(status=304)
+
+    def stable(req, timeout):
+        assert req.full_url.endswith("/releases/latest")
+        assert req.get_header("If-none-match") is None
+        return _FakeResponse(json.dumps(dict(beta, prerelease=False)).encode())
+
+    for current, status in (("0.3.0-beta.4", UpdateStatus.UPDATE_AVAILABLE),
+                            ("0.3.0-beta.5", UpdateStatus.UP_TO_DATE)):
+        result = check_for_updates(current, cached_release=beta, etag='"beta"', opener=cached)
+        assert result.from_cache and result.release.version == "0.3.0-beta.5"
+        assert result.status == status
+    result = check_for_updates("0.2.0", cached_release=beta, etag='"beta"', opener=stable)
+    assert result.status == UpdateStatus.UP_TO_DATE
+    assert result.release is None
+
+
 def test_check_for_updates_304_cache_handling() -> None:
     cached_payload = ReleaseInfo.from_dict(_sample_release_payload(tag_name="v0.1.5"))
     assert cached_payload is not None
@@ -313,6 +378,10 @@ def test_check_for_updates_404_and_rate_limit_redirect_fallback() -> None:
     assert res_fallback.release is not None
     assert res_fallback.release.version == "0.1.6"
     assert res_fallback.release.html_url.endswith("/releases/tag/v0.1.6")
+
+    # A stable redirect can prove an upgrade but cannot rule out newer betas.
+    assert check_for_updates("0.1.6-beta.1", opener=opener_403_then_redirect).status == UpdateStatus.UPDATE_AVAILABLE
+    assert check_for_updates("0.3.0-beta.1", opener=opener_403_then_redirect).status == UpdateStatus.ERROR
 
     def opener_429_then_prerelease_redirect(req: Any, timeout: float) -> _FakeResponse:
         del timeout

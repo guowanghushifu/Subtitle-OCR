@@ -26,6 +26,7 @@ from ..core.updater import (
     UpdateCheckResult,
     UpdateStatus,
     is_newer_version,
+    is_release_eligible,
     normalize_version,
 )
 from ..core.win_gpu import GPU_DEVICE_AUTO, enumerate_windows_gpus
@@ -263,7 +264,11 @@ class SettingsDialog(QtWidgets.QDialog):
 
         prefix = f"最近检查：{ts_str}" if ts_str else "已检查更新"
         cached = ReleaseInfo.from_dict(self._config.cached_latest_release)
-        if cached is not None and is_newer_version(cached.version, APP_VERSION):
+        if (
+            cached is not None
+            and is_release_eligible(cached, APP_VERSION)
+            and is_newer_version(cached.version, APP_VERSION)
+        ):
             ignored = normalize_version(self._config.ignored_update_version)
             if ignored == cached.version:
                 self.lbl_update_status.setStyleSheet("color: #9CA3AF;")

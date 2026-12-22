@@ -1674,6 +1674,22 @@ def test_main_window_silent_update_check_pill_ignore_and_errors(
     win.close()
 
 
+def test_settings_dialog_filters_cached_beta_by_current_version(qapp, monkeypatch):
+    cached = ReleaseInfo(
+        tag_name="v0.3.0-beta.5",
+        version="0.3.0-beta.5",
+        name="SubtitleOCR",
+        html_url="https://github.com/guowanghushifu/Subtitle-OCR/releases/tag/v0.3.0-beta.5",
+        prerelease=True,
+    )
+    config = AppConfig(last_update_check_ts=1765613100.0, cached_latest_release=cached.to_dict())
+    for version, visible in (("0.2.0", False), ("0.3.0-beta.4", True)):
+        monkeypatch.setattr("subtitle_ocr.ui.settings_dialog.APP_VERSION", version)
+        dlg = SettingsDialog(config, active_backend="CPU")
+        assert ("发现新版本 v0.3.0-beta.5" in dlg.lbl_update_status.text()) == visible
+        dlg.close()
+
+
 def test_settings_dialog_update_section_and_manual_check(
     qapp: QtWidgets.QApplication,
     monkeypatch: pytest.MonkeyPatch,

@@ -22,6 +22,7 @@ from ..constants import (
     APP_VERSION,
     GITHUB_LATEST_RELEASE_API_URL,
     GITHUB_LATEST_RELEASE_PAGE_URL,
+    GITHUB_RELEASES_API_URL,
     UPDATE_CHECK_TIMEOUT_SEC,
 )
 
@@ -339,12 +340,19 @@ def _default_open(req: urllib.request.Request, timeout: float) -> Any:
     return opener.open(req, timeout=timeout)
 
 
-def _parse_github_release_payload(payload: Any) -> ReleaseInfo | None:
-    if not isinstance(payload, dict):
-        return None
-    if bool(payload.get("draft")) or bool(payload.get("prerelease")):
-        return None
-    return ReleaseInfo.from_dict(payload)
+def is_beta_version(version: str) -> bool:
+    parsed = parse_semver(version)
+    return parsed is not None and parsed[2][:1] == ((1, "beta"),)
+
+
+def is_release_eligible(release: ReleaseInfo, current_version: str) -> bool:
+    """Apply the same channel policy to network responses and saved releases."""
+    parsed = parse_semver(release.version)
+    if release.draft or parsed is None:
+        return False
+    if parsed[1] == 1:
+        return not release.prerelease
+    return is_beta_version(current_version) and is_beta_version(release.version)
 
 
 def _header_value(headers: Any, key: str) -> str:
@@ -446,12 +454,12 @@ def check_for_updates(
     *,
     etag: str = "",
     cached_release: dict[str, Any] | ReleaseInfo | None = None,
-    api_url: str = GITHUB_LATEST_RELEASE_API_URL,
+    api_url: str | None = None,
     latest_page_url: str = GITHUB_LATEST_RELEASE_PAGE_URL,
     timeout_sec: float = UPDATE_CHECK_TIMEOUT_SEC,
     opener: Callable[..., Any] | None = None,
 ) -> UpdateCheckResult:
-    """Check GitHub Releases for a newer stable version without raising exceptions."""
+    """Check stable releases, also considering published betas for beta installations."""
     norm_current = normalize_version(current_version) or normalize_version(APP_VERSION)
     checked_at = time.time()
     open_fn = opener or _default_open
@@ -462,6 +470,13 @@ def check_for_updates(
     elif isinstance(cached_release, dict):
         cached_info = ReleaseInfo.from_dict(cached_release)
 
+    if cached_info is not None and not is_release_eligible(cached_info, norm_current):
+        cached_info = None
+
+    include_beta = is_beta_version(norm_current)
+    if api_url is None:
+        api_url = f"{GITHUB_RELEASES_API_URL}?per_page=100" if include_beta else GITHUB_LATEST_RELEASE_API_URL
+
     clean_etag = str(etag or "").strip()
     headers = {
         "User-Agent": f"SubtitleOCR/{norm_current}",
@@ -471,84 +486,58 @@ def check_for_updates(
     if clean_etag and cached_info is not None:
         headers["If-None-Match"] = clean_etag
 
-    req = urllib.request.Request(api_url, headers=headers)
+    def result(release: ReleaseInfo | None, response_etag: str, *, from_cache: bool = False) -> UpdateCheckResult:
+        newer = release is not None and is_newer_version(release.version, norm_current)
+        return UpdateCheckResult(
+            status=UpdateStatus.UPDATE_AVAILABLE if newer else UpdateStatus.UP_TO_DATE,
+            current_version=norm_current,
+            release=release,
+            etag=response_etag if release is not None else "",
+            from_cache=from_cache,
+            checked_at=checked_at,
+        )
+
+    best: ReleaseInfo | None = None
+    page = 1
+    deadline = time.monotonic() + timeout_sec
+    timeout = timeout_sec
+    url = api_url
     try:
-        with open_fn(req, timeout=timeout_sec) as resp:
-            status_code = int(getattr(resp, "status", 200) or 200)
-            resp_etag = _header_value(getattr(resp, "headers", None), "ETag")
+        while True:
+            req = urllib.request.Request(url, headers=headers)
+            with open_fn(req, timeout=timeout) as resp:
+                response_headers = getattr(resp, "headers", None)
+                resp_etag = _header_value(response_headers, "ETag")
+                if getattr(resp, "status", 200) == 304:
+                    return result(cached_info, resp_etag or clean_etag, from_cache=True)
+                payload = json.loads(resp.read().decode("utf-8"))
 
-            if status_code == 304:
-                if cached_info is None or cached_info.draft or cached_info.prerelease:
-                    return UpdateCheckResult(
-                        status=UpdateStatus.UP_TO_DATE,
-                        current_version=norm_current,
-                        etag=resp_etag or clean_etag,
-                        from_cache=True,
-                        checked_at=checked_at,
-                    )
-                status = (
-                    UpdateStatus.UPDATE_AVAILABLE
-                    if is_newer_version(cached_info.version, norm_current)
-                    else UpdateStatus.UP_TO_DATE
-                )
-                return UpdateCheckResult(
-                    status=status,
-                    current_version=norm_current,
-                    release=cached_info,
-                    etag=resp_etag or clean_etag,
-                    from_cache=True,
-                    checked_at=checked_at,
-                )
+            if include_beta and not isinstance(payload, list):
+                raise ValueError("Expected a GitHub release list")
+            for item in payload if include_beta else [payload]:
+                release = ReleaseInfo.from_dict(item)
+                if release is None or not is_release_eligible(release, norm_current):
+                    continue
+                if best is None or is_newer_version(release.version, best.version):
+                    best = release
 
-            raw_bytes = resp.read()
-            payload = json.loads(raw_bytes.decode("utf-8"))
-            release = _parse_github_release_payload(payload)
-            if release is None:
-                return UpdateCheckResult(
-                    status=UpdateStatus.UP_TO_DATE,
-                    current_version=norm_current,
-                    etag=resp_etag,
-                    checked_at=checked_at,
-                )
-            status = (
-                UpdateStatus.UPDATE_AVAILABLE
-                if is_newer_version(release.version, norm_current)
-                else UpdateStatus.UP_TO_DATE
-            )
-            return UpdateCheckResult(
-                status=status,
-                current_version=norm_current,
-                release=release,
-                etag=resp_etag,
-                checked_at=checked_at,
-            )
+            if not include_beta or 'rel="next"' not in _header_value(response_headers, "Link"):
+                # A single page's ETag cannot validate the result across multiple pages.
+                return result(best, resp_etag if page == 1 else "")
+            headers.pop("If-None-Match", None)
+            page += 1
+            separator = "&" if "?" in api_url else "?"
+            url = f"{api_url}{separator}page={page}"
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                raise TimeoutError()
 
     except urllib.error.HTTPError as exc:
         if exc.code == 304:
-            resp_etag = _header_value(getattr(exc, "headers", None), "ETag") or clean_etag
-            if cached_info is None or cached_info.draft or cached_info.prerelease:
-                return UpdateCheckResult(
-                    status=UpdateStatus.UP_TO_DATE,
-                    current_version=norm_current,
-                    etag=resp_etag,
-                    from_cache=True,
-                    checked_at=checked_at,
-                )
-            status = (
-                UpdateStatus.UPDATE_AVAILABLE
-                if is_newer_version(cached_info.version, norm_current)
-                else UpdateStatus.UP_TO_DATE
-            )
-            return UpdateCheckResult(
-                status=status,
-                current_version=norm_current,
-                release=cached_info,
-                etag=resp_etag,
-                from_cache=True,
-                checked_at=checked_at,
-            )
+            resp_etag = _header_value(exc.headers, "ETag") or clean_etag
+            return result(cached_info, resp_etag, from_cache=True)
 
-        if exc.code == 404:
+        if exc.code == 404 and not include_beta:
             return UpdateCheckResult(
                 status=UpdateStatus.UP_TO_DATE,
                 current_version=norm_current,
@@ -563,7 +552,10 @@ def check_for_updates(
                 open_fn=open_fn,
                 checked_at=checked_at,
             )
-            if fallback_res is not None:
+            # /latest can confirm a stable upgrade, but cannot rule out a newer beta.
+            if fallback_res is not None and (
+                not include_beta or fallback_res.status == UpdateStatus.UPDATE_AVAILABLE
+            ):
                 return fallback_res
 
         return UpdateCheckResult(
