@@ -172,6 +172,12 @@ jobs:
           needs.release-macos-arm64.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
+      - name: Check out release history and tags
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
       - name: Download macOS artifact
         uses: actions/download-artifact@v7
         with:
@@ -205,11 +211,20 @@ jobs:
           if [[ "$TAG_NAME" == *-* ]]; then
             PRE_FLAG+=(--prerelease)
           fi
-          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+          NOTES="$RUNNER_TEMP/release-notes.md"
+          EXISTING="$RUNNER_TEMP/existing-release.json"
+          if gh release view "$TAG_NAME" --json body,assets > "$EXISTING"; then
+            python3 scripts/release_notes.py "$TAG_NAME" --repo "$GH_REPO" \
+              --assets "${ASSETS[@]}" --existing "$EXISTING" > "$NOTES"
             gh release upload "$TAG_NAME" "${ASSETS[@]}" --clobber
+            if [[ -s "$NOTES" ]]; then
+              gh release edit "$TAG_NAME" --notes-file "$NOTES"
+            fi
           else
+            python3 scripts/release_notes.py "$TAG_NAME" --repo "$GH_REPO" \
+              --assets "${ASSETS[@]}" > "$NOTES"
             gh release create "$TAG_NAME" "${ASSETS[@]}" \
               --title "SubtitleOCR ${TAG_NAME}" \
-              --generate-notes \
+              --notes-file "$NOTES" \
               "${PRE_FLAG[@]}"
           fi
