@@ -21,7 +21,7 @@ jobs:
       tag_name: ${{ steps.version.outputs.tag_name }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Verify Apple Silicon arm64 runner
         run: |
@@ -31,13 +31,12 @@ jobs:
             exit 1
           fi
 
-      - name: Install uv and Python 3.12
-        uses: astral-sh/setup-uv@v5
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
-          python-version-file: .python-version
 
-      - name: Install Python dependencies
+      - name: Install Python from .python-version and sync dependencies
         run: uv sync --frozen
 
       - name: Resolve release version
@@ -79,7 +78,7 @@ jobs:
           cat "${DMG_PATH}.sha256"
 
       - name: Upload macOS workflow artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: SubtitleOCR-v${{ env.APP_VERSION }}-macOS-arm64
           path: |
@@ -96,7 +95,7 @@ jobs:
       tag_name: ${{ steps.version.outputs.tag_name }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Verify Windows x64 runner
         run: |
@@ -105,13 +104,12 @@ jobs:
             exit 1
           }
 
-      - name: Install uv and Python 3.12
-        uses: astral-sh/setup-uv@v5
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
-          python-version-file: .python-version
 
-      - name: Install Python dependencies
+      - name: Install Python from .python-version and sync dependencies
         run: uv sync --frozen
 
       - name: Resolve release version
@@ -159,7 +157,7 @@ jobs:
           Get-Content $ShaPath
 
       - name: Upload Windows workflow artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: SubtitleOCR-v${{ env.APP_VERSION }}-Windows-x64
           path: |
@@ -175,14 +173,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download macOS artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: SubtitleOCR-v${{ needs.release-macos-arm64.outputs.app_version }}-macOS-arm64
           path: release-assets
 
       - name: Download Windows artifact
         if: needs.release-windows-x64.result == 'success'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: SubtitleOCR-v${{ needs.release-windows-x64.outputs.app_version }}-Windows-x64
           path: release-assets
