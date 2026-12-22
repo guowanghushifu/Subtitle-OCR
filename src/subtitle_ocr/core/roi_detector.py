@@ -59,6 +59,13 @@ class AutoDetectRoiResult:
     reason: str = ""
 
 
+def _sampling_margin(duration_sec: float) -> float:
+    """Seconds excluded at each end for automatic ROI detection only."""
+    if duration_sec < 30.0:
+        return 0.0
+    return duration_sec * (0.05 if duration_sec < 600.0 else 0.10)
+
+
 def plan_sample_timestamps(
     duration_sec: float,
     target_samples: int = DEFAULT_PASS1_SAMPLES,
@@ -84,21 +91,16 @@ def plan_sample_timestamps(
         span = max(0.1, end - start)
         raw_step = span / float(max(1, min(n_target, int(span / 0.5) + 1)))
         interval = max(0.5, round(raw_step * 2.0) / 2.0)
-    elif dur < 600.0:
-        start = 0.02 * dur
-        end = 0.98 * dur
+    else:
+        start = _sampling_margin(dur)
+        end = dur - start
         span = end - start
         raw_step = span / float(n_target)
         interval = (
             max(1.0, round(raw_step * 2.0) / 2.0)
-            if raw_step < 5.0
+            if dur < 600.0 and raw_step < 5.0
             else float(max(1, round(raw_step)))
         )
-    else:
-        start = 0.03 * dur
-        end = 0.97 * dur
-        span = end - start
-        interval = float(max(1, round(span / float(n_target))))
 
     pass1: list[float] = []
     max_entries = n_target + 4
@@ -852,6 +854,7 @@ def _sample_fast_frames(
     ffmpeg_path: Path,
     timestamps: list[float],
     *,
+    sample_window: tuple[float, float],
     crop_rect: tuple[int, int, int, int],
     output_size: tuple[int, int],
     hdr_lut: np.ndarray | None,
@@ -881,6 +884,7 @@ def _sample_fast_frames(
                 crop_rect,
                 output_size,
                 hdr_lut,
+                sample_window=sample_window,
             ): idx
             for idx, ts in enumerate(timestamps)
         }
@@ -1006,9 +1010,11 @@ def _sample_stream_frames(
     gpu_device_id: int = -1,
 ) -> tuple[list[tuple[float, np.ndarray]], float]:
     """Single-pass streaming frame sampler for short or unknown-duration videos."""
+    margin = _sampling_margin(duration_sec)
+    span = duration_sec - 2 * margin if duration_sec > 0.0 else 20.0
     sample_fps = min(
         2.0,
-        max(0.5, DEFAULT_PASS1_SAMPLES / max(1.0, float(duration_sec) if duration_sec > 0.0 else 20.0)),
+        max(0.5, DEFAULT_PASS1_SAMPLES / max(1.0, span)),
     )
     interval_sec = round(1.0 / sample_fps, 2)
     out_w, out_h = output_size
@@ -1017,10 +1023,7 @@ def _sample_stream_frames(
     max_frames = DEFAULT_PASS1_SAMPLES + 4
 
     frames: list[tuple[float, np.ndarray]] = []
-    est_total = max(
-        1,
-        min(max_frames, int(round((duration_sec if duration_sec > 0.0 else 20.0) * sample_fps))),
-    )
+    est_total = max(1, min(max_frames, int(round(span * sample_fps))))
     hw_kwargs: dict[str, Any] = {}
     if not use_hwaccel:
         hw_kwargs["use_hwaccel"] = False
@@ -1030,6 +1033,8 @@ def _sample_stream_frames(
         video_path=video_path,
         roi_pixel_rects={RoiRole.MAIN: crop_rect},
         sample_fps=sample_fps,
+        start_sec=margin,
+        end_sec=duration_sec - margin if margin else None,
         ffmpeg_path=ffmpeg_path,
         cancel_event=cancel_event,
         hdr_lut=hdr_lut,
@@ -1116,6 +1121,8 @@ def detect_main_subtitle_roi(
     output_size = (out_w, out_h)
 
     ts1, ts2, interval_sec = plan_sample_timestamps(meta.duration_sec)
+    margin = _sampling_margin(meta.duration_sec)
+    sample_window = (margin, meta.duration_sec - margin)
     use_fast_keyframe = (
         meta.duration_sec > SHORT_VIDEO_STREAM_THRESHOLD_SEC
         and interval_sec >= 2.0
@@ -1133,6 +1140,7 @@ def detect_main_subtitle_roi(
             video_path,
             ffmpeg_path,
             ts1,
+            sample_window=sample_window,
             crop_rect=crop_rect,
             output_size=output_size,
             hdr_lut=hdr_lut,
@@ -1284,6 +1292,7 @@ def detect_main_subtitle_roi(
             video_path,
             ffmpeg_path,
             ts2,
+            sample_window=sample_window,
             crop_rect=crop_rect,
             output_size=output_size,
             hdr_lut=hdr_lut,

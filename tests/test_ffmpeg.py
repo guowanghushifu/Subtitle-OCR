@@ -15,6 +15,7 @@ from subtitle_ocr.core.ffmpeg import (
     _resolve_window_grid_step,
     apply_hdr_lut,
     build_hdr_to_sdr_lut,
+    extract_fast_keyframe_crop,
     extract_single_frame,
     extract_window_frames,
     find_ffmpeg,
@@ -23,6 +24,26 @@ from subtitle_ocr.core.ffmpeg import (
     stream_roi_frames_sharded,
 )
 from subtitle_ocr.models import RoiRole
+
+
+def test_fast_seek_excludes_keyframes_outside_sample_window(tmp_path: Path) -> None:
+    ff = find_ffmpeg()
+    assert ff is not None
+    video = tmp_path / "keyframes.mp4"
+    subprocess.run(
+        [
+            str(ff), "-v", "error", "-f", "lavfi", "-i",
+            "color=black:s=64x32:r=10:d=2[head];color=white:s=64x32:r=10:d=2[body];"
+            "[head][body]concat=n=2:v=1:a=0",
+            "-c:v", "libx264", "-g", "20", "-sc_threshold", "0", str(video),
+        ],
+        check=True,
+    )
+    # Seeking to 1 s lands on the black keyframe at 0 s. The next one is at 2 s.
+    args = (video, 1.0, ff, (0, 0, 64, 32))
+    frame = extract_fast_keyframe_crop(*args, sample_window=(1.0, 3.0))
+    assert frame is not None and frame.mean() > 240
+    assert extract_fast_keyframe_crop(*args, sample_window=(1.0, 1.9)) is None
 
 
 def _make_dummy_executable(path: Path) -> Path:

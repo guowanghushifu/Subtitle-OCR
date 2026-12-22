@@ -107,20 +107,43 @@ def test_plan_sample_timestamps_across_durations() -> None:
     assert len(p2_25) >= 40
 
     p1_med, p2_med, iv_med = plan_sample_timestamps(300.0)
-    assert iv_med == 4.5
+    assert iv_med == 4.0
     assert 60 <= len(p1_med) <= 68
-    assert p1_med[0] == 6.0 and p1_med[-1] <= 294.0
+    assert p1_med[0] == 15.0 and p1_med[-1] <= 285.0
     assert len(p2_med) >= 60
 
     p1_45m, p2_45m, iv_45m = plan_sample_timestamps(2700.0)
-    assert 38.0 <= iv_45m <= 42.0
+    assert iv_45m == 34.0
     assert 60 <= len(p1_45m) <= 68
     assert len(p2_45m) >= 60
 
     p1_2h, p2_2h, iv_2h = plan_sample_timestamps(7200.0)
-    assert 100.0 <= iv_2h <= 112.0
+    assert iv_2h == 90.0
     assert 60 <= len(p1_2h) <= 68
     assert len(p2_2h) >= 60
+
+
+@pytest.mark.parametrize("duration, margin", [(30, 1.5), (599, 29.95), (600, 60), (7200, 720)])
+@pytest.mark.parametrize("samples", [DEFAULT_PASS1_SAMPLES, 24])
+def test_sampling_margins_for_both_passes_and_full_search(duration, margin, samples) -> None:
+    first, second, interval = plan_sample_timestamps(duration, target_samples=samples)
+    assert first[0] == pytest.approx(margin)
+    assert all(margin <= t <= duration - margin for t in first + second)
+    assert max(first + second) >= duration - margin - interval
+
+
+@pytest.mark.parametrize("duration, start, end", [(0, 0, None), (29, 0, None), (30, 1.5, 28.5), (90, 4.5, 85.5)])
+def test_stream_sampling_margins(monkeypatch, duration, start, end) -> None:
+    def stream(**kwargs):
+        assert kwargs["start_sec"] == start
+        assert kwargs["end_sec"] == end
+        return iter(())
+
+    monkeypatch.setattr(roi_detector, "stream_roi_frames", stream)
+    roi_detector._sample_stream_frames(
+        Path("test.mkv"), Path("ffmpeg"), duration,
+        crop_rect=(0, 0, 64, 32), output_size=(64, 32), hdr_lut=None,
+    )
 
 
 def test_estimate_single_line_centered_and_safe_width() -> None:

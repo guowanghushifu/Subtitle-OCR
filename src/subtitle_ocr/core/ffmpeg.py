@@ -1101,6 +1101,8 @@ def extract_fast_keyframe_crop(
     crop_rect: tuple[int, int, int, int],
     output_size: tuple[int, int] | None = None,
     hdr_lut: np.ndarray | None = None,
+    *,
+    sample_window: tuple[float, float] | None = None,
 ) -> np.ndarray | None:
     """Fast-extract one BGR24 cropped ROI frame by jumping to nearest keyframe with ``nokey``."""
     x, y, w, h = crop_rect
@@ -1111,12 +1113,19 @@ def extract_fast_keyframe_crop(
         out_w, out_h = w, h
         vf = _crop_bgr(x, y, w, h)
 
+    # A fast seek can land on an earlier keyframe. Filter on the original
+    # video timeline, relative to the file start, before cropping.
+    if sample_window is not None:
+        start, end = sample_window
+        vf = f"trim=start={start:.6f}:end={end:.6f},{vf}"
+
     expected = out_w * out_h * 3
     cmd = [
         str(ffmpeg_path),
         "-hide_banner",
         "-v",
         "error",
+        *(["-copyts", "-start_at_zero"] if sample_window is not None else []),
         "-skip_frame",
         "nokey",
         "-noaccurate_seek",
